@@ -3178,6 +3178,130 @@ static void dual_nat4_tcp_rotates_port_on_timeout_and_uses_fresh_dial_port(void)
     free(c);
 }
 
+static fp_tcp_family *test_alloc_sample_new(unsigned target_count) {
+    fp_tcp_family *s = calloc(1, sizeof(*s));
+    assert(s);
+    s->fd = -1;
+    for (unsigned i = 0; i < FP_TCP_PROBE_MAX; ++i)
+        s->held[i] = -1;
+    for (unsigned i = 0; i < FP_TCP_PROBE_SLOTS; ++i) {
+        s->slots[i].fd = -1;
+        s->slots[i].target = -1;
+    }
+    s->target_count = target_count;
+    s->next_target = target_count;
+    s->prepared = 1;
+    s->phase = 1;
+    return s;
+}
+
+static void tcp_alloc_sample_fallback_and_fresh_pool_span(void) {
+    /* 1. tcp_catalog_inferred_step classifies monotone single-IP NAT4, rejects
+     * unpredictable, multi-blade, and stable catalogs. */
+    fp_tcp_family mono_cat = {0};
+    mono_cat.type = FP_NAT_DEPENDENT;
+    const uint16_t mono_ports[] = {19006, 19021, 19022, 19028, 19029, 19031};
+    mono_cat.samples = (unsigned)(sizeof(mono_ports) / sizeof(mono_ports[0]));
+    for (unsigned i = 0; i < mono_cat.samples; ++i)
+        assert(!op_addr_from_text(&mono_cat.mapped[i], "120.231.108.212", mono_ports[i]));
+    assert(tcp_catalog_inferred_step(&mono_cat) > 0);
+
+    fp_tcp_family osc_cat = {0};
+    osc_cat.type = FP_NAT_DEPENDENT;
+    const uint16_t osc_ports[] = {22631, 35589, 22631, 35589, 22631};
+    osc_cat.samples = (unsigned)(sizeof(osc_ports) / sizeof(osc_ports[0]));
+    for (unsigned i = 0; i < osc_cat.samples; ++i)
+        assert(!op_addr_from_text(&osc_cat.mapped[i], "223.104.85.34", osc_ports[i]));
+    assert(tcp_catalog_inferred_step(&osc_cat) == 0);
+
+    fp_tcp_family multi_cat = mono_cat;
+    assert(!op_addr_from_text(&multi_cat.mapped[1], "120.231.108.213", 19021));
+    assert(tcp_catalog_inferred_step(&multi_cat) == 0);
+
+    fp_tcp_family stable_cat = mono_cat;
+    stable_cat.type = FP_NAT_STABLE;
+    assert(tcp_catalog_inferred_step(&stable_cat) == 0);
+
+    /* 2. Timed-out 0-answer alloc sample falls back to catalog step and
+     * prioritizes the active chunk span containing current mapped_port. */
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    c->node_id = op_node_id("local-nat4");
+    strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+    c->tcp_nat.family[OP_FAM_V4] = mono_cat;
+    int ti = new_tunnel(c, "peer-remote", 991u, FASTP2P_TRANSPORT_TCP, 1);
+    assert(ti >= 0);
+    tunnel *t = &c->tunnels[ti];
+    t->state = T_TCP_SAMPLE;
+    t->family = OP_FAM_V4;
+    t->transport = FASTP2P_TRANSPORT_TCP;
+    t->tcp_sample_alloc = 1;
+    t->tcp_sample = test_alloc_sample_new(0);
+    strcpy(t->mapped_ip, "120.231.108.212");
+    t->mapped_port = 46244;
+    strcpy(t->mapped_text[OP_FAM_V4], "120.231.108.212");
+    t->mapped_ports[OP_FAM_V4] = 46244;
+    t->deadline = mono();
+    tick_tunnel(c, ti, t->deadline);
+    assert(t->tcp_step > 0);
+    assert(t->tcp_mapping == FP_TCP_MAP_INCREMENT);
+    assert(t->tcp_last_port == 46244);
+    assert(c->tcp_cached_step == t->tcp_step);
+    assert(t->pool_span_count == 2);
+    assert(t->pool_lo[0] <= 46244 && 46244 <= t->pool_hi[0]);
+    close_tunnel(c, ti, NULL);
+
+    /* 3. Subsequent timeout prefers c->tcp_cached_step over catalog step. */
+    c->tcp_cached_step = 1;
+    ti = new_tunnel(c, "peer-remote", 992u, FASTP2P_TRANSPORT_TCP, 1);
+    assert(ti >= 0);
+    t = &c->tunnels[ti];
+    t->state = T_TCP_SAMPLE;
+    t->family = OP_FAM_V4;
+    t->transport = FASTP2P_TRANSPORT_TCP;
+    t->tcp_sample_alloc = 1;
+    t->tcp_sample = test_alloc_sample_new(0);
+    strcpy(t->mapped_ip, "120.231.108.212");
+    t->mapped_port = 46244;
+    strcpy(t->mapped_text[OP_FAM_V4], "120.231.108.212");
+    t->mapped_ports[OP_FAM_V4] = 46244;
+    t->deadline = mono();
+    tick_tunnel(c, ti, t->deadline);
+    assert(t->tcp_step == 1);
+    assert(t->tcp_last_port == 46244);
+    assert(t->tcp_mapping == FP_TCP_MAP_INCREMENT);
+    close_tunnel(c, ti, NULL);
+
+    /* 4. Valid random alloc sample (4 answers, step 0) clears cached step. */
+    c->tcp_cached_step = 1;
+    ti = new_tunnel(c, "peer-remote", 993u, FASTP2P_TRANSPORT_TCP, 1);
+    assert(ti >= 0);
+    t = &c->tunnels[ti];
+    t->state = T_TCP_SAMPLE;
+    t->family = OP_FAM_V4;
+    t->transport = FASTP2P_TRANSPORT_TCP;
+    t->tcp_sample_alloc = 1;
+    t->tcp_sample = test_alloc_sample_new(4);
+    const uint16_t rnd_ports[] = {50000, 12000, 41000, 23000};
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(!op_addr_from_text(&t->tcp_sample->targets[i].address, "139.199.4.226", 27180));
+        assert(!op_addr_from_text(&t->tcp_sample->cycle_mapped[i], "223.104.85.34", rnd_ports[i]));
+        t->tcp_sample->cycle_ok[i] = 1;
+    }
+    strcpy(t->mapped_ip, "223.104.85.34");
+    t->mapped_port = 23000;
+    strcpy(t->mapped_text[OP_FAM_V4], "223.104.85.34");
+    t->mapped_ports[OP_FAM_V4] = 23000;
+    t->deadline = mono() + 5 * NS;
+    tick_tunnel(c, ti, mono());
+    assert(c->tcp_cached_step == 0);
+    assert(t->tcp_step == 0);
+    assert(t->tcp_mapping == FP_TCP_MAP_NONE);
+    close_tunnel(c, ti, NULL);
+
+    free(c);
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -3435,5 +3559,6 @@ int main(void) {
     tcp_predict_dense_stride_and_pool_ports();
     local_stepped_peer_keeps_exact_port_before_spray();
     dual_nat4_tcp_rotates_port_on_timeout_and_uses_fresh_dial_port();
+    tcp_alloc_sample_fallback_and_fresh_pool_span();
     return 0;
 }

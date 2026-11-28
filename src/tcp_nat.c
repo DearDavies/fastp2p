@@ -9,6 +9,7 @@
 
 #define SECOND UINT64_C(1000000000)
 #define PUNCH_SAMPLE_TIMEOUT UINT64_C(450000000)
+#define ALLOC_SAMPLE_TIMEOUT UINT64_C(650000000)
 /* Spacing between two witness lookups in the fallback walk. Long enough that several
  * resolutions cannot pile up into one stalled tick, short enough that ten witnesses are
  * ready in about two seconds. The worker below does not use it: it resolves back to back. */
@@ -1002,7 +1003,7 @@ fp_tcp_family *fp_tcp_alloc_sample_start(const op_addr *gateway, unsigned count)
     }
     sample->fresh_source = 1;
     sample->sequential = 1;
-    sample->slot_timeout_ns = PUNCH_SAMPLE_TIMEOUT;
+    sample->slot_timeout_ns = ALLOC_SAMPLE_TIMEOUT;
     for (unsigned i = 0; i < count; ++i) {
         sample->targets[i].address = *gateway;
         op_addr_set_port(&sample->targets[i].address, 27180);

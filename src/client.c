@@ -791,6 +791,8 @@ struct fastp2p_client {
     unsigned tcp_blade_count;
     tcp_blade udp_blades[TCP_POOL_ADDR_MAX];
     unsigned udp_blade_count;
+    int tcp_cached_step;
+    uint64_t tcp_cached_step_at;
     int force_relay; /* FASTP2P_FORCE_RELAY diagnostic switch */
     int nat_override; /* FASTP2P_NAT_TYPE diagnostic switch, 0 = use the probe */
     /* Curl writes the detailed TLS reason here; the short error code alone
@@ -2781,7 +2783,8 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
         }
         if (t->tcp_sample) {
             t->state = T_TCP_SAMPLE;
-            t->deadline = now + (t->tcp_sample_blades ? TCP_BLADE_SAMPLE_DEADLINE_MS * MS : 2 * NS);
+            t->deadline = now + (t->tcp_sample_blades ? TCP_BLADE_SAMPLE_DEADLINE_MS * MS
+                                 : t->tcp_sample_alloc ? 2600 * MS : 2 * NS);
             return 0;
         }
     }
@@ -2855,9 +2858,9 @@ static unsigned tcp_pool_addrs_from(const op_addr *mapped, unsigned n, op_addr *
  * because the next allocation can land beside the sampled one. */
 static unsigned tcp_pool_spans_from(const op_addr *mapped, unsigned n, uint16_t *lo, uint16_t *hi,
                                     unsigned max) {
-    uint16_t ports[FP_TCP_PROBE_MAX];
+    uint16_t ports[FP_TCP_PROBE_MAX * 2 + 1];
     unsigned count_in = 0;
-    for (unsigned i = 0; i < n && count_in < FP_TCP_PROBE_MAX; ++i)
+    for (unsigned i = 0; i < n && count_in < FP_TCP_PROBE_MAX * 2 + 1; ++i)
         if (mapped[i].len)
             ports[count_in++] = op_addr_port(&mapped[i]);
     n = count_in;
@@ -2897,6 +2900,72 @@ static unsigned tcp_pool_spans(const fp_tcp_family *f, uint16_t *lo, uint16_t *h
     op_addr mapped[FP_TCP_PROBE_MAX];
     unsigned n = f ? tcp_pool_collect(f, NULL, mapped) : 0;
     return tcp_pool_spans_from(mapped, n, lo, hi, max);
+}
+static int tcp_catalog_inferred_step(const fp_tcp_family *f) {
+    if (!f || f->type != FP_NAT_DEPENDENT || f->samples < 3)
+        return 0;
+    uint16_t ports[FP_TCP_PROBE_MAX];
+    unsigned count = 0;
+    op_addr first_ip = {0};
+    unsigned limit = f->samples < FP_TCP_PROBE_MAX ? f->samples : FP_TCP_PROBE_MAX;
+    for (unsigned i = 0; i < limit; ++i) {
+        uint16_t port = op_addr_port(&f->mapped[i]);
+        if (!f->mapped[i].len || !port)
+            continue;
+        if (!first_ip.len)
+            first_ip = f->mapped[i];
+        else if (!op_addr_equal(&f->mapped[i], &first_ip))
+            return 0;
+        ports[count++] = port;
+    }
+    if (count < 3)
+        return 0;
+    fp_tcp_port_model model;
+    if (fp_tcp_classify_ports(ports, count, f->addr_only_dep, &model))
+        return 0;
+    if ((model.kind == FP_TCP_MAP_INCREMENT || model.kind == FP_TCP_MAP_DECREMENT ||
+         model.kind == FP_TCP_MAP_DRIFT) &&
+        model.step != 0)
+        return model.step;
+    return 0;
+}
+static unsigned tcp_pool_collect_with_mapped(const fp_tcp_family *catalog, const fp_tcp_family *sample,
+                                             const char *mapped_ip, uint16_t mapped_port,
+                                             op_addr *out, unsigned max) {
+    const fp_tcp_family *sources[2] = {catalog, sample};
+    unsigned n = 0;
+    for (unsigned s = 0; s < 2; ++s) {
+        const fp_tcp_family *f = sources[s];
+        if (!f)
+            continue;
+        for (unsigned i = 0; i < f->samples && i < FP_TCP_PROBE_MAX && n < max; ++i)
+            if (f->mapped[i].len)
+                out[n++] = f->mapped[i];
+    }
+    if (mapped_ip && *mapped_ip && mapped_port && n < max) {
+        op_addr cur;
+        if (!op_addr_from_text(&cur, mapped_ip, mapped_port))
+            out[n++] = cur;
+    }
+    return n;
+}
+static void tcp_pool_prioritize_port(uint16_t *lo, uint16_t *hi, unsigned count, uint16_t port) {
+    if (!port || count <= 1)
+        return;
+    for (unsigned i = 0; i < count; ++i) {
+        if (lo[i] <= port && port <= hi[i]) {
+            if (i == 0)
+                return;
+            uint16_t cur_lo = lo[i], cur_hi = hi[i];
+            for (unsigned j = i; j > 0; --j) {
+                lo[j] = lo[j - 1];
+                hi[j] = hi[j - 1];
+            }
+            lo[0] = cur_lo;
+            hi[0] = cur_hi;
+            return;
+        }
+    }
 }
 /* Keep the product inside the spray budget by halving every interval around its centre.
  * A pool above the budget is narrowed, never published as it stands: the spray is a burst
@@ -7707,12 +7776,38 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                      * call for different next steps. */
                     unsigned samples = t->tcp_sample->samples;
                     char note[128];
-                    if (t->tcp_step)
+                    if (t->tcp_step) {
+                        c->tcp_cached_step = t->tcp_step;
+                        c->tcp_cached_step_at = now;
                         snprintf(note, sizeof(note), "TCP allocation samples: %u, step %+d (prediction possible)",
                                  samples, t->tcp_step);
-                    else
-                        snprintf(note, sizeof(note), "TCP allocation samples: %u, no constant step (%s)",
-                                 samples, samples < 3 ? "too few answers" : "random allocation");
+                    } else if (samples >= 3) {
+                        c->tcp_cached_step = 0;
+                        c->tcp_cached_step_at = 0;
+                        snprintf(note, sizeof(note), "TCP allocation samples: %u, no constant step (random allocation)",
+                                 samples);
+                    } else {
+                        int fallback_step = c->tcp_cached_step;
+                        if (!fallback_step) {
+                            fallback_step = tcp_catalog_inferred_step(&c->tcp_nat.family[t->family]);
+                            if (fallback_step) {
+                                c->tcp_cached_step = fallback_step;
+                                c->tcp_cached_step_at = now;
+                            }
+                        }
+                        if (fallback_step && t->mapped_port) {
+                            t->tcp_step = fallback_step;
+                            uint16_t sample_last =
+                                samples ? op_addr_port(&t->tcp_sample->mapped[samples - 1]) : 0;
+                            t->tcp_last_port = sample_last ? sample_last : t->mapped_port;
+                            snprintf(note, sizeof(note),
+                                     "TCP allocation samples: %u, using fallback step %+d from port %u",
+                                     samples, t->tcp_step, (unsigned)t->tcp_last_port);
+                        } else {
+                            snprintf(note, sizeof(note), "TCP allocation samples: %u, no constant step (too few answers)",
+                                     samples);
+                        }
+                    }
                     emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
                     /* A measured step is also a movement: publish it so the peer dials
                      * the computed port instead of a blind window. */
@@ -7721,12 +7816,15 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                 }
                 /* The pool has to cover every address this measurement saw, not the one a single
                  * destination happened to return. */
-                op_addr seen[FP_TCP_PROBE_MAX];
-                unsigned nseen = tcp_pool_collect(&c->tcp_nat.family[t->family], t->tcp_sample, seen);
+                op_addr seen[FP_TCP_PROBE_MAX * 2 + 1];
+                unsigned nseen = tcp_pool_collect_with_mapped(&c->tcp_nat.family[t->family], t->tcp_sample,
+                                                              t->mapped_ip, t->mapped_port, seen,
+                                                              FP_TCP_PROBE_MAX * 2 + 1);
                 t->pool_addr_count = tcp_pool_addrs_from(seen, nseen, t->pool_addrs, TCP_POOL_ADDR_MAX);
                 t->pool_span_count = tcp_pool_spans_from(seen, nseen, t->pool_lo, t->pool_hi,
                                                          TCP_POOL_SPAN_MAX);
                 tcp_pool_narrow(t->pool_addr_count, t->pool_lo, t->pool_hi, t->pool_span_count);
+                tcp_pool_prioritize_port(t->pool_lo, t->pool_hi, t->pool_span_count, t->mapped_port);
                 for (unsigned i = 0; i < t->tcp_sample->samples && i < FP_TCP_PROBE_MAX; ++i) {
                     char via[OP_ADDR_TEXT], seen_text[OP_ADDR_TEXT], note[256];
                     op_addr_text(&t->tcp_sample->target_used[i], via, sizeof(via));
@@ -9974,6 +10072,8 @@ static int nat_remeasure(fastp2p_client *c) {
     c->tcp_handoff_at = 0;
     c->tcp_nat_reprepare = 2; /* the path changed, not the servers */
     c->tcp_nat_reprepare_at = mono() + TCP_REPREPARE_DELAY_MS * MS;
+    c->tcp_cached_step = 0;
+    c->tcp_cached_step_at = 0;
     if (c->stun.fd >= 0) {
         /* The STUN probe may have borrowed the peer listener; a borrowed descriptor
          * is not ours to close. */
@@ -11096,6 +11196,8 @@ int fastp2p_client_start(fastp2p_client *c) {
     c->tcp_nat_reprepare_at = 0;
     c->tcp_blade_count = 0;
     c->udp_blade_count = 0;
+    c->tcp_cached_step = 0;
+    c->tcp_cached_step_at = 0;
     c->udp_filter = c->tcp_filter = (nat_filter){0};
     c->tcp_level.phase = 0;
     c->tcp_handoff_at = 0;
@@ -11158,6 +11260,8 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         c->tcp_nat_reprepare = 0;
         c->tcp_blade_count = 0;
         c->udp_blade_count = 0;
+        c->tcp_cached_step = 0;
+        c->tcp_cached_step_at = 0;
         fp_tcp_nat_close(&c->tcp_nat);
         fp_tcp_nat_prepare(&c->tcp_nat, c->gateway_addr, c->families_wanted);
         emit(c, FASTP2P_EVENT_TUNNEL, 0, 0,
@@ -11343,6 +11447,8 @@ int fastp2p_client_stop(fastp2p_client *c) {
     fp_tcp_nat_close(&c->tcp_nat);
     c->tcp_blade_count = 0;
     c->udp_blade_count = 0;
+    c->tcp_cached_step = 0;
+    c->tcp_cached_step_at = 0;
     if (c->stun.fd >= 0)
         op_close(c->stun.fd);
     c->stun = (nat_stun){.fd = -1};
