@@ -2949,6 +2949,145 @@ static void stepped_dependent_peer_parks_on_refused(void) {
     free(c);
 }
 
+static int ports_contain(const uint16_t *ports, unsigned n, uint16_t target) {
+    for (unsigned i = 0; i < n; ++i)
+        if (ports[i] == target)
+            return 1;
+    return 0;
+}
+
+static void assert_ports_unique(const uint16_t *ports, unsigned n) {
+    for (unsigned i = 0; i < n; ++i)
+        for (unsigned j = i + 1; j < n; ++j)
+            assert(ports[i] != ports[j]);
+}
+
+static void tcp_predict_dense_stride_and_pool_ports(void) {
+    uint16_t ports[TCP_PUNCH_PREDICT_DENSE + TCP_PUNCH_PREDICT_PORTS + TCP_PUNCH_PREDICT_POOL_CAP];
+    const unsigned cap = (unsigned)(sizeof(ports) / sizeof(ports[0]));
+    tunnel t;
+
+    /* Case A: step 5 from 18967 -> 128 contiguous ports 18968..19095 including +1..+4. */
+    memset(&t, 0, sizeof(t));
+    t.peer_tcp_step = 5;
+    t.peer_tcp_last_port = 18967;
+    unsigned n = tcp_predict_build_ports(&t, ports, cap);
+    assert(n == 128);
+    assert_ports_unique(ports, n);
+    for (uint16_t p = 18968; p <= 19095; ++p)
+        assert(ports_contain(ports, n, p));
+    assert(ports_contain(ports, n, 18968));
+    assert(ports_contain(ports, n, 18969));
+    assert(ports_contain(ports, n, 18970));
+    assert(ports_contain(ports, n, 18971));
+
+    /* Case B: step 8 from 30000 -> 128 dense (30001..30128) + 4 stride (30136..30160) = 132. */
+    memset(&t, 0, sizeof(t));
+    t.peer_tcp_step = 8;
+    t.peer_tcp_last_port = 30000;
+    n = tcp_predict_build_ports(&t, ports, cap);
+    assert(n == 132);
+    assert_ports_unique(ports, n);
+    for (uint16_t p = 30001; p <= 30128; ++p)
+        assert(ports_contain(ports, n, p));
+    assert(ports_contain(ports, n, 30136));
+    assert(ports_contain(ports, n, 30144));
+    assert(ports_contain(ports, n, 30152));
+    assert(ports_contain(ports, n, 30160));
+
+    /* Case C: step -5 from 30000 -> 128 contiguous ports 29999..29872. */
+    memset(&t, 0, sizeof(t));
+    t.peer_tcp_step = -5;
+    t.peer_tcp_last_port = 30000;
+    n = tcp_predict_build_ports(&t, ports, cap);
+    assert(n == 128);
+    assert_ports_unique(ports, n);
+    for (uint16_t p = 29872; p <= 29999; ++p)
+        assert(ports_contain(ports, n, p));
+
+    /* Case D: multi-chunk pool spans alongside dense window, deduplicated. */
+    memset(&t, 0, sizeof(t));
+    t.peer_tcp_step = 5;
+    t.peer_tcp_last_port = 18967;
+    t.peer_pool_addr_count = 1;
+    t.peer_pool_span_count = 2;
+    t.peer_pool_lo[0] = 18960;
+    t.peer_pool_hi[0] = 18980;
+    t.peer_pool_lo[1] = 53200;
+    t.peer_pool_hi[1] = 53220;
+    n = tcp_predict_build_ports(&t, ports, cap);
+    assert(n == 157);
+    assert_ports_unique(ports, n);
+    for (uint16_t p = 18960; p <= 18967; ++p)
+        assert(ports_contain(ports, n, p));
+    for (uint16_t p = 53200; p <= 53220; ++p)
+        assert(ports_contain(ports, n, p));
+}
+
+static void local_stepped_peer_keeps_exact_port_before_spray(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    c->node_id = op_node_id("local-stepped");
+    strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+    int ti = new_tunnel(c, "remote-unpred", 980u, FASTP2P_TRANSPORT_TCP, 1);
+    assert(ti >= 0);
+    tunnel *t = &c->tunnels[ti];
+    strcpy(t->mode, "tcppunch");
+    t->tcp_v2 = 1;
+    t->state = T_TCP_CONNECT;
+    t->family = OP_FAM_V4;
+    t->punch_role = TCP_PUNCH_AUTO;
+    t->tcp_step = 5;
+    t->peer_tcp_dependent = 1;
+    t->peer_tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+    t->peer_tcp_step = 0;
+    assert(!op_addr_from_text(&t->peer_addr, "203.0.113.10", 33047));
+    t->remote_ports[OP_FAM_V4] = 33047;
+    op_socket local = socket_bound(0, "127.0.0.1", 0, 1);
+    assert(local >= 0);
+    t->local_port = socket_port(local);
+    op_close(local);
+    t->deadline = mono() + 10 * NS;
+
+    assert(tcp_local_stepped_vs_unpredictable(t) == 1);
+    t->tcp_scan = 3;
+    tcp_punch_dial(c, ti, mono());
+    assert(op_addr_port(&t->peer_addr) == 33047);
+
+    if (t->fd >= 0) {
+        op_close(t->fd);
+        t->fd = -1;
+    }
+    t->tcp_timeouts = 0;
+    t->tcp_attempts = 0;
+    t->tcp_scan = 0;
+    t->tcp_retry_at = 0;
+
+    for (unsigned k = 0; k < TCP_PUNCH_STEPPED_DIAL_ATTEMPTS - 1u; ++k) {
+        ++t->tcp_attempts;
+        errno = ETIMEDOUT;
+        tcp_punch_failed(c, ti, mono());
+        assert(t->listen_fd < 0);
+        assert(!t->spray_plan_birthday);
+        assert(t->spray_until == 0);
+        assert(t->tcp_scan == 0);
+        assert(t->tcp_retry_at > 0);
+    }
+
+    ++t->tcp_attempts;
+    errno = ETIMEDOUT;
+    tcp_punch_failed(c, ti, mono());
+    assert(t->listen_fd >= 0);
+    assert(t->spray_plan_birthday == 1);
+    assert(t->spray_until > 0);
+    assert(t->spray_plan_total > 0);
+    assert(t->tcp_retry_at == 0);
+
+    close_tunnel(c, ti, NULL);
+    assert(c->tcp_array_used == 0);
+    free(c);
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -3203,5 +3342,7 @@ int main(void) {
     tcp_predict_timeout_closes_array_without_leak();
     udp_birthday_sym_bands_and_hit_rate();
     stepped_dependent_peer_parks_on_refused();
+    tcp_predict_dense_stride_and_pool_ports();
+    local_stepped_peer_keeps_exact_port_before_spray();
     return 0;
 }

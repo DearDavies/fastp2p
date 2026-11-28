@@ -117,6 +117,17 @@
 /* Ports dialled from the peer's measured step; each one opens our filter towards
  * exactly the port its own allocator is about to use. */
 #define TCP_PUNCH_PREDICT_PORTS 20
+/* Dense contiguous forward span when predicting a stepped NAT4 peer: catches
+ * background-traffic drift (e.g. median step +5 when true allocator step is +1)
+ * without skipping intermediate ports. */
+#define TCP_PUNCH_PREDICT_DENSE 128
+/* Extra ports sampled from non-overlapping peer_pool spans (multi-chunk NAT4). */
+#define TCP_PUNCH_PREDICT_POOL_CAP 64u
+/* Dial patience when our own NAT4 has a predictable step while the peer is
+ * destination-dependent without a step: keep dialling the peer's exact reported
+ * port long enough for the peer to open its predicted window and park listening
+ * before falling back to a birthday spray. */
+#define TCP_PUNCH_STEPPED_DIAL_ATTEMPTS 12u
 /* Source-port array for the dialling side. A mapping that changes per destination
  * allocates one external port per (socket, destination) pair, so a single local
  * port gives the peer exactly one port to hit while the cone side's spray has to
@@ -3740,6 +3751,14 @@ static int tcp_peer_birthday(const tunnel *t) {
            (t->peer_tcp_mapping == FP_TCP_MAP_NONE ||
             t->peer_tcp_mapping == FP_TCP_MAP_UNPREDICTABLE);
 }
+static int tcp_local_stepped_vs_unpredictable(const tunnel *t) {
+    if (t->lan || !t->peer_addr.len || peer_is_local(&t->peer_addr))
+        return 0;
+    if (t->punch_role != TCP_PUNCH_AUTO)
+        return 0;
+    return t->tcp_step != 0 && t->peer_tcp_dependent &&
+           t->peer_tcp_step == 0 && t->peer_blade_count == 0;
+}
 static uint16_t tcp_birthday_port(tunnel *t, unsigned idx) {
     static const uint16_t steps[] = {251, 389, 509, 641, 769, 997, 1223, 1511};
     if (!t->tcp_birthday_step) {
@@ -4048,22 +4067,80 @@ static void tcp_punch_sweep(fastp2p_client *c, int index) {
 /* Dial the ports the peer's own allocator is about to use: the step it measured
  * towards the gateway is the step its mapping towards us takes, so each dial
  * opens our filter towards a port it will really appear from. */
+static void tcp_predict_append_unique(uint16_t *out, unsigned *count, unsigned cap, int port) {
+    if (port < 1 || port > 65535 || *count >= cap)
+        return;
+    uint16_t p = (uint16_t)port;
+    for (unsigned i = 0; i < *count; ++i)
+        if (out[i] == p)
+            return;
+    out[(*count)++] = p;
+}
+static unsigned tcp_predict_build_ports(const tunnel *t, uint16_t *out, unsigned cap) {
+    if (!t || !t->peer_tcp_step || !t->peer_tcp_last_port || !out || !cap)
+        return 0;
+    unsigned count = 0;
+    int dir = t->peer_tcp_step > 0 ? 1 : -1;
+    for (int d = 1; d <= TCP_PUNCH_PREDICT_DENSE && count < cap; ++d) {
+        int port = (int)t->peer_tcp_last_port + dir * d;
+        if (port < 1 || port > 65535)
+            break;
+        tcp_predict_append_unique(out, &count, cap, port);
+    }
+    for (int i = 1; i <= TCP_PUNCH_PREDICT_PORTS && count < cap; ++i) {
+        int port = (int)t->peer_tcp_last_port + t->peer_tcp_step * i;
+        if (port < 1 || port > 65535)
+            break;
+        tcp_predict_append_unique(out, &count, cap, port);
+    }
+    if (t->peer_pool_span_count > 0 && t->peer_pool_addr_count <= 1) {
+        unsigned pool_added = 0;
+        unsigned per_span = TCP_PUNCH_PREDICT_POOL_CAP / t->peer_pool_span_count;
+        if (per_span < 16u)
+            per_span = 16u;
+        for (unsigned s = 0; s < t->peer_pool_span_count && pool_added < TCP_PUNCH_PREDICT_POOL_CAP &&
+                             count < cap;
+             ++s) {
+            uint16_t lo = t->peer_pool_lo[s], hi = t->peer_pool_hi[s];
+            if (!lo || hi < lo)
+                continue;
+            unsigned width = (unsigned)hi - (unsigned)lo + 1u;
+            unsigned start = dir > 0 && width > per_span ? (unsigned)hi - per_span + 1u : (unsigned)lo;
+            unsigned end = dir < 0 && width > per_span ? (unsigned)lo + per_span - 1u : (unsigned)hi;
+            for (unsigned p = start; p <= end && pool_added < TCP_PUNCH_PREDICT_POOL_CAP && count < cap;
+                 ++p) {
+                unsigned before = count;
+                tcp_predict_append_unique(out, &count, cap, (int)p);
+                if (count > before)
+                    ++pool_added;
+            }
+        }
+    }
+    return count;
+}
 static void tcp_punch_predict(fastp2p_client *c, int index) {
     tunnel *t = &c->tunnels[index];
     int family = t->family >= 0 ? t->family : OP_FAM_V4;
     if (!t->peer_tcp_step || !t->peer_tcp_last_port || !t->peer_addr.len)
         return;
-    for (int i = 1; i <= TCP_PUNCH_PREDICT_PORTS; ++i) {
-        int port = (int)t->peer_tcp_last_port + t->peer_tcp_step * i;
-        if (port < 1 || port > 65535)
-            break;
+    uint16_t ports[TCP_PUNCH_PREDICT_DENSE + TCP_PUNCH_PREDICT_PORTS + TCP_PUNCH_PREDICT_POOL_CAP];
+    unsigned count = tcp_predict_build_ports(t, ports, (unsigned)(sizeof(ports) / sizeof(ports[0])));
+    unsigned sent = 0;
+    for (unsigned i = 0; i < count; ++i) {
         op_addr target = t->peer_addr;
-        op_addr_set_port(&target, (uint16_t)port);
+        op_addr_set_port(&target, ports[i]);
         op_socket fd = socket_bound(0, source_text(c, family), t->local_port, 1);
         if (fd < 0)
             continue;
         (void)op_connect(fd, &target.u.sa, target.len);
         op_close(fd);
+        ++sent;
+    }
+    if (sent > 0) {
+        char note[160];
+        snprintf(note, sizeof(note), "TCP punch predicted window: %u ports from %u (step %+d)",
+                 sent, (unsigned)t->peer_tcp_last_port, t->peer_tcp_step);
+        emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
     }
 }
 /* A cone mapping has one reachable port, so that side opens the window; a
@@ -4117,6 +4194,7 @@ static int punch_role_decide(const fastp2p_client *c, const tunnel *t) {
      * port it published to the gateway is already stale, so even an RST means
      * dial the predicted window and park listening after a few attempts. */
     int peer_kind = tcp_peer_kind(t);
+    int stepped_local = tcp_local_stepped_vs_unpredictable(t);
     int stale_refused = saved == ECONNREFUSED && peer_kind == TCP_PEER_MOVES &&
                         t->peer_tcp_step != 0 && !t->lan && !peer_is_local(&t->peer_addr);
     if (saved == ETIMEDOUT || stale_refused) {
@@ -4126,7 +4204,7 @@ static int punch_role_decide(const fastp2p_client *c, const tunnel *t) {
          * window wraps so a later pass retries the same ports, which also keeps
          * our own NAT filter open towards them. A stable peer is the exception:
          * its reported port is the reachable one, so there is no window to walk. */
-        if (saved == ETIMEDOUT && peer_kind != TCP_PEER_STABLE) {
+        if (saved == ETIMEDOUT && peer_kind != TCP_PEER_STABLE && !stepped_local) {
             if (t->tcp_scan < TCP_PUNCH_SCAN)
                 ++t->tcp_scan;
             else
@@ -4141,9 +4219,10 @@ static int punch_role_decide(const fastp2p_client *c, const tunnel *t) {
      * second its own SYN is filtered. A cone peer keeps the longer walk because
      * its reported port is usually the reachable one. */
     unsigned limit = t->punch_role == TCP_PUNCH_OPENER ? TCP_OPENER_QUICK_ATTEMPTS
-                   : peer_kind == TCP_PEER_MOVES      ? TCP_PUNCH_QUICK_ATTEMPTS
-                   : peer_kind == TCP_PEER_STABLE     ? TCP_PUNCH_STABLE_ATTEMPTS
-                                                      : TCP_PUNCH_STALE_ATTEMPTS;
+                   : stepped_local                     ? TCP_PUNCH_STEPPED_DIAL_ATTEMPTS
+                   : peer_kind == TCP_PEER_MOVES       ? TCP_PUNCH_QUICK_ATTEMPTS
+                   : peer_kind == TCP_PEER_STABLE      ? TCP_PUNCH_STABLE_ATTEMPTS
+                                                       : TCP_PUNCH_STALE_ATTEMPTS;
     if (t->tcp_timeouts >= limit) {
         if (peer_kind == TCP_PEER_MOVES) {
             /* Open our filter before parking: a listener cannot bind next to the
@@ -4582,7 +4661,7 @@ static void tcp_punch_dial(fastp2p_client *c, int index, uint64_t now) {
         int walk_family = t->family >= 0 ? t->family : OP_FAM_V4;
         uint16_t reported = t->remote_ports[walk_family];
         if (reported) {
-            if (t->tcp_scan && peer_kind != TCP_PEER_STABLE)
+            if (t->tcp_scan && peer_kind != TCP_PEER_STABLE && !tcp_local_stepped_vs_unpredictable(t))
                 op_addr_set_port(&t->peer_addr, tcp_scan_port(reported, t->tcp_scan));
             else
                 op_addr_set_port(&t->peer_addr, reported);
