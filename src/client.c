@@ -127,7 +127,8 @@
  * destination-dependent without a step: keep dialling the peer's exact reported
  * port long enough for the peer to open its predicted window and park listening
  * before falling back to a birthday spray. */
-#define TCP_PUNCH_STEPPED_DIAL_ATTEMPTS 12u
+#define TCP_PUNCH_STEPPED_DIAL_ATTEMPTS 8u
+#define TCP_PUNCH_STEPPED_ATTEMPT_MS 650u
 /* Source-port array for the dialling side. A mapping that changes per destination
  * allocates one external port per (socket, destination) pair, so a single local
  * port gives the peer exactly one port to hit while the cone side's spray has to
@@ -280,10 +281,13 @@ enum { TCP_PUNCH_AUTO, TCP_PUNCH_OPENER, TCP_PUNCH_DIALER };
  * band (~2,032 packets/mappings, staying safely within carrier CGNAT quotas)
  * across the peer's directional window, and give an Easy-Sym sender 8 passes
  * (2,048 random ports) so all bands overlap with >92-98% single-round hits. */
-#define UDP_BIRTHDAY_SYM_ARRAY 127u
-#define UDP_BIRTHDAY_SYM_BAND 16u
+#define UDP_BIRTHDAY_SYM_ARRAY 255u
+#define UDP_BIRTHDAY_SYM_BAND 24u
 #define UDP_BIRTHDAY_SYM_MAX_BANDS 4u
+#define UDP_BIRTHDAY_SYM_SPAN (UDP_BIRTHDAY_SYM_BAND * UDP_BIRTHDAY_SYM_MAX_BANDS)
 #define UDP_BIRTHDAY_SYM_SPRAY_ROUNDS 8u
+#define UDP_BIRTHDAY_SYM_PACED_PASSES 4u
+#define UDP_BIRTHDAY_SYM_PACED_SLOTS 24u
 #define WIRE_VERSION FASTP2P_VERSION
 #define WIRE_PROTOCOL "fastp2p2"
 /* A datagram larger than its buffer must be recognised as truncated instead of
@@ -4712,7 +4716,9 @@ static void tcp_punch_dial(fastp2p_client *c, int index, uint64_t now) {
     }
     /* A refused dial returns at once, but a silently dropped one would spend the
      * whole window on a single attempt. Bound it so the retry budget survives. */
-    t->tcp_attempt_deadline = now + TCP_PUNCH_ATTEMPT_MS * MS;
+    unsigned attempt_ms = tcp_local_stepped_vs_unpredictable(t) ? TCP_PUNCH_STEPPED_ATTEMPT_MS
+                                                                : TCP_PUNCH_ATTEMPT_MS;
+    t->tcp_attempt_deadline = now + attempt_ms * MS;
     /* The v1 punch has no initiator role to answer with: both ends keep their
      * listener and both dial, so the port must not be taken away from them. */
     if (!t->tcp_v2) {
@@ -7029,12 +7035,12 @@ static void send_udp_punch_window(const tunnel *t, op_socket fd, op_addr peer,
 }
 
 static unsigned send_udp_punch_window_slice(const tunnel *t, op_socket fd, op_addr peer,
-                                            json_object *message, uint16_t offset,
-                                            uint16_t count) {
-    if (t->sym_split || !t->sym_count || !count)
+                                            json_object *message, uint16_t total_span,
+                                            uint16_t offset, uint16_t count) {
+    if (t->sym_split || !total_span || !count)
         return 0;
-    uint16_t start = sym_window_base(t->sym_base, t->sym_up, t->sym_count);
-    uint16_t span = sym_window_span(t->sym_base, t->sym_up, t->sym_count);
+    uint16_t start = sym_window_base(t->sym_base, t->sym_up, total_span);
+    uint16_t span = sym_window_span(t->sym_base, t->sym_up, total_span);
     unsigned sent = 0;
     for (uint16_t i = offset; i < span && (unsigned)(i - offset) < count; ++i) {
         op_addr_set_port(&peer, (uint16_t)(t->sym_up ? start + i : start - i));
@@ -7044,10 +7050,29 @@ static unsigned send_udp_punch_window_slice(const tunnel *t, op_socket fd, op_ad
     return sent;
 }
 
-static unsigned udp_birthday_sym_bands(uint16_t sym_count) {
+static uint16_t udp_birthday_sym_span(uint16_t sym_count) {
     if (!sym_count)
         return 0;
-    unsigned bands = ((unsigned)sym_count + UDP_BIRTHDAY_SYM_BAND - 1u) / UDP_BIRTHDAY_SYM_BAND;
+    return sym_count > UDP_BIRTHDAY_SYM_SPAN ? sym_count : (uint16_t)UDP_BIRTHDAY_SYM_SPAN;
+}
+static unsigned udp_birthday_pass_slots(int own_kind, unsigned pass) {
+    if (own_kind && pass < UDP_BIRTHDAY_SYM_PACED_PASSES)
+        return UDP_BIRTHDAY_SYM_PACED_SLOTS;
+    return UDP_BIRTHDAY_SLOTS_PER_PASS;
+}
+static unsigned udp_birthday_pass_base(int own_kind, unsigned pass) {
+    if (!own_kind)
+        return pass * UDP_BIRTHDAY_SLOTS_PER_PASS;
+    if (pass < UDP_BIRTHDAY_SYM_PACED_PASSES)
+        return pass * UDP_BIRTHDAY_SYM_PACED_SLOTS;
+    return UDP_BIRTHDAY_SYM_PACED_PASSES * UDP_BIRTHDAY_SYM_PACED_SLOTS +
+           (pass - UDP_BIRTHDAY_SYM_PACED_PASSES) * UDP_BIRTHDAY_SLOTS_PER_PASS;
+}
+static unsigned udp_birthday_sym_bands(uint16_t sym_count) {
+    uint16_t target = udp_birthday_sym_span(sym_count);
+    if (!target)
+        return 0;
+    unsigned bands = ((unsigned)target + UDP_BIRTHDAY_SYM_BAND - 1u) / UDP_BIRTHDAY_SYM_BAND;
     return bands > UDP_BIRTHDAY_SYM_MAX_BANDS ? UDP_BIRTHDAY_SYM_MAX_BANDS : bands;
 }
 
@@ -7491,13 +7516,14 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
         if (burst) {
             unsigned pass = (unsigned)t->sym_sprayed++;
             t->sym_spray_at = now + SYM_SPRAY_GAP;
-            send_udp_punch_window(t, t->fd, peer, message, t->sym_count);
+            uint16_t target_span = birthday_sym_rx ? udp_birthday_sym_span(t->sym_count) : t->sym_count;
+            send_udp_punch_window(t, t->fd, peer, message, target_span);
             if (birthday_sym_rx) {
                 uint16_t offset = (uint16_t)(pass * UDP_BIRTHDAY_SYM_BAND);
-                uint16_t span = sym_window_span(t->sym_base, t->sym_up, t->sym_count);
+                uint16_t span = sym_window_span(t->sym_base, t->sym_up, target_span);
                 for (unsigned i = 0; i < t->udp_candidate_count; ++i) {
                     send_udp_punch_window_slice(t, t->udp_candidates[i], peer, message,
-                                                offset, UDP_BIRTHDAY_SYM_BAND);
+                                                target_span, offset, UDP_BIRTHDAY_SYM_BAND);
                     if (pass == 0)
                         udp_packet(t->udp_candidates[i], &peer, 4, 0, message);
                 }
@@ -7547,16 +7573,20 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                 }
             } else if (birthday_burst) {
                 unsigned pass = (unsigned)t->sym_sprayed++;
-                t->sym_spray_at = now + UDP_BIRTHDAY_SPRAY_GAP;
-                if (pass == 0) {
+                t->sym_spray_at = now + ((t->udp_punch_kind && pass < UDP_BIRTHDAY_SYM_PACED_PASSES)
+                                             ? SYM_SPRAY_GAP
+                                             : UDP_BIRTHDAY_SPRAY_GAP);
+                if (pass == 0 && !t->udp_punch_kind) {
                     if (t->sym_base)
                         send_udp_centered(t->fd, peer, message, t->sym_base, 64, 1);
                     if (t->sym_alt_base)
                         send_udp_centered(t->fd, peer, message, t->sym_alt_base, 32, 1);
                 }
+                unsigned slots = udp_birthday_pass_slots(t->udp_punch_kind, pass);
+                unsigned base_idx = udp_birthday_pass_base(t->udp_punch_kind, pass);
                 unsigned sent = 0;
-                for (unsigned s = 0; s < UDP_BIRTHDAY_SLOTS_PER_PASS; ++s) {
-                    uint16_t port = udp_birthday_port(t, pass * UDP_BIRTHDAY_SLOTS_PER_PASS + s);
+                for (unsigned s = 0; s < slots; ++s) {
+                    uint16_t port = udp_birthday_port(t, base_idx + s);
                     op_addr dst = peer;
                     op_addr_set_port(&dst, port);
                     if (!udp_packet(t->fd, &dst, 4, 0, message))

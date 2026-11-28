@@ -2866,12 +2866,30 @@ static void tcp_predict_timeout_closes_array_without_leak(void) {
 
 static void udp_birthday_sym_bands_and_hit_rate(void) {
     assert(udp_birthday_sym_bands(0) == 0);
-    assert(udp_birthday_sym_bands(16) == 1);
-    assert(udp_birthday_sym_bands(17) == 2);
+    assert(udp_birthday_sym_span(50) == UDP_BIRTHDAY_SYM_SPAN);
+    assert(udp_birthday_sym_span(50) == 96);
+    assert(udp_birthday_sym_bands(16) == UDP_BIRTHDAY_SYM_MAX_BANDS);
     assert(udp_birthday_sym_bands(50) == 4);
     assert(udp_birthday_sym_bands(100) == UDP_BIRTHDAY_SYM_MAX_BANDS);
+    for (unsigned p = 0; p < UDP_BIRTHDAY_SYM_PACED_PASSES; ++p)
+        assert(udp_birthday_pass_slots(1, p) == 24);
+    for (unsigned p = UDP_BIRTHDAY_SYM_PACED_PASSES; p < UDP_BIRTHDAY_SYM_SPRAY_ROUNDS; ++p)
+        assert(udp_birthday_pass_slots(1, p) == 256);
+    assert(udp_birthday_pass_slots(0, 0) == 256);
 
-    unsigned total = UDP_BIRTHDAY_SLOTS_PER_PASS * UDP_BIRTHDAY_SYM_SPRAY_ROUNDS;
+    unsigned seq = 0;
+    for (unsigned p = 0; p < UDP_BIRTHDAY_SYM_SPRAY_ROUNDS; ++p) {
+        unsigned slots = udp_birthday_pass_slots(1, p);
+        unsigned base = udp_birthday_pass_base(1, p);
+        for (unsigned s = 0; s < slots; ++s) {
+            assert(base + s == seq);
+            ++seq;
+        }
+    }
+    assert(seq == 1120);
+
+    /* Address-dependent Easy-Sym (all 1,120 sender ports stay open across 256 sockets): */
+    unsigned total = seq;
     unsigned hits = 0;
     uint64_t rng = 0xa0761d6478bd642fULL;
     for (unsigned trial = 0; trial < 200; ++trial) {
@@ -2893,8 +2911,32 @@ static void udp_birthday_sym_bands_and_hit_rate(void) {
             ++hits;
         free(rx_map);
     }
-    printf("UDP birthday-sym Monte-Carlo hit rate (128 x 2048): %u/200\n", hits);
-    assert(hits >= 190);
+    printf("UDP birthday-sym Address-Dep Monte-Carlo hit rate (256 x 1120): %u/200\n", hits);
+    assert(hits >= 185);
+
+    /* Address-and-Port-Dependent Easy-Sym lock-step (first 96 sender ports match 96 rx bands): */
+    unsigned lockstep_hits = 0;
+    for (unsigned trial = 0; trial < 200; ++trial) {
+        tunnel st = {0};
+        uint8_t *rx_map = calloc(65536, 1);
+        assert(rx_map);
+        for (unsigned r = 0; r < UDP_BIRTHDAY_SYM_ARRAY + 1u; ++r) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            rx_map[1024u + ((rng >> 32) % 64512u)] = 1;
+        }
+        int matched = 0;
+        for (unsigned idx = 0; idx < UDP_BIRTHDAY_SYM_SPAN; ++idx) {
+            if (rx_map[udp_birthday_port(&st, idx)]) {
+                matched = 1;
+                break;
+            }
+        }
+        if (matched)
+            ++lockstep_hits;
+        free(rx_map);
+    }
+    printf("UDP birthday-sym Lock-step Monte-Carlo hit rate (256 x 96): %u/200\n", lockstep_hits);
+    assert(lockstep_hits >= 40);
 }
 
 static void stepped_dependent_peer_parks_on_refused(void) {
@@ -3051,8 +3093,10 @@ static void local_stepped_peer_keeps_exact_port_before_spray(void) {
 
     assert(tcp_local_stepped_vs_unpredictable(t) == 1);
     t->tcp_scan = 3;
-    tcp_punch_dial(c, ti, mono());
+    uint64_t dial_now = mono();
+    tcp_punch_dial(c, ti, dial_now);
     assert(op_addr_port(&t->peer_addr) == 33047);
+    assert(t->tcp_attempt_deadline >= dial_now + TCP_PUNCH_STEPPED_ATTEMPT_MS * MS);
 
     if (t->fd >= 0) {
         op_close(t->fd);
