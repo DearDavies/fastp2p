@@ -3132,6 +3132,52 @@ static void local_stepped_peer_keeps_exact_port_before_spray(void) {
     free(c);
 }
 
+static void dual_nat4_tcp_rotates_port_on_timeout_and_uses_fresh_dial_port(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    c->node_id = op_node_id("local-dual-nat4");
+    strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+
+    tunnel chk = {0};
+    chk.family = OP_FAM_V4;
+    chk.punch_role = TCP_PUNCH_AUTO;
+    chk.local_port = 52001;
+    assert(!op_addr_from_text(&chk.peer_addr, "203.0.113.10", 34471));
+    chk.tcp_step = 1;
+    chk.peer_tcp_dependent = 1;
+    chk.peer_tcp_step = 0;
+    assert(tcp_punch_dial_local_port(&chk) == 0);
+    chk.tcp_step = 0;
+    assert(tcp_punch_dial_local_port(&chk) == 52001);
+    chk.tcp_step = 1;
+    chk.peer_tcp_dependent = 0;
+    assert(tcp_punch_dial_local_port(&chk) == 52001);
+
+    c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+    punch_port_note(c, "peer-nat4", 34471);
+    assert(punch_port_get(c, "peer-nat4") == 34471);
+    int ti = new_tunnel(c, "peer-nat4", 981u, FASTP2P_TRANSPORT_TCP, 1);
+    assert(ti >= 0);
+    tunnel *t = &c->tunnels[ti];
+    t->state = T_TCP_CONNECT;
+    t->peer_tcp_dependent = 1;
+    close_tunnel(c, ti, "TCP punch timed out");
+    assert(punch_port_get(c, "peer-nat4") == 0);
+
+    c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_STABLE;
+    punch_port_note(c, "peer-stable", 34471);
+    assert(punch_port_get(c, "peer-stable") == 34471);
+    int sti = new_tunnel(c, "peer-stable", 982u, FASTP2P_TRANSPORT_TCP, 1);
+    assert(sti >= 0);
+    tunnel *st = &c->tunnels[sti];
+    st->state = T_TCP_CONNECT;
+    st->peer_tcp_dependent = 1;
+    close_tunnel(c, sti, "TCP punch timed out");
+    assert(punch_port_get(c, "peer-stable") == 34471);
+
+    free(c);
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -3388,5 +3434,6 @@ int main(void) {
     stepped_dependent_peer_parks_on_refused();
     tcp_predict_dense_stride_and_pool_ports();
     local_stepped_peer_keeps_exact_port_before_spray();
+    dual_nat4_tcp_rotates_port_on_timeout_and_uses_fresh_dial_port();
     return 0;
 }

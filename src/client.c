@@ -1901,6 +1901,10 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
      * next offer skips it; a hop that served traffic is not held against it. */
     if (t->relay_wait && t->peer[0])
         copy_string(failed_relay, sizeof(failed_relay), t->peer);
+    if (reason && t->transport == FASTP2P_TRANSPORT_TCP && t->state == T_TCP_CONNECT &&
+        !t->lan && t->peer_tcp_dependent &&
+        c->tcp_nat.family[OP_FAM_V4].type == FP_NAT_DEPENDENT)
+        punch_port_forget(c, t->peer);
     t->state = T_FREE;
     for (int i = 0; i < NO; ++i)
         if (c->overlays[i].used && c->overlays[i].tunnel_index == index)
@@ -3763,6 +3767,9 @@ static int tcp_local_stepped_vs_unpredictable(const tunnel *t) {
     return t->tcp_step != 0 && t->peer_tcp_dependent &&
            t->peer_tcp_step == 0 && t->peer_blade_count == 0;
 }
+static uint16_t tcp_punch_dial_local_port(const tunnel *t) {
+    return tcp_local_stepped_vs_unpredictable(t) ? 0 : t->local_port;
+}
 static uint16_t tcp_birthday_port(tunnel *t, unsigned idx) {
     static const uint16_t steps[] = {251, 389, 509, 641, 769, 997, 1223, 1511};
     if (!t->tcp_birthday_step) {
@@ -4752,7 +4759,8 @@ static void tcp_punch_dial(fastp2p_client *c, int index, uint64_t now) {
         op_close(t->fd);
         t->fd = -1;
     }
-    t->fd = socket_bound(0, c->local_ip[t->family >= 0 ? t->family : OP_FAM_V4], t->local_port, 1);
+    uint16_t dial_port = tcp_punch_dial_local_port(t);
+    t->fd = socket_bound(0, c->local_ip[t->family >= 0 ? t->family : OP_FAM_V4], dial_port, 1);
     /* Name the address actually dialled: the old wording claimed "the mapped
      * source port" even on a LAN punch, which made a failed direct attempt
      * impossible to tell apart from a NAT problem. */
@@ -4762,13 +4770,15 @@ static void tcp_punch_dial(fastp2p_client *c, int index, uint64_t now) {
     int family_index = t->family >= 0 ? t->family : OP_FAM_V4;
     if (addr_text_set(c->local_ip[family_index]))
         snprintf(local, sizeof(local), "%s", c->local_ip[family_index]);
+    unsigned shown_local = dial_port ? (unsigned)dial_port
+                                     : (t->fd >= 0 ? (unsigned)socket_port(t->fd) : (unsigned)t->local_port);
     char message[192];
     /* Name the port dialled and the port this side advertises: with a cone mapping
      * the peer can only reach us at the advertised port, so the two have to be the
      * mapping and the local port of the very same socket. */
     snprintf(message, sizeof(message),
              "TCP punch connect attempt %u to %s:%u from %s:%u adv=%u%s", t->tcp_attempts,
-             target, (unsigned)op_addr_port(&shown), local, (unsigned)t->local_port,
+             target, (unsigned)op_addr_port(&shown), local, shown_local,
              (unsigned)t->mapped_port, t->lan ? " (LAN)" : "");
     /* Same throttle as the failure line: a stuck round must not bury the log. */
     if (t->tcp_attempts <= 3 || t->tcp_attempts % 10 == 0)
