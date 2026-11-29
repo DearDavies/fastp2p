@@ -66,7 +66,7 @@ rm -rf "$stage"
 mkdir -p "$stage/bin"
 cp "$build/fastp2p" "$stage/bin/fastp2p"
 "${binutils}-strip" --strip-all "$stage/bin/fastp2p"
-for doc in README.md PLATFORMS-ZH.md LICENSE; do
+for doc in README.md LICENSE; do
   [[ -f $repository/$doc ]] && cp "$repository/$doc" "$stage/"
 done
 archive=$out/fastp2p-linux-static-$arch.tar.gz

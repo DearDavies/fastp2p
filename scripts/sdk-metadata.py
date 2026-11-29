@@ -8,9 +8,7 @@ import shutil
 PROJECT = Path(__file__).resolve().parents[1]
 SDK_FILES = {
     name: name for name in (
-        'LICENSE', 'README.md', 'PLATFORMS-ZH.md', 'SOCKS5-ZH.md', 'THIRD_PARTY.md',
-        'NODE-STORAGE-ZH.md', 'NAT-TRAVERSAL-ZH.md', 'VALIDATION-ZH.md', 'UPGRADE-ZH.md',
-        'WINDOWS-INSTALL-ZH.md', 'docs/tcp-punch.md', 'docs/performance-20261112.md',
+        'LICENSE', 'README.md',
         'config.example.json', 'config.socks5.example.json', 'deps.lock.json',
         'include/fastp2p.h', 'examples/embed.c',
     )

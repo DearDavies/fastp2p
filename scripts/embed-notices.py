@@ -10,7 +10,9 @@ p.add_argument('--wintun-license', type=Path)
 p.add_argument('--output', required=True)
 args = p.parse_args()
 root = Path(__file__).resolve().parents[1]
-files = [('fastp2p LICENSE', root/'LICENSE'), ('Third-party notices', root/'THIRD_PARTY.md')]
+files = [('fastp2p LICENSE', root/'LICENSE')]
+if (root/'THIRD_PARTY.md').is_file():
+    files.append(('Third-party notices', root/'THIRD_PARTY.md'))
 if args.prefix:
     sources = Path(args.prefix).parent.parent/'sources'
     for name, item in json.loads((root/'deps.lock.json').read_text()).items():
