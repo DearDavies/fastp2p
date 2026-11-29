@@ -135,6 +135,8 @@ int op_getpeername(op_socket fd, struct sockaddr *address, op_socklen *length);
 int op_setsockopt(op_socket fd, int level, int option, const void *value, op_socklen length);
 int op_getsockopt(op_socket fd, int level, int option, void *value, op_socklen *length);
 int op_reuse_socket(op_socket fd);
+/* IPv4-only: sets IPPROTO_IP / IP_TTL on an AF_INET socket. */
+int op_set_ip_ttl(op_socket fd, int ttl);
 int op_address_equal(const struct sockaddr *a, op_socklen alen, const struct sockaddr *b,
                      op_socklen blen);
 int op_poll(op_pollfd *fds, unsigned count, int timeout);

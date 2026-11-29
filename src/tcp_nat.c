@@ -27,12 +27,8 @@
 typedef struct {
     char host[254];
     uint16_t port;
+    uint32_t tag;
 } fp_tcp_resolve_job;
-typedef struct {
-    op_addr address;
-    uint16_t port;
-    int ok;
-} fp_tcp_resolve_answer;
 struct fp_tcp_resolver {
 #ifdef _WIN32
     HANDLE thread;
@@ -98,11 +94,13 @@ static void *resolver_worker(void *arg) {
     for (;;) {
         char host[254];
         uint16_t port = 0;
+        uint32_t tag = 0;
         int have = 0, stop = 0;
         resolver_lock(r);
         if (r->job_count) {
             memcpy(host, r->jobs[r->job_head].host, sizeof(host));
             port = r->jobs[r->job_head].port;
+            tag = r->jobs[r->job_head].tag;
             r->job_head = (r->job_head + 1) % FP_TCP_RESOLVE_QUEUE;
             --r->job_count;
             have = 1;
@@ -117,6 +115,7 @@ static void *resolver_worker(void *arg) {
         fp_tcp_resolve_answer answer;
         memset(&answer, 0, sizeof(answer));
         answer.port = port;
+        answer.tag = tag;
         answer.ok = r->resolve && !r->resolve(host, port, &answer.address);
         resolver_lock(r);
         if (r->answer_count < FP_TCP_RESOLVE_QUEUE) {
@@ -142,37 +141,33 @@ static void *resolver_worker(void *arg) {
     return NULL;
 #endif
 }
-static int resolver_start(fp_tcp_nat *s) {
-    if (s->resolver)
-        return 1;
+fp_tcp_resolver *fp_resolver_start(fp_tcp_resolve_fn resolve) {
     fp_tcp_resolver *r = calloc(1, sizeof(*r));
     if (!r)
-        return 0;
-    r->resolve = s->resolve ? s->resolve : platform_resolve;
+        return NULL;
+    r->resolve = resolve ? resolve : platform_resolve;
 #ifdef _WIN32
     InitializeSRWLock(&r->lock);
     r->thread = (HANDLE)_beginthreadex(NULL, 0, resolver_worker, r, 0, NULL);
     if (!r->thread) {
         free(r);
-        return 0;
+        return NULL;
     }
 #else
     if (pthread_mutex_init(&r->lock, NULL)) {
         free(r);
-        return 0;
+        return NULL;
     }
     if (pthread_create(&r->thread, NULL, resolver_worker, r)) {
         pthread_mutex_destroy(&r->lock);
         free(r);
-        return 0;
+        return NULL;
     }
 #endif
     r->started = 1;
-    s->resolver = r;
-    return 1;
+    return r;
 }
-static void resolver_stop(fp_tcp_nat *s, int wait) {
-    fp_tcp_resolver *r = s->resolver;
+void fp_resolver_stop(fp_tcp_resolver *r, int wait) {
     if (!r)
         return;
     resolver_lock(r);
@@ -183,7 +178,6 @@ static void resolver_stop(fp_tcp_nat *s, int wait) {
     if (!wait)
         r->orphan = 1;
     resolver_unlock(r);
-    s->resolver = NULL;
     if (!wait) {
 #ifdef _WIN32
         CloseHandle(r->thread);
@@ -203,6 +197,51 @@ static void resolver_stop(fp_tcp_nat *s, int wait) {
 #endif
     free(r);
 }
+int fp_resolver_submit(fp_tcp_resolver *r, const char *host, uint16_t port, uint32_t tag) {
+    if (!r || !host || !*host)
+        return 0;
+    if (!resolver_trylock(r))
+        return 0;
+    int room = r->job_count < FP_TCP_RESOLVE_QUEUE;
+    if (room) {
+        unsigned slot = (r->job_head + r->job_count) % FP_TCP_RESOLVE_QUEUE;
+        snprintf(r->jobs[slot].host, sizeof(r->jobs[slot].host), "%s", host);
+        r->jobs[slot].port = port;
+        r->jobs[slot].tag = tag;
+        ++r->job_count;
+    }
+    resolver_unlock(r);
+    return room;
+}
+unsigned fp_resolver_drain(fp_tcp_resolver *r, fp_tcp_resolve_answer *out, unsigned max) {
+    if (!r || !out || !max)
+        return 0;
+    if (!resolver_trylock(r))
+        return 0;
+    unsigned n = 0;
+    while (n < max && r->answer_count) {
+        out[n] = r->answers[r->answer_head];
+        ++n;
+        r->answer_head = (r->answer_head + 1) % FP_TCP_RESOLVE_QUEUE;
+        --r->answer_count;
+    }
+    resolver_unlock(r);
+    return n;
+}
+int fp_resolver_running(const fp_tcp_resolver *r) {
+    return r && r->started;
+}
+static int resolver_start(fp_tcp_nat *s) {
+    if (s->resolver)
+        return 1;
+    s->resolver = fp_resolver_start(s->resolve);
+    return s->resolver != NULL;
+}
+static void resolver_stop(fp_tcp_nat *s, int wait) {
+    fp_tcp_resolver *r = s->resolver;
+    s->resolver = NULL;
+    fp_resolver_stop(r, wait);
+}
 /* Queue every name of the list. False means "no worker, or the queue would not take them":
  * the caller falls back to the incremental walk and nothing is lost. */
 static int resolver_submit(fp_tcp_nat *s, const fp_stun_server *servers, unsigned count) {
@@ -216,28 +255,14 @@ static int resolver_submit(fp_tcp_nat *s, const fp_stun_server *servers, unsigne
         unsigned slot = (r->job_head + r->job_count) % FP_TCP_RESOLVE_QUEUE;
         snprintf(r->jobs[slot].host, sizeof(r->jobs[slot].host), "%s", servers[i].host);
         r->jobs[slot].port = servers[i].port;
+        r->jobs[slot].tag = i;
         ++r->job_count;
     }
     resolver_unlock(r);
     return room;
 }
 static unsigned resolver_drain(fp_tcp_nat *s, fp_tcp_resolve_answer *out, unsigned max) {
-    fp_tcp_resolver *r = s->resolver;
-    if (!r || !max)
-        return 0;
-    if (!resolver_trylock(r))
-        return 0;
-    unsigned n = 0;
-    while (n < max && r->answer_count) {
-        out[n].address = r->answers[r->answer_head].address;
-        out[n].port = r->answers[r->answer_head].port;
-        out[n].ok = r->answers[r->answer_head].ok;
-        ++n;
-        r->answer_head = (r->answer_head + 1) % FP_TCP_RESOLVE_QUEUE;
-        --r->answer_count;
-    }
-    resolver_unlock(r);
-    return n;
+    return fp_resolver_drain(s->resolver, out, max);
 }
 void fp_tcp_nat_set_resolver(fp_tcp_nat *s, fp_tcp_resolve_fn resolve) {
     if (s)
@@ -615,6 +640,7 @@ static void slot_step(fp_tcp_family *k, int family, fp_tcp_slot *s, uint64_t now
         if (parsed > 0) {
             k->cycle_mapped[index] = mapped;
             k->cycle_ok[index] = 1;
+            k->last_sample_at = now;
         }
         slot_release(k, s);
     }
@@ -1003,6 +1029,7 @@ fp_tcp_family *fp_tcp_alloc_sample_start(const op_addr *gateway, unsigned count)
     }
     sample->fresh_source = 1;
     sample->sequential = 1;
+    sample->started_at = op_monotonic_ns();
     sample->slot_timeout_ns = ALLOC_SAMPLE_TIMEOUT;
     for (unsigned i = 0; i < count; ++i) {
         sample->targets[i].address = *gateway;

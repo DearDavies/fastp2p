@@ -3302,6 +3302,303 @@ static void tcp_alloc_sample_fallback_and_fresh_pool_span(void) {
     free(c);
 }
 
+static void cross_stepped_diagonals_low_ttl_preserve_and_drift(void) {
+    /* 1. Exhaustive TCP anti-parallel cross-diagonal collision proof across all
+     * 4 step-sign pairs and all drift pairs (a, b) with a + b <= H - 2. */
+    const int dirs[2] = {1, -1};
+    const uint16_t base_a = 20000u, base_b = 30000u;
+    for (int da = 0; da < 2; ++da) {
+        for (int db = 0; db < 2; ++db) {
+            int dir_a = dirs[da], dir_b = dirs[db];
+            tunnel ti = {0}, tr = {0};
+            ti.initiator = 1;
+            ti.peer_tcp_last_port = base_b;
+            ti.peer_tcp_step = dir_b;
+            tr.initiator = 0;
+            tr.peer_tcp_last_port = base_a;
+            tr.peer_tcp_step = dir_a;
+
+            uint16_t ports_a[TCP_CROSS_HALF * 2u], ports_b[TCP_CROSS_HALF * 2u];
+            unsigned na = tcp_cross_build_ports(&ti, 0, ports_a,
+                                                (unsigned)(sizeof(ports_a) / sizeof(ports_a[0])));
+            unsigned nb = tcp_cross_build_ports(&tr, 0, ports_b,
+                                                (unsigned)(sizeof(ports_b) / sizeof(ports_b[0])));
+            assert(na == TCP_CROSS_HALF * 2u && nb == TCP_CROSS_HALF * 2u);
+            assert_ports_unique(ports_a, na);
+            assert_ports_unique(ports_b, nb);
+
+            for (unsigned a = 0; a <= TCP_CROSS_HALF - 2u; ++a) {
+                for (unsigned b = 0; a + b <= TCP_CROSS_HALF - 2u; ++b) {
+                    int hit = 0;
+                    for (unsigned k = 0; k < na && !hit; ++k) {
+                        uint16_t src_a = (uint16_t)((int)base_a + dir_a * (int)(a + k + 1u));
+                        uint16_t dst_a = ports_a[k];
+                        for (unsigned m = 0; m < nb; ++m) {
+                            uint16_t src_b = (uint16_t)((int)base_b + dir_b * (int)(b + m + 1u));
+                            uint16_t dst_b = ports_b[m];
+                            if (src_a == dst_b && src_b == dst_a) {
+                                hit = 1;
+                                break;
+                            }
+                        }
+                    }
+                    assert(hit);
+                }
+            }
+        }
+    }
+
+    /* 2. Exhaustive UDP anti-parallel cross-diagonal collision proof for both up=1/0. */
+    for (int ua = 0; ua < 2; ++ua) {
+        for (int ub = 0; ub < 2; ++ub) {
+            int dir_a = ua ? 1 : -1, dir_b = ub ? 1 : -1;
+            uint16_t ports_a[SYM_WINDOW_MAX * 2u], ports_b[SYM_WINDOW_MAX * 2u];
+            unsigned na = udp_cross_sym_ports(base_b, ub, 0, SYM_WINDOW_MAX, ports_a,
+                                              (unsigned)(sizeof(ports_a) / sizeof(ports_a[0])));
+            unsigned nb = udp_cross_sym_ports(base_a, ua, 1, SYM_WINDOW_MAX, ports_b,
+                                              (unsigned)(sizeof(ports_b) / sizeof(ports_b[0])));
+            assert(na == SYM_WINDOW_MAX * 2u && nb == SYM_WINDOW_MAX * 2u);
+            assert_ports_unique(ports_a, na);
+            assert_ports_unique(ports_b, nb);
+
+            for (unsigned a = 0; a <= SYM_WINDOW_MAX - 2u; ++a) {
+                for (unsigned b = 0; a + b <= SYM_WINDOW_MAX - 2u; ++b) {
+                    int hit = 0;
+                    for (unsigned k = 0; k < na && !hit; ++k) {
+                        uint16_t src_a = (uint16_t)((int)base_a + dir_a * (int)(a + k + 1u));
+                        uint16_t dst_a = ports_a[k];
+                        for (unsigned m = 0; m < nb; ++m) {
+                            uint16_t src_b = (uint16_t)((int)base_b + dir_b * (int)(b + m + 1u));
+                            uint16_t dst_b = ports_b[m];
+                            if (src_a == dst_b && src_b == dst_a) {
+                                hit = 1;
+                                break;
+                            }
+                        }
+                    }
+                    assert(hit);
+                }
+            }
+        }
+    }
+
+    /* 3. Low-TTL socket helper. */
+    op_socket sock = op_socket_open(AF_INET, SOCK_STREAM, 0);
+    assert(sock >= 0);
+    assert(op_set_ip_ttl(sock, TCP_PUNCH_OPEN_TTL) == 0);
+    assert(op_set_ip_ttl(sock, TCP_PUNCH_DEFAULT_TTL) == 0);
+    assert(op_set_ip_ttl(sock, 0) < 0);
+    assert(op_set_ip_ttl(sock, 256) < 0);
+    op_close(sock);
+
+    /* 4. 5G port-preservation low-conflict port selection. */
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+    c->tcp_preserve_seen = 4;
+    c->tcp_preserve_hits = 2;
+    assert(tcp_prefer_low_conflict_port(c) == 1);
+    c->tcp_preserve_hits = 1;
+    assert(tcp_prefer_low_conflict_port(c) == 0);
+    c->tcp_preserve_hits = 3;
+    c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_STABLE;
+    assert(tcp_prefer_low_conflict_port(c) == 0);
+    for (int i = 0; i < 100; ++i) {
+        uint16_t p = tcp_pick_low_conflict_port();
+        assert(p >= TCP_PRESERVE_PORT_MIN && p < TCP_PRESERVE_PORT_MIN + TCP_PRESERVE_PORT_SPAN);
+    }
+
+    /* 5. Background drift-rate calculation and prediction shift + backfill. */
+    fp_tcp_family clean = {0};
+    clean.samples = 4;
+    uint64_t now = mono();
+    clean.started_at = now - 200 * MS;
+    const uint16_t clean_ports[] = {19121, 19122, 19123, 19124};
+    for (unsigned i = 0; i < 4; ++i)
+        assert(!op_addr_from_text(&clean.mapped[i], "120.231.108.212", clean_ports[i]));
+    assert(tcp_alloc_bg_rate(&clean, 1, now) == 0);
+
+    fp_tcp_family drifted = {0};
+    drifted.samples = 4;
+    drifted.started_at = now - 500 * MS;
+    const uint16_t drift_ports[] = {19100, 19108, 19116, 19123};
+    for (unsigned i = 0; i < 4; ++i)
+        assert(!op_addr_from_text(&drifted.mapped[i], "120.231.108.212", drift_ports[i]));
+    assert(tcp_alloc_bg_rate(&drifted, 1, now) == 40);
+    /* Trailing probe timeout after the last successful sample must not dilute dt_ns. */
+    drifted.last_sample_at = now;
+    assert(tcp_alloc_bg_rate(&drifted, 1, now + 2 * NS) == 40);
+
+    /* 5b. Non-unit step without background traffic must report 0 drift, and
+     * 65535 -> 1024 wrap-around must not clamp to max drift rate. */
+    fp_tcp_family step2 = {0};
+    step2.samples = 4;
+    step2.started_at = now - 200 * MS;
+    const uint16_t step2_ports[] = {19100, 19102, 19104, 19106};
+    for (unsigned i = 0; i < 4; ++i)
+        assert(!op_addr_from_text(&step2.mapped[i], "120.231.108.212", step2_ports[i]));
+    assert(tcp_alloc_bg_rate(&step2, 2, now) == 0);
+
+    fp_tcp_family wrapped = {0};
+    wrapped.samples = 4;
+    wrapped.started_at = now - 200 * MS;
+    const uint16_t wrap_ports[] = {65534, 65535, 1024, 1025};
+    for (unsigned i = 0; i < 4; ++i)
+        assert(!op_addr_from_text(&wrapped.mapped[i], "120.231.108.212", wrap_ports[i]));
+    assert(tcp_alloc_bg_rate(&wrapped, 1, now) == 0);
+
+    /* 6. tcp_both_stepped only accepts unit steps (|step| == 1), multi-pass
+     * cross-diagonal offset matches prior passes' 2*H consumption, and reduced
+     * FD cap preserves symmetric intersection. */
+    tunnel stepped_chk = {0};
+    stepped_chk.family = OP_FAM_V4;
+    assert(!op_addr_from_text(&stepped_chk.peer_addr, "198.51.100.10", 30000));
+    stepped_chk.tcp_step = 1;
+    stepped_chk.peer_tcp_step = -1;
+    assert(tcp_both_stepped(&stepped_chk) == 1);
+    stepped_chk.peer_tcp_step = 2;
+    assert(tcp_both_stepped(&stepped_chk) == 0);
+    stepped_chk.tcp_step = -2;
+    stepped_chk.peer_tcp_step = 1;
+    assert(tcp_both_stepped(&stepped_chk) == 0);
+
+    /* Multi-pass (pass 1..3) with 2*H self-consumption per prior pass. */
+    for (unsigned pass = 1; pass < TCP_CROSS_PASSES; ++pass) {
+        tunnel ti = {0}, tr = {0};
+        ti.initiator = 1;
+        ti.peer_tcp_last_port = base_b;
+        ti.peer_tcp_step = 1;
+        tr.initiator = 0;
+        tr.peer_tcp_last_port = base_a;
+        tr.peer_tcp_step = 1;
+        uint16_t pa[TCP_CROSS_HALF * 2u], pb[TCP_CROSS_HALF * 2u];
+        unsigned spent = pass * (TCP_CROSS_HALF * 2u);
+        unsigned na = tcp_cross_build_ports(&ti, spent, pa, (unsigned)(sizeof(pa) / sizeof(pa[0])));
+        unsigned nb = tcp_cross_build_ports(&tr, spent, pb, (unsigned)(sizeof(pb) / sizeof(pb[0])));
+        assert(na == TCP_CROSS_HALF * 2u && nb == TCP_CROSS_HALF * 2u);
+        for (unsigned a = 0; a <= 16; ++a) {
+            for (unsigned b = 0; b <= 16; ++b) {
+                int hit = 0;
+                for (unsigned k = 0; k < na && !hit; ++k) {
+                    uint16_t src_a = (uint16_t)(base_a + spent + a + k + 1u);
+                    for (unsigned m = 0; m < nb; ++m) {
+                        uint16_t src_b = (uint16_t)(base_b + spent + b + m + 1u);
+                        if (src_a == pb[m] && src_b == pa[k]) {
+                            hit = 1;
+                            break;
+                        }
+                    }
+                }
+                assert(hit);
+            }
+        }
+    }
+
+    /* Reduced FD budget cap (64 sockets -> half=32) still guarantees full intersection. */
+    {
+        tunnel ti = {0}, tr = {0};
+        ti.initiator = 1;
+        ti.peer_tcp_last_port = base_b;
+        ti.peer_tcp_step = 1;
+        tr.initiator = 0;
+        tr.peer_tcp_last_port = base_a;
+        tr.peer_tcp_step = 1;
+        uint16_t pa[64], pb[64];
+        unsigned na = tcp_cross_build_ports(&ti, 0, pa, 64);
+        unsigned nb = tcp_cross_build_ports(&tr, 0, pb, 64);
+        assert(na == 64 && nb == 64);
+        for (unsigned a = 0; a <= 30; ++a) {
+            for (unsigned b = 0; a + b <= 30; ++b) {
+                int hit = 0;
+                for (unsigned k = 0; k < na && !hit; ++k) {
+                    uint16_t src_a = (uint16_t)(base_a + a + k + 1u);
+                    for (unsigned m = 0; m < nb; ++m) {
+                        uint16_t src_b = (uint16_t)(base_b + b + m + 1u);
+                        if (src_a == pb[m] && src_b == pa[k]) {
+                            hit = 1;
+                            break;
+                        }
+                    }
+                }
+                assert(hit);
+            }
+        }
+    }
+
+    tunnel pred = {0};
+    pred.peer_tcp_step = 1;
+    pred.peer_tcp_last_port = 19123;
+    pred.peer_tcp_rate = 40;
+    pred.peer_tcp_learned_at = mono() - 500 * MS;
+    uint16_t out[TCP_PUNCH_PREDICT_DENSE + TCP_PUNCH_PREDICT_PORTS + TCP_PUNCH_PREDICT_POOL_CAP];
+    unsigned out_n = tcp_predict_build_ports(&pred, out, (unsigned)(sizeof(out) / sizeof(out[0])));
+    assert(out_n >= TCP_PUNCH_PREDICT_DENSE + 20);
+    assert(out[0] >= (uint16_t)(19123 + 19) && out[0] <= (uint16_t)(19123 + 22));
+    int saw_first = 0;
+    for (unsigned i = 0; i < out_n; ++i) {
+        if (out[i] == 19124)
+            saw_first = 1;
+    }
+    assert(saw_first);
+
+    free(c);
+}
+
+static int slow_udp_dns(const char *host, uint16_t port, op_addr *out) {
+    op_sleep_ms(120);
+    if (!strcmp(host, "stun.slow.example"))
+        return op_addr_from_text(out, "203.0.113.55", port);
+    return -1;
+}
+
+static void udp_stun_uses_shared_async_resolver(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    c->stun.fd = -1;
+    c->nat[OP_FAM_V4].fd = -1;
+    c->nat[OP_FAM_V4].fd2 = -1;
+    fp_tcp_nat_set_resolver(&c->tcp_nat, slow_udp_dns);
+    snprintf(c->stun_host[0], sizeof(c->stun_host[0]), "stun.slow.example");
+    c->stun_port[0] = 3478;
+    snprintf(c->stun_host[1], sizeof(c->stun_host[1]), "stun.fail.example");
+    c->stun_port[1] = 3478;
+    c->stun_count = 2;
+    assert(!op_addr_from_text(&c->gateway_addr[OP_FAM_V4], "198.51.100.1", 27183));
+    c->nat[OP_FAM_V4].fd = socket_bound(1, "127.0.0.1", 0, 0);
+    assert(c->nat[OP_FAM_V4].fd >= 0);
+
+    /* Calling nat_discovery_probe_second_ip must not block on slow_udp_dns (120 ms each). */
+    uint64_t t0 = mono();
+    int in_flight = nat_discovery_probe_second_ip(c, OP_FAM_V4, t0);
+    uint64_t call_ns = mono() - t0;
+    assert(in_flight == 1);
+    assert(c->nat[OP_FAM_V4].dep_phase == 2);
+    assert(call_ns < 50 * MS);
+    assert(fp_resolver_running(c->udp_resolver));
+
+    /* Drain asynchronously via tick_nat_family until DNS resolves and STUN packet is sent. */
+    uint64_t deadline = mono() + 2 * NS;
+    while (c->nat[OP_FAM_V4].dep_phase == 2 && mono() < deadline) {
+        tick_nat_family(c, OP_FAM_V4, mono());
+        op_sleep_ms(10);
+    }
+    assert(c->nat[OP_FAM_V4].dep_phase == 1);
+    assert(c->stun_resolve_state[0] == 1);
+    assert(op_addr_port(&c->nat[OP_FAM_V4].dep_addr) == 3478);
+
+    /* Wait for second entry to finish so stun_resolve_pending hits 0 cleanly. */
+    while (c->stun_resolve_pending > 0 && mono() < deadline) {
+        udp_stun_resolve_drain(c);
+        op_sleep_ms(10);
+    }
+    assert(c->stun_resolve_pending == 0);
+    assert(c->stun_resolve_state[1] == 2);
+
+    udp_stun_resolve_reset(c, 1);
+    op_close(c->nat[OP_FAM_V4].fd);
+    free(c);
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -3560,5 +3857,7 @@ int main(void) {
     local_stepped_peer_keeps_exact_port_before_spray();
     dual_nat4_tcp_rotates_port_on_timeout_and_uses_fresh_dial_port();
     tcp_alloc_sample_fallback_and_fresh_pool_span();
+    cross_stepped_diagonals_low_ttl_preserve_and_drift();
+    udp_stun_uses_shared_async_resolver();
     return 0;
 }

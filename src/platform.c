@@ -295,6 +295,16 @@ int op_reuse_socket(op_socket fd) {
 #endif
     return 0;
 }
+int op_set_ip_ttl(op_socket fd, int ttl) {
+    if (fd < 0 || ttl <= 0 || ttl > 255)
+        return -1;
+#ifdef _WIN32
+    DWORD value = (DWORD)ttl;
+#else
+    int value = ttl;
+#endif
+    return op_setsockopt(fd, IPPROTO_IP, IP_TTL, &value, (op_socklen)sizeof(value));
+}
 int op_address_equal(const struct sockaddr *a, op_socklen alen, const struct sockaddr *b,
                      op_socklen blen) {
     if (!a || !b || alen < (op_socklen)sizeof(struct sockaddr) ||

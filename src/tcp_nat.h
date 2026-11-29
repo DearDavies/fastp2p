@@ -41,6 +41,12 @@ typedef int (*fp_tcp_resolve_fn)(const char *host, uint16_t port, op_addr *out);
 /* The resolver is one worker thread with an input and an output queue. Opaque here so the
  * platform's thread types stay out of this header. */
 typedef struct fp_tcp_resolver fp_tcp_resolver;
+typedef struct {
+    op_addr address;
+    uint16_t port;
+    uint32_t tag;
+    int ok;
+} fp_tcp_resolve_answer;
 #define FP_TCP_RESOLVE_QUEUE 32
 /* How many probes may be in flight at once. Each one costs a TCP handshake to a different
  * witness, and the batch is what a witness list needs: six in parallel finish in the time
@@ -92,6 +98,8 @@ typedef struct {
     op_addr cycle_mapped[FP_TCP_PROBE_MAX];
     unsigned char cycle_ok[FP_TCP_PROBE_MAX];
     uint64_t measured_at;
+    uint64_t started_at;
+    uint64_t last_sample_at;
     uint64_t slot_timeout_ns;
     int sequential;
     uint8_t addr_only_dep;
@@ -154,6 +162,12 @@ int fp_tcp_stun_response(const uint8_t *data, size_t length, const uint8_t trans
 int fp_tcp_echo_response(const uint8_t *data, size_t length, op_addr *mapped);
 /* Test hooks: replace the lookup the worker performs, force the fallback walk, and ask
  * whether a worker is running. Production calls none of them. */
+/* Reusable non-blocking IPv4 DNS worker shared by TCP and UDP STUN probes. */
+fp_tcp_resolver *fp_resolver_start(fp_tcp_resolve_fn resolve);
+void fp_resolver_stop(fp_tcp_resolver *resolver, int wait);
+int fp_resolver_submit(fp_tcp_resolver *resolver, const char *host, uint16_t port, uint32_t tag);
+unsigned fp_resolver_drain(fp_tcp_resolver *resolver, fp_tcp_resolve_answer *out, unsigned max);
+int fp_resolver_running(const fp_tcp_resolver *resolver);
 void fp_tcp_nat_set_resolver(fp_tcp_nat *state, fp_tcp_resolve_fn resolve);
 void fp_tcp_nat_set_inline_resolution(fp_tcp_nat *state, int on);
 int fp_tcp_nat_resolver_running(const fp_tcp_nat *state);
