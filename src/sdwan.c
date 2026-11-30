@@ -340,6 +340,167 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
 void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
     (void)write(state->fd, packet, length);
 }
+#elif defined(__APPLE__)
+#include <arpa/inet.h>
+#include <crt_externs.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <net/if_utun.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <sys/kern_control.h>
+#include <sys/socket.h>
+#include <sys/sys_domain.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int run_cmd(const char *path, char *const *arguments) {
+    pid_t process;
+    if (posix_spawn(&process, path, NULL, NULL, arguments, *_NSGetEnviron()))
+        return -1;
+    int status;
+    while (waitpid(process, &status, 0) < 0)
+        if (errno != EINTR)
+            return -1;
+    return !WIFEXITED(status) || WEXITSTATUS(status) ? -1 : 0;
+}
+
+static int open_utun(char ifname[IFNAMSIZ]) {
+    int fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
+    if (fd < 0)
+        return -1;
+    struct ctl_info info;
+    memset(&info, 0, sizeof(info));
+    snprintf(info.ctl_name, sizeof(info.ctl_name), "%s", UTUN_CONTROL_NAME);
+    if (ioctl(fd, CTLIOCGINFO, &info) < 0) {
+        close(fd);
+        return -1;
+    }
+    struct sockaddr_ctl addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sc_len = (unsigned char)sizeof(addr);
+    addr.sc_family = AF_SYSTEM;
+    addr.ss_sysaddr = AF_SYS_CONTROL;
+    addr.sc_id = info.ctl_id;
+    addr.sc_unit = 0; /* let kernel pick next available utunN */
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (ifname) {
+        socklen_t len = IFNAMSIZ;
+        memset(ifname, 0, IFNAMSIZ);
+        if (getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, ifname, &len) < 0 || !ifname[0]) {
+            close(fd);
+            return -1;
+        }
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+        fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void ipv4_text(char text[16], uint32_t address) {
+    snprintf(text, 16, "%u.%u.%u.%u", (unsigned)(address >> 24),
+             (unsigned)((address >> 16) & 255), (unsigned)((address >> 8) & 255),
+             (unsigned)(address & 255));
+}
+
+static void cidr(char text[19], uint32_t address, unsigned bits) {
+    snprintf(text, 19, "%u.%u.%u.%u/%u", (unsigned)(address >> 24),
+             (unsigned)((address >> 16) & 255), (unsigned)((address >> 8) & 255),
+             (unsigned)(address & 255), bits);
+}
+
+const char *fp_sdwan_check(void) {
+    if (access("/sbin/ifconfig", X_OK) || access("/sbin/route", X_OK))
+        return "SD-WAN requires /sbin/ifconfig and /sbin/route";
+    char ifname[IFNAMSIZ];
+    int fd = open_utun(ifname);
+    if (fd < 0)
+        return "SD-WAN cannot create a macOS utun interface; check root privileges";
+    close(fd);
+    return NULL;
+}
+
+const char *fp_sdwan_start(fp_sdwan *state) {
+    if (access("/sbin/ifconfig", X_OK) || access("/sbin/route", X_OK))
+        return "SD-WAN requires /sbin/ifconfig and /sbin/route";
+    char ifname[IFNAMSIZ];
+    state->fd = open_utun(ifname);
+    if (state->fd < 0)
+        return "SD-WAN cannot create a macOS utun interface; check root privileges";
+    char local[16], mtu[8];
+    ipv4_text(local, state->address);
+    snprintf(mtu, sizeof(mtu), "%u", FP_SDWAN_MTU);
+    char *cfg[] = {"ifconfig", ifname, "inet", local, local, "mtu", mtu, "up", NULL};
+    if (run_cmd("/sbin/ifconfig", cfg)) {
+        fp_sdwan_stop(state);
+        return "SD-WAN could not configure the macOS utun interface";
+    }
+    for (unsigned i = 0; i < state->route_count; ++i) {
+        const fp_sdwan_route *route = &state->routes[i];
+        if (route->owner < 0)
+            continue;
+        char target[19];
+        if (route->bits == 32) {
+            ipv4_text(target, route->network);
+            char *add[] = {"route", "-n", "add", "-host", target, "-interface", ifname, NULL};
+            if (run_cmd("/sbin/route", add)) {
+                fp_sdwan_stop(state);
+                return "SD-WAN route installation failed; check for an existing route";
+            }
+        } else {
+            cidr(target, route->network, route->bits);
+            char *add[] = {"route", "-n", "add", "-net", target, "-interface", ifname, NULL};
+            if (run_cmd("/sbin/route", add)) {
+                fp_sdwan_stop(state);
+                return "SD-WAN route installation failed; check for an existing route";
+            }
+        }
+    }
+    return NULL;
+}
+
+void fp_sdwan_stop(fp_sdwan *state) {
+    if (state->fd >= 0)
+        close(state->fd);
+    state->fd = -1;
+}
+
+int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
+    for (;;) {
+        uint32_t family = 0;
+        struct iovec iov[2] = {
+            {.iov_base = &family, .iov_len = sizeof(family)},
+            {.iov_base = packet, .iov_len = FP_SDWAN_MTU},
+        };
+        ssize_t n = readv(state->fd, iov, 2);
+        if (n <= 0)
+            return (int)n;
+        if (n <= (ssize_t)sizeof(family))
+            continue;
+        if (ntohl(family) != AF_INET)
+            continue;
+        return (int)(n - (ssize_t)sizeof(family));
+    }
+}
+
+void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
+    uint32_t family = htonl(AF_INET);
+    struct iovec iov[2] = {
+        {.iov_base = &family, .iov_len = sizeof(family)},
+        {.iov_base = (void *)packet, .iov_len = length},
+    };
+    (void)writev(state->fd, iov, 2);
+}
 #elif !defined(_WIN32)
 const char *fp_sdwan_check(void) {
     return "SD-WAN TUN is unavailable on this platform";

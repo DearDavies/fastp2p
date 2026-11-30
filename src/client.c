@@ -9017,7 +9017,7 @@ static void report_client(fastp2p_client *c) {
 #ifdef __linux__
     op_ju(j, "sdwanPush", c->config_handler != NULL);
     op_ju(j, "sdwanTopology", c->config_handler != NULL);
-#elif defined(_WIN32)
+#elif defined(_WIN32) || defined(__APPLE__)
     int sdwan_supported = c->config_handler && !fp_sdwan_check();
     op_ju(j, "sdwanPush", sdwan_supported);
     op_ju(j, "sdwanTopology", sdwan_supported);
@@ -11250,7 +11250,7 @@ static void sdwan_reconcile(fastp2p_client *c) {
  * and every tunnel just because a branch moved. */
 int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *detail,
                                 size_t detail_length) {
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
     if (!c || !config)
         return FASTP2P_EINVAL;
     if (!c->running)
@@ -11345,7 +11345,7 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
 }
 
 int fp_client_sdwan_config(fastp2p_client *c, json_object *config) {
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
     fp_sdwan *state = malloc(sizeof(*state));
     if (!state)
         return FASTP2P_EIO;
