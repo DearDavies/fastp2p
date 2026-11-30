@@ -293,12 +293,12 @@ enum { TCP_PUNCH_AUTO, TCP_PUNCH_OPENER, TCP_PUNCH_DIALER };
  * band (~2,032 packets/mappings, staying safely within carrier CGNAT quotas)
  * across the peer's directional window, and give an Easy-Sym sender 8 passes
  * (2,048 random ports) so all bands overlap with >92-98% single-round hits. */
-#define UDP_BIRTHDAY_SYM_ARRAY 255u
+#define UDP_BIRTHDAY_SYM_ARRAY 383u
 #define UDP_BIRTHDAY_SYM_BAND 24u
-#define UDP_BIRTHDAY_SYM_MAX_BANDS 4u
+#define UDP_BIRTHDAY_SYM_MAX_BANDS 6u
 #define UDP_BIRTHDAY_SYM_SPAN (UDP_BIRTHDAY_SYM_BAND * UDP_BIRTHDAY_SYM_MAX_BANDS)
-#define UDP_BIRTHDAY_SYM_SPRAY_ROUNDS 8u
-#define UDP_BIRTHDAY_SYM_PACED_PASSES 4u
+#define UDP_BIRTHDAY_SYM_SPRAY_ROUNDS 10u
+#define UDP_BIRTHDAY_SYM_PACED_PASSES 6u
 #define UDP_BIRTHDAY_SYM_PACED_SLOTS 24u
 #define WIRE_VERSION FASTP2P_VERSION
 #define WIRE_PROTOCOL "fastp2p2"
@@ -547,7 +547,9 @@ typedef struct {
      * allocates the mapping for a new destination from a pool, so the port that is
      * reachable from this side is near, but not equal to, the reported one. */
     int tcp_scan;
-    int peer_tcp_pair, tcp_predict_role, tcp_predict_ready, tcp_predict_ready_sent;
+    int peer_tcp_pair, peer_tcp_addr_only, tcp_predict_role, tcp_predict_ready, tcp_predict_ready_sent;
+    uint32_t punch_seed;
+    unsigned punch_round;
     int tcp_peer_ip_verified;
     uint64_t tcp_predict_wait, tcp_predict_until;
     unsigned tcp_candidate_count;
@@ -3291,6 +3293,8 @@ static void publish_tcp_mapping(const fastp2p_client *c, const tunnel *t, json_o
             if (t->tcp_rate)
                 op_ju(j, "tcpPunchRate", t->tcp_rate);
         }
+        if (c->tcp_nat.family[OP_FAM_V4].addr_only_dep)
+            op_ju(j, "tcpAddrOnly", 1);
         if (tcp_predict_next_port(t->tcp_mapping, t->tcp_last_port, t->tcp_step))
             op_ju(j, "tcpPunchPair", 1);
         return;
@@ -3376,10 +3380,16 @@ static uint64_t punch_wait_ns(const fastp2p_client *c, const tunnel *t) {
 static void learn_punch_plan(tunnel *t, json_object *j) {
     uint64_t role = op_integer(j, "punchRole");
     uint64_t at = op_integer(j, "punchAt");
+    uint64_t seed = op_integer(j, "punchSeed");
+    uint64_t round = op_integer(j, "punchRound");
     if (role == TCP_PUNCH_OPENER || role == TCP_PUNCH_DIALER)
         t->punch_role = (int)role;
     if (at)
         t->punch_at = at;
+    if (seed) {
+        t->punch_seed = (uint32_t)seed;
+        t->punch_round = (unsigned)(round & 0xFFFFu);
+    }
 }
 static void learn_tcp_mapping(tunnel *t, json_object *j) {
     uint64_t mapping = op_integer(j, "tcpPunchMap");
@@ -3394,6 +3404,7 @@ static void learn_tcp_mapping(tunnel *t, json_object *j) {
         t->peer_tcp_mapping = (unsigned)mapping;
         t->peer_tcp_last_port = (uint16_t)port;
         t->peer_tcp_pair = op_integer(j, "tcpPunchPair") == 1;
+        t->peer_tcp_addr_only = op_integer(j, "tcpAddrOnly") == 1;
         /* The step the peer measured on its own allocator: the next allocation it
          * makes towards us is this far from its last sample. */
         if (step >= -4096 && step <= 4096 && step != 0)
@@ -4043,11 +4054,18 @@ static uint16_t tcp_punch_dial_local_port(const tunnel *t) {
 static uint16_t tcp_birthday_port(tunnel *t, unsigned idx) {
     static const uint16_t steps[] = {251, 389, 509, 641, 769, 997, 1223, 1511};
     if (!t->tcp_birthday_step) {
-        uint64_t r = random_id();
-        t->tcp_birthday_seed = (uint16_t)(r % 64512u);
-        t->tcp_birthday_step = steps[(r >> 16) % (sizeof(steps) / sizeof(steps[0]))];
+        if (t->punch_seed) {
+            uint32_t salt = t->initiator ? 0u : 32256u;
+            t->tcp_birthday_seed = (uint16_t)((t->punch_seed + salt) % 64512u);
+            t->tcp_birthday_step = steps[(t->punch_seed >> 16) % (sizeof(steps) / sizeof(steps[0]))];
+        } else {
+            uint64_t r = random_id();
+            t->tcp_birthday_seed = (uint16_t)(r % 64512u);
+            t->tcp_birthday_step = steps[(r >> 16) % (sizeof(steps) / sizeof(steps[0]))];
+        }
     }
-    return (uint16_t)(1024u + (((uint32_t)t->tcp_birthday_seed + idx * (uint32_t)t->tcp_birthday_step) % 64512u));
+    uint32_t seq = t->punch_seed ? (t->punch_round * 2560u + idx) : idx;
+    return (uint16_t)(1024u + (((uint32_t)t->tcp_birthday_seed + seq * (uint32_t)t->tcp_birthday_step) % 64512u));
 }
 static void tcp_spray_close(fastp2p_client *c, tunnel *t) {
     if (t->spray) {
@@ -4550,6 +4568,16 @@ static int punch_role_decide(const fastp2p_client *c, const tunnel *t) {
     if (mine_stable && t->peer_tcp_dependent && !peer_stable)
         return TCP_PUNCH_OPENER;
     if (!mine_stable && mine == FP_NAT_DEPENDENT && peer_stable)
+        return TCP_PUNCH_DIALER;
+    /* Address-Dependent Easy-Sym shares one predictable external port across
+     * all SYNs to the peer IP, so it can act as OPENER against a Hard-Sym peer. */
+    int mine_addr_easy = (mine == FP_NAT_DEPENDENT && c->tcp_nat.family[OP_FAM_V4].addr_only_dep &&
+                          t->tcp_step != 0 && t->tcp_last_port != 0);
+    int peer_addr_easy = (t->peer_tcp_addr_only && t->peer_tcp_step != 0 &&
+                          t->peer_tcp_last_port != 0);
+    if (mine_addr_easy && t->peer_tcp_dependent && !peer_stable && !peer_addr_easy)
+        return TCP_PUNCH_OPENER;
+    if (!mine_stable && !mine_addr_easy && mine == FP_NAT_DEPENDENT && peer_addr_easy)
         return TCP_PUNCH_DIALER;
     return TCP_PUNCH_AUTO;
 }static void tcp_punch_failed(fastp2p_client *c, int index, uint64_t now) {
@@ -5083,8 +5111,19 @@ static void tcp_punch_dial(fastp2p_client *c, int index, uint64_t now) {
      * the set its filter admits. Only the assigned dialling role builds one: the
      * opener must keep its listener for the peer's SYN, and a round where both ends
      * dial (cone to cone) is already covered by the shared-listener path. */
-    if (peer_kind == TCP_PEER_STABLE && t->punch_role == TCP_PUNCH_DIALER && t->tcp_v2 &&
+    int peer_addr_easy = t->peer_tcp_addr_only && t->peer_tcp_step != 0 && t->peer_tcp_last_port != 0;
+    if ((peer_kind == TCP_PEER_STABLE || peer_addr_easy) &&
+        t->punch_role == TCP_PUNCH_DIALER && t->tcp_v2 &&
         !t->lan && !t->relay_wait && tcp_array_config_width() > 1) {
+        if (peer_addr_easy && peer_kind != TCP_PEER_STABLE) {
+            int pred = (int)t->peer_tcp_last_port + t->peer_tcp_step +
+                       (int)tcp_peer_drift_shift(t, now) * (t->peer_tcp_step > 0 ? 1 : -1);
+            if (pred >= 1 && pred <= 65535) {
+                int fam = t->family >= 0 && t->family < OP_FAM_COUNT ? t->family : OP_FAM_V4;
+                t->remote_ports[fam] = (uint16_t)pred;
+                op_addr_set_port(&t->peer_addr, (uint16_t)pred);
+            }
+        }
         if (t->fd >= 0) {
             op_close(t->fd);
             t->fd = -1;
@@ -7613,11 +7652,18 @@ static uint16_t udp_birthday_port(tunnel *t, unsigned idx) {
      * strictly distinct pseudo-random ports over [1024..65535]. */
     static const uint16_t steps[] = {251, 389, 509, 641, 769, 997, 1223, 1511};
     if (!t->udp_birthday_step) {
-        uint64_t r = random_id();
-        t->udp_birthday_seed = (uint16_t)(r % 64512u);
-        t->udp_birthday_step = steps[(r >> 16) % (sizeof(steps) / sizeof(steps[0]))];
+        if (t->punch_seed) {
+            uint32_t salt = t->initiator ? 0u : 32256u;
+            t->udp_birthday_seed = (uint16_t)((t->punch_seed + salt) % 64512u);
+            t->udp_birthday_step = steps[(t->punch_seed >> 16) % (sizeof(steps) / sizeof(steps[0]))];
+        } else {
+            uint64_t r = random_id();
+            t->udp_birthday_seed = (uint16_t)(r % 64512u);
+            t->udp_birthday_step = steps[(r >> 16) % (sizeof(steps) / sizeof(steps[0]))];
+        }
     }
-    return (uint16_t)(1024u + (((uint32_t)t->udp_birthday_seed + idx * (uint32_t)t->udp_birthday_step) % 64512u));
+    uint32_t seq = t->punch_seed ? (t->punch_round * 2048u + idx) : idx;
+    return (uint16_t)(1024u + (((uint32_t)t->udp_birthday_seed + seq * (uint32_t)t->udp_birthday_step) % 64512u));
 }
 static int udp_blade_sample_start(fastp2p_client *c, tunnel *t, uint64_t now) {
     const fp_tcp_family *cat = &c->tcp_nat.family[OP_FAM_V4];

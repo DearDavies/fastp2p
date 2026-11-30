@@ -2867,9 +2867,9 @@ static void tcp_predict_timeout_closes_array_without_leak(void) {
 static void udp_birthday_sym_bands_and_hit_rate(void) {
     assert(udp_birthday_sym_bands(0) == 0);
     assert(udp_birthday_sym_span(50) == UDP_BIRTHDAY_SYM_SPAN);
-    assert(udp_birthday_sym_span(50) == 96);
+    assert(udp_birthday_sym_span(50) == 144);
     assert(udp_birthday_sym_bands(16) == UDP_BIRTHDAY_SYM_MAX_BANDS);
-    assert(udp_birthday_sym_bands(50) == 4);
+    assert(udp_birthday_sym_bands(50) == 6);
     assert(udp_birthday_sym_bands(100) == UDP_BIRTHDAY_SYM_MAX_BANDS);
     for (unsigned p = 0; p < UDP_BIRTHDAY_SYM_PACED_PASSES; ++p)
         assert(udp_birthday_pass_slots(1, p) == 24);
@@ -2886,7 +2886,7 @@ static void udp_birthday_sym_bands_and_hit_rate(void) {
             ++seq;
         }
     }
-    assert(seq == 1120);
+    assert(seq == 1168);
 
     /* Address-dependent Easy-Sym (all 1,120 sender ports stay open across 256 sockets): */
     unsigned total = seq;
@@ -3904,6 +3904,50 @@ static void dual_queue_pool_prefix_predict_held_and_udp_pacing(void) {
         t->peer_tcp_mapping = FP_TCP_MAP_STABLE;
         t->punch_role = TCP_PUNCH_AUTO;
         assert(punch_role_decide(c, t) == TCP_PUNCH_AUTO);
+
+        /* 6. Address-Dependent Easy-Sym <-> Hard-Sym role symmetry. */
+        c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        c->tcp_nat.family[OP_FAM_V4].addr_only_dep = 1;
+        t->tcp_mapping = FP_TCP_MAP_INCREMENT;
+        t->tcp_step = 1;
+        t->tcp_last_port = 12000;
+        t->peer_tcp_dependent = 1;
+        t->peer_tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+        t->peer_tcp_addr_only = 0;
+        t->peer_tcp_step = 0;
+        t->punch_role = TCP_PUNCH_AUTO;
+        assert(punch_role_decide(c, t) == TCP_PUNCH_OPENER);
+
+        /* Mirror: local is Hard-Sym, peer is Address-Dependent Easy-Sym -> DIALER. */
+        c->tcp_nat.family[OP_FAM_V4].addr_only_dep = 0;
+        t->tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+        t->tcp_step = 0;
+        t->peer_tcp_addr_only = 1;
+        t->peer_tcp_step = 1;
+        t->peer_tcp_last_port = 12000;
+        t->punch_role = TCP_PUNCH_AUTO;
+        assert(punch_role_decide(c, t) == TCP_PUNCH_DIALER);
+
+        /* 7. Gateway punchSeed + punchRound produce disjoint cross-round birthday ports. */
+        tunnel r0, r1;
+        memset(&r0, 0, sizeof(r0));
+        memset(&r1, 0, sizeof(r1));
+        r0.initiator = r1.initiator = 1;
+        r0.punch_seed = r1.punch_seed = 0x12345678u;
+        r0.punch_round = 0;
+        r1.punch_round = 1;
+        uint8_t seen_udp[65536];
+        memset(seen_udp, 0, sizeof(seen_udp));
+        for (unsigned i = 0; i < 1024; ++i)
+            seen_udp[udp_birthday_port(&r0, i)] = 1;
+        for (unsigned i = 0; i < 1024; ++i)
+            assert(!seen_udp[udp_birthday_port(&r1, i)]);
+        uint8_t seen_tcp[65536];
+        memset(seen_tcp, 0, sizeof(seen_tcp));
+        for (unsigned i = 0; i < 1024; ++i)
+            seen_tcp[tcp_birthday_port(&r0, i)] = 1;
+        for (unsigned i = 0; i < 1024; ++i)
+            assert(!seen_tcp[tcp_birthday_port(&r1, i)]);
         free(c);
     }
 }
