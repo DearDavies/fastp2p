@@ -139,6 +139,8 @@ int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_l
         return sdwan_reject(why, why_len, "sdwan Subnet is not a usable IPv4 prefix");
     if (virtual_address(get_string(config, "Address"), subnet, bits, &state->address))
         return sdwan_reject(why, why_len, "sdwan Address is outside the Subnet");
+    state->subnet = subnet;
+    state->subnet_bits = bits;
     if (!json_object_object_get_ex(config, "Peers", &peers) ||
         !json_object_is_type(peers, json_type_array) || !json_object_array_length(peers))
         return sdwan_reject(why, why_len, "sdwan Peers is missing or empty");
@@ -354,11 +356,11 @@ static void linux_enable_forwarding_and_nat(fp_sdwan *state) {
         if (fwd_ok && !run_cmd_capture(ipt, a3, NULL, 0)) {
             if (run_cmd_capture(ipt, j2c, NULL, 0))
                 (void)run_cmd_capture(ipt, j2a, NULL, 0);
-            state->linux_nat_backend = 2;
+            state->nat_backend = 2;
             return;
         }
         /* Clean up partial iptables state before falling back to nftables. */
-        state->linux_nat_backend = 2;
+        state->nat_backend = 2;
         linux_cleanup_nat(state);
     }
     /* Pure-nftables fallback (e.g. minimal Debian or OpenWrt fw4 without iptables). */
@@ -389,7 +391,7 @@ static void linux_enable_forwarding_and_nat(fp_sdwan *state) {
             }
         }
         if (ok) {
-            state->linux_nat_backend = 1;
+            state->nat_backend = 1;
             return;
         }
         (void)run_cmd_capture(nft, del1, NULL, 0);
@@ -398,9 +400,9 @@ static void linux_enable_forwarding_and_nat(fp_sdwan *state) {
 }
 
 static void linux_cleanup_nat(fp_sdwan *state) {
-    if (!state || !state->linux_nat_backend)
+    if (!state || !state->nat_backend)
         return;
-    if (state->linux_nat_backend == 1) {
+    if (state->nat_backend == 1) {
         const char *nft = nft_command();
         if (nft) {
             char *del1[] = {"nft", "delete table inet fastp2p_sdwan", NULL};
@@ -408,7 +410,7 @@ static void linux_cleanup_nat(fp_sdwan *state) {
             (void)run_cmd_capture(nft, del1, NULL, 0);
             (void)run_cmd_capture(nft, del2, NULL, 0);
         }
-    } else if (state->linux_nat_backend == 2) {
+    } else if (state->nat_backend == 2) {
         const char *ipt = iptables_command();
         if (ipt) {
             char *d1[] = {"iptables", "-D", "FORWARD", "-j", "FASTP2P_SDWAN_FWD", NULL};
@@ -425,7 +427,7 @@ static void linux_cleanup_nat(fp_sdwan *state) {
             (void)run_cmd_capture(ipt, x2, NULL, 0);
         }
     }
-    state->linux_nat_backend = 0;
+    state->nat_backend = 0;
 }
 
 static int open_tun(const char *name) {
@@ -679,6 +681,159 @@ static void cidr(char text[19], uint32_t address, unsigned bits) {
              (unsigned)(address & 255), bits);
 }
 
+static int run_cmd_io(const char *path, char *const *arguments, const char *input,
+                      char *out, size_t out_len) {
+    if (out && out_len)
+        out[0] = '\0';
+    int in_pipe[2] = {-1, -1}, out_pipe[2] = {-1, -1};
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    int use_in = input && pipe(in_pipe) == 0;
+    int use_out = out && out_len > 1 && pipe(out_pipe) == 0;
+    if (use_in) {
+        (void)fcntl(in_pipe[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(in_pipe[1], F_SETFD, FD_CLOEXEC);
+        posix_spawn_file_actions_adddup2(&actions, in_pipe[0], STDIN_FILENO);
+        posix_spawn_file_actions_addclose(&actions, in_pipe[0]);
+        posix_spawn_file_actions_addclose(&actions, in_pipe[1]);
+    }
+    if (use_out) {
+        (void)fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(out_pipe[1], F_SETFD, FD_CLOEXEC);
+        posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
+        posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
+        posix_spawn_file_actions_addclose(&actions, out_pipe[1]);
+    }
+    pid_t process;
+    int rc = posix_spawn(&process, path, &actions, NULL, arguments, *_NSGetEnviron());
+    posix_spawn_file_actions_destroy(&actions);
+    if (use_in)
+        close(in_pipe[0]);
+    if (use_out)
+        close(out_pipe[1]);
+    if (rc) {
+        if (use_in)
+            close(in_pipe[1]);
+        if (use_out)
+            close(out_pipe[0]);
+        return -1;
+    }
+    if (use_in) {
+        size_t len = strlen(input), off = 0;
+        while (off < len) {
+            ssize_t w = write(in_pipe[1], input + off, len - off);
+            if (w <= 0)
+                break;
+            off += (size_t)w;
+        }
+        close(in_pipe[1]);
+    }
+    if (use_out) {
+        size_t used = 0;
+        while (used + 1 < out_len) {
+            ssize_t n = read(out_pipe[0], out + used, out_len - 1 - used);
+            if (n <= 0)
+                break;
+            used += (size_t)n;
+        }
+        out[used] = '\0';
+        close(out_pipe[0]);
+    }
+    int status;
+    while (waitpid(process, &status, 0) < 0)
+        if (errno != EINTR)
+            return -1;
+    return !WIFEXITED(status) || WEXITSTATUS(status) ? -1 : 0;
+}
+
+static int macos_route_interface(uint32_t network, unsigned bits, char out_if[IFNAMSIZ]) {
+    out_if[0] = '\0';
+    uint32_t probe = bits < 32 ? (network | 1u) : network;
+    char target[16], output[1024];
+    ipv4_text(target, probe);
+    char *argv[] = {"route", "-n", "get", target, NULL};
+    if (run_cmd_io("/sbin/route", argv, NULL, output, sizeof(output)))
+        return -1;
+    const char *p = strstr(output, "interface:");
+    if (!p)
+        return -1;
+    p += 10;
+    while (*p == ' ' || *p == '\t')
+        ++p;
+    size_t n = 0;
+    while (p[n] && p[n] != '\n' && p[n] != '\r' && p[n] != ' ' && p[n] != '\t' && n + 1 < IFNAMSIZ) {
+        out_if[n] = p[n];
+        ++n;
+    }
+    out_if[n] = '\0';
+    return n > 0 ? 0 : -1;
+}
+
+static void macos_enable_pf_nat(fp_sdwan *state) {
+    if (!state || !state->subnet || !state->subnet_bits || access("/sbin/pfctl", X_OK))
+        return;
+    char overlay[19];
+    cidr(overlay, state->subnet, state->subnet_bits);
+    char rules[2048];
+    size_t used = 0;
+    rules[0] = '\0';
+    for (unsigned i = 0; i < state->route_count; ++i) {
+        const fp_sdwan_route *r = &state->routes[i];
+        if (r->owner != FP_SDWAN_LOCAL || (r->bits == 32 && r->network == state->address))
+            continue;
+        char ext_if[IFNAMSIZ];
+        if (macos_route_interface(r->network, r->bits, ext_if))
+            continue;
+        if (!strcmp(ext_if, state->ifname) || !strcmp(ext_if, "lo0"))
+            continue;
+        char dst[19];
+        cidr(dst, r->network, r->bits);
+        int w = snprintf(rules + used, sizeof(rules) - used,
+                         "nat on %s from %s to %s -> (%s)\n", ext_if, overlay, dst, ext_if);
+        if (w <= 0 || (size_t)w >= sizeof(rules) - used)
+            break;
+        used += (size_t)w;
+    }
+    if (!used)
+        return;
+    /* Load into macOS's built-in com.apple/* nat-anchor without modifying /etc/pf.conf. */
+    char *load[] = {"pfctl", "-a", "com.apple/fastp2p", "-f", "-", NULL};
+    if (run_cmd_io("/sbin/pfctl", load, rules, NULL, 0))
+        return;
+    char out[512];
+    char *enable[] = {"pfctl", "-E", NULL};
+    if (!run_cmd_io("/sbin/pfctl", enable, NULL, out, sizeof(out))) {
+        const char *tok = strstr(out, "Token");
+        if (tok) {
+            while (*tok && (*tok < '0' || *tok > '9'))
+                ++tok;
+            size_t n = 0;
+            while (tok[n] >= '0' && tok[n] <= '9' && n + 1 < sizeof(state->pf_token)) {
+                state->pf_token[n] = tok[n];
+                ++n;
+            }
+            state->pf_token[n] = '\0';
+        }
+    }
+    state->nat_backend = 3;
+}
+
+static void macos_cleanup_pf_nat(fp_sdwan *state) {
+    if (!state || state->nat_backend != 3)
+        return;
+    if (!access("/sbin/pfctl", X_OK)) {
+        char *flush[] = {"pfctl", "-a", "com.apple/fastp2p", "-F", "all", NULL};
+        (void)run_cmd("/sbin/pfctl", flush, NULL, 0);
+        if (state->pf_token[0]) {
+            char *release[] = {"pfctl", "-X", state->pf_token, NULL};
+            (void)run_cmd("/sbin/pfctl", release, NULL, 0);
+        }
+    }
+    state->pf_token[0] = '\0';
+    state->nat_backend = 0;
+}
+
 const char *fp_sdwan_check_capability(void) {
     if (access("/sbin/ifconfig", X_OK) || access("/sbin/route", X_OK))
         return "SD-WAN requires /sbin/ifconfig and /sbin/route";
@@ -752,14 +907,18 @@ const char *fp_sdwan_start(fp_sdwan *state) {
             }
         }
     }
-    if (sdwan_has_local_routes(state) && !access("/usr/sbin/sysctl", X_OK)) {
-        char *fwd[] = {"sysctl", "-w", "net.inet.ip.forwarding=1", NULL};
-        (void)run_cmd("/usr/sbin/sysctl", fwd, NULL, 0);
+    if (sdwan_has_local_routes(state)) {
+        if (!access("/usr/sbin/sysctl", X_OK)) {
+            char *fwd[] = {"sysctl", "-w", "net.inet.ip.forwarding=1", NULL};
+            (void)run_cmd("/usr/sbin/sysctl", fwd, NULL, 0);
+        }
+        macos_enable_pf_nat(state);
     }
     return NULL;
 }
 
 void fp_sdwan_stop(fp_sdwan *state) {
+    macos_cleanup_pf_nat(state);
     if (state->fd >= 0)
         close(state->fd);
     state->fd = -1;

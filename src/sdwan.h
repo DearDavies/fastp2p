@@ -29,7 +29,8 @@ typedef struct {
 #endif
     char error[160];
     char ifname[32];
-    int linux_nat_backend; /* 0=none, 1=nft, 2=iptables */
+    int nat_backend;       /* 0=none, 1=nft, 2=iptables, 3=pf */
+    char pf_token[64];     /* macOS pfctl -E reference token for -X release */
     int permanent_error;   /* 1=permission/missing-tool error, do not retry forever */
     unsigned read_errors;
     uint64_t rx_from_peer, rx_packets, tx_packets;
@@ -43,6 +44,8 @@ typedef struct {
     int no_relay;
     char center[32];
     uint32_t address;
+    uint32_t subnet;
+    unsigned subnet_bits;
     fp_sdwan_peer peers[FP_SDWAN_MAX_PEERS];
     unsigned peer_count;
     fp_sdwan_route routes[FP_SDWAN_MAX_ROUTES];

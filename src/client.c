@@ -5993,8 +5993,9 @@ static void report_sdwan(fastp2p_client *c, uint64_t now) {
     op_js(root, "mode", state->central ? "central" : "mesh");
     if (state->central)
         op_js(root, "center", state->center);
-    op_js(root, "nat", state->linux_nat_backend == 2 ? "iptables"
-                      : state->linux_nat_backend == 1 ? "nft" : "none");
+    op_js(root, "nat", state->nat_backend == 3 ? "pf"
+                      : state->nat_backend == 2 ? "iptables"
+                      : state->nat_backend == 1 ? "nft" : "none");
     op_ju(root, "rxFromPeer", state->rx_from_peer);
     op_ju(root, "rxToTun", state->rx_packets);
     op_ju(root, "rxPackets", state->rx_packets);
@@ -11636,8 +11637,9 @@ int fastp2p_client_start(fastp2p_client *c) {
             c->sdwan_retry_at = 0;
             c->sdwan_retry_delay = 0;
             char ready[160];
-            const char *nat = c->sdwan->linux_nat_backend == 2 ? ", nat=iptables"
-                            : c->sdwan->linux_nat_backend == 1 ? ", nat=nft" : "";
+            const char *nat = c->sdwan->nat_backend == 3 ? ", nat=pf"
+                            : c->sdwan->nat_backend == 2 ? ", nat=iptables"
+                            : c->sdwan->nat_backend == 1 ? ", nat=nft" : "";
             snprintf(ready, sizeof(ready), "SD-WAN TUN interface ready (%s transport, %u peers, %s%s)",
                      c->sdwan->transport == FASTP2P_TRANSPORT_TCP ? "tcp" : "quic",
                      c->sdwan->peer_count, c->sdwan->central ? "central" : "mesh", nat);

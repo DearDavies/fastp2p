@@ -62,7 +62,7 @@ SD-WAN 通过虚拟网卡（Linux 下为 TUN 接口 `fastp2p0`）在 FastP2P 的
 
 * 若流量经中继转发，中继节点也必须运行支持 SD-WAN 的客户端。
 
-* **转发与 SNAT**：配置了 `LocalRoutes` 时，Linux 会自动开启 `net.ipv4.ip_forward=1` 并优先通过 `iptables`（兼容 `iptables-legacy` 与 `iptables-nft`）或 `nftables` 自动配置转发放行与 SNAT（客户端停止时自动清理规则，不回滚 `ip_forward`）；macOS 会自动设置 `net.inet.ip.forwarding=1`（不回滚，暂不自动配置 PF SNAT，访问对端 LAN 需静态路由）。
+* **转发与 SNAT**：配置了 `LocalRoutes` 时，Linux 会自动开启 `net.ipv4.ip_forward=1` 并优先通过 `iptables`（兼容 `iptables-legacy` 与 `iptables-nft`）或 `nftables` 自动配置转发放行与 SNAT（客户端停止时自动清理规则，不回滚 `ip_forward`）；macOS 会自动设置 `net.inet.ip.forwarding=1`（不回滚）并通过内置 `com.apple/fastp2p` PF 子 anchor + `pfctl -E/-X` 自动配置 SNAT（客户端停止时自动清空规则并释放 PF 引用计数；若切换 Wi-Fi/有线导致出接口变化，重启或重新下发 SD-WAN 即可刷新）。
 
 * **自检与降级**：可执行 `fastp2p --check-sdwan` 检查本机 TUN 与权限依赖。若启动时 SD-WAN 初始化失败，客户端会记录详细错误并降级继续运行端口转发 / SOCKS5；对瞬时故障会自动按 30 s → 600 s 退避重试。
 
