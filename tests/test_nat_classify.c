@@ -3752,6 +3752,136 @@ static void sdwan_parse_boundaries_and_rollback(void) {
 #endif
 }
 
+
+static void dual_queue_pool_prefix_predict_held_and_udp_pacing(void) {
+    /* 1. Single-IP dual-queue CGNAT active cluster detection (Telecom patterns). */
+    {
+        op_addr m[4];
+        uint16_t lo[TCP_POOL_SPAN_MAX], hi[TCP_POOL_SPAN_MAX];
+        /* Round 1: 3 samples in Queue A, 1 in Queue B (~16000 apart). */
+        assert(!op_addr_from_text(&m[0], "58.220.188.10", 27933));
+        assert(!op_addr_from_text(&m[1], "58.220.188.10", 27964));
+        assert(!op_addr_from_text(&m[2], "58.220.188.10", 11963));
+        assert(!op_addr_from_text(&m[3], "58.220.188.10", 27992));
+        unsigned ns = tcp_pool_dual_queue_spans(m, 4, lo, hi, TCP_POOL_SPAN_MAX);
+        assert(ns == 2);
+        /* Most recently seen cluster (Queue A, last_idx=3) comes first. */
+        assert(lo[0] == 27933 - TCP_DUAL_QUEUE_BACK_PAD && hi[0] == 27992 + TCP_DUAL_QUEUE_FWD_PAD);
+        assert(lo[1] == 11963 - TCP_DUAL_QUEUE_BACK_PAD && hi[1] == 11963 + TCP_DUAL_QUEUE_FWD_PAD);
+
+        /* Round 3: 2 samples in Queue A, 2 in Queue B. */
+        assert(!op_addr_from_text(&m[0], "58.220.188.10", 4940));
+        assert(!op_addr_from_text(&m[1], "58.220.188.10", 4942));
+        assert(!op_addr_from_text(&m[2], "58.220.188.10", 20964));
+        assert(!op_addr_from_text(&m[3], "58.220.188.10", 20966));
+        ns = tcp_pool_dual_queue_spans(m, 4, lo, hi, TCP_POOL_SPAN_MAX);
+        assert(ns == 2);
+        assert(lo[0] == 20964 - TCP_DUAL_QUEUE_BACK_PAD && hi[0] == 20966 + TCP_DUAL_QUEUE_FWD_PAD);
+        assert(lo[1] == 4940 - TCP_DUAL_QUEUE_BACK_PAD && hi[1] == 4942 + TCP_DUAL_QUEUE_FWD_PAD);
+
+        /* Round 4: interleaved Queue A / Queue B. */
+        assert(!op_addr_from_text(&m[0], "58.220.188.10", 9064));
+        assert(!op_addr_from_text(&m[1], "58.220.188.10", 25093));
+        assert(!op_addr_from_text(&m[2], "58.220.188.10", 25098));
+        assert(!op_addr_from_text(&m[3], "58.220.188.10", 9074));
+        ns = tcp_pool_dual_queue_spans(m, 4, lo, hi, TCP_POOL_SPAN_MAX);
+        assert(ns == 2);
+        assert(lo[0] == 9064 - TCP_DUAL_QUEUE_BACK_PAD && hi[0] == 9074 + TCP_DUAL_QUEUE_FWD_PAD);
+        assert(lo[1] == 25093 - TCP_DUAL_QUEUE_BACK_PAD && hi[1] == 25098 + TCP_DUAL_QUEUE_FWD_PAD);
+
+        /* Decrementing dual-queue pads backwards. */
+        assert(!op_addr_from_text(&m[0], "58.220.188.10", 30050));
+        assert(!op_addr_from_text(&m[1], "58.220.188.10", 30040));
+        assert(!op_addr_from_text(&m[2], "58.220.188.10", 14050));
+        assert(!op_addr_from_text(&m[3], "58.220.188.10", 14042));
+        ns = tcp_pool_dual_queue_spans(m, 4, lo, hi, TCP_POOL_SPAN_MAX);
+        assert(ns == 2);
+        assert(lo[0] == 14042 - TCP_DUAL_QUEUE_FWD_PAD && hi[0] == 14050 + TCP_DUAL_QUEUE_BACK_PAD);
+        assert(lo[1] == 30040 - TCP_DUAL_QUEUE_FWD_PAD && hi[1] == 30050 + TCP_DUAL_QUEUE_BACK_PAD);
+
+        /* Truly random 4 ports -> 0 (falls back to standard pool/birthday). */
+        assert(!op_addr_from_text(&m[0], "58.220.188.10", 12000));
+        assert(!op_addr_from_text(&m[1], "58.220.188.10", 45000));
+        assert(!op_addr_from_text(&m[2], "58.220.188.10", 31000));
+        assert(!op_addr_from_text(&m[3], "58.220.188.10", 58000));
+        assert(tcp_pool_dual_queue_spans(m, 4, lo, hi, TCP_POOL_SPAN_MAX) == 0);
+
+        /* Multi-IP -> 0. */
+        assert(!op_addr_from_text(&m[0], "58.220.188.10", 4940));
+        assert(!op_addr_from_text(&m[1], "58.220.188.11", 4942));
+        assert(!op_addr_from_text(&m[2], "58.220.188.10", 4944));
+        assert(tcp_pool_dual_queue_spans(m, 3, lo, hi, TCP_POOL_SPAN_MAX) == 0);
+
+        /* Oscillating noise inside a cluster -> 0. */
+        assert(!op_addr_from_text(&m[0], "58.220.188.10", 10000));
+        assert(!op_addr_from_text(&m[1], "58.220.188.10", 10050));
+        assert(!op_addr_from_text(&m[2], "58.220.188.10", 10020));
+        assert(tcp_pool_dual_queue_spans(m, 3, lo, hi, TCP_POOL_SPAN_MAX) == 0);
+    }
+
+    /* 2. Single-IP birthday spray pool_prefix covers multi-span pools and caps cleanly. */
+    {
+        tunnel t;
+        memset(&t, 0, sizeof(t));
+        t.peer_pool_addr_count = 1;
+        t.peer_pool_span_count = 2;
+        t.peer_pool_lo[0] = 20956; t.peer_pool_hi[0] = 21062; /* 107 ports */
+        t.peer_pool_lo[1] = 4932;  t.peer_pool_hi[1] = 5038;  /* 107 ports */
+        assert(tcp_birthday_pool_prefix(&t, 0, 384) == 214);
+        assert(tcp_birthday_pool_prefix(&t, 1, 384) == 0); /* pass > 0 uses full random */
+
+        /* Exceeds 3/4 cap (288 for 1..2 spans) -> capped at 288 instead of dropping to 0. */
+        t.peer_pool_lo[0] = 20000; t.peer_pool_hi[0] = 20199; /* 200 */
+        t.peer_pool_lo[1] = 5000;  t.peer_pool_hi[1] = 5149;  /* 150 -> total 350 */
+        assert(tcp_birthday_pool_prefix(&t, 0, 384) == 288);
+
+        /* 4 spans caps at 1/2 budget (192). */
+        t.peer_pool_span_count = 4;
+        t.peer_pool_lo[0] = 10000; t.peer_pool_hi[0] = 10099;
+        t.peer_pool_lo[1] = 20000; t.peer_pool_hi[1] = 20099;
+        t.peer_pool_lo[2] = 30000; t.peer_pool_hi[2] = 30099;
+        t.peer_pool_lo[3] = 40000; t.peer_pool_hi[3] = 40099;
+        assert(tcp_birthday_pool_prefix(&t, 0, 384) == 192);
+
+        /* Multi-IP -> 0 (multi-IP uses pool spray directly, not birthday). */
+        t.peer_pool_addr_count = 2;
+        assert(tcp_birthday_pool_prefix(&t, 0, 384) == 0);
+    }
+
+    /* 3. UDP birthday 24-port pacing applies only to own_kind == 1 (Easy-Sym), not 2 (Hard-Sym). */
+    {
+        for (unsigned p = 0; p < UDP_BIRTHDAY_SYM_PACED_PASSES; ++p) {
+            assert(udp_birthday_pass_slots(1, p) == UDP_BIRTHDAY_SYM_PACED_SLOTS);
+            assert(udp_birthday_pass_slots(2, p) == UDP_BIRTHDAY_SLOTS_PER_PASS);
+            assert(udp_birthday_pass_base(2, p) == p * UDP_BIRTHDAY_SLOTS_PER_PASS);
+        }
+        assert(udp_birthday_pass_slots(2, 4) == UDP_BIRTHDAY_SLOTS_PER_PASS);
+        assert(udp_birthday_pass_base(2, 4) == 4u * UDP_BIRTHDAY_SLOTS_PER_PASS);
+    }
+
+    /* 4. tcp_punch_predict() uses Held-SYN (populates spray_until & spray_passes) and cleans up. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c != NULL);
+        strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+        tunnel *t = &c->tunnels[0];
+        t->state = T_TCP_CONNECT;
+        t->family = OP_FAM_V4;
+        t->fd = -1;
+        t->listen_fd = -1;
+        t->local_port = 0;
+        t->peer_tcp_step = 4;
+        t->peer_tcp_last_port = 31946;
+        assert(!op_addr_from_text(&t->peer_addr, "127.0.0.1", 31946));
+        tcp_punch_predict(c, 0);
+        assert(t->spray_passes == 1);
+        assert(t->spray_until > 0);
+        tcp_spray_close(c, t);
+        assert(t->spray_count == 0 && t->spray_slots == 0 && c->tcp_array_used == 0);
+        free(c);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -4013,5 +4143,6 @@ int main(void) {
     cross_stepped_diagonals_low_ttl_preserve_and_drift();
     udp_stun_uses_shared_async_resolver();
     sdwan_parse_boundaries_and_rollback();
+    dual_queue_pool_prefix_predict_held_and_udp_pacing();
     return 0;
 }
