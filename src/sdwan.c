@@ -211,6 +211,17 @@ int fp_sdwan_ipv4(const uint8_t *packet, size_t length, uint32_t *source, uint32
     return unicast(*source) && unicast(*destination) ? 0 : -1;
 }
 
+static int sdwan_has_local_routes(const fp_sdwan *state) {
+    if (!state)
+        return 0;
+    for (unsigned i = 0; i < state->route_count; ++i) {
+        if (state->routes[i].owner == FP_SDWAN_LOCAL &&
+            (state->routes[i].bits < 32 || state->routes[i].network != state->address))
+            return 1;
+    }
+    return 0;
+}
+
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <errno.h>
 #include <fcntl.h>
@@ -225,23 +236,184 @@ int fp_sdwan_ipv4(const uint8_t *packet, size_t length, uint32_t *source, uint32
 #define TUN_NAME "fastp2p0"
 extern char **environ;
 
-static const char *ip_command(void) {
-    static const char *const paths[] = {"/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"};
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i)
+static const char *find_tool(const char *const *paths, size_t count) {
+    for (size_t i = 0; i < count; ++i)
         if (!access(paths[i], X_OK))
             return paths[i];
     return NULL;
 }
 
-static int run_ip(const char *path, char *const *arguments) {
+static const char *ip_command(void) {
+    static const char *const paths[] = {"/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"};
+    return find_tool(paths, sizeof(paths) / sizeof(paths[0]));
+}
+
+static const char *nft_command(void) {
+    static const char *const paths[] = {"/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"};
+    return find_tool(paths, sizeof(paths) / sizeof(paths[0]));
+}
+
+static const char *iptables_command(void) {
+    static const char *const paths[] = {"/usr/sbin/iptables", "/sbin/iptables", "/usr/bin/iptables", "/bin/iptables"};
+    return find_tool(paths, sizeof(paths) / sizeof(paths[0]));
+}
+
+static int run_cmd_capture(const char *path, char *const *arguments, char *err, size_t err_len) {
+    if (err && err_len)
+        err[0] = '\0';
+    int pipefd[2] = {-1, -1};
+    posix_spawn_file_actions_t actions;
+    int have_pipe = (pipe(pipefd) == 0);
+    if (have_pipe) {
+        (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+        posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+    }
     pid_t process;
-    if (posix_spawn(&process, path, NULL, NULL, arguments, environ))
+    int rc = posix_spawn(&process, path, have_pipe ? &actions : NULL, NULL, arguments, environ);
+    if (have_pipe) {
+        posix_spawn_file_actions_destroy(&actions);
+        close(pipefd[1]);
+    }
+    if (rc) {
+        if (have_pipe)
+            close(pipefd[0]);
+        if (err && err_len)
+            snprintf(err, err_len, "spawn %s failed (errno=%d)", path, rc);
         return -1;
+    }
+    char buf[120] = "";
+    if (have_pipe) {
+        size_t used = 0;
+        while (used + 1 < sizeof(buf)) {
+            ssize_t n = read(pipefd[0], buf + used, sizeof(buf) - 1 - used);
+            if (n <= 0)
+                break;
+            used += (size_t)n;
+        }
+        buf[used] = '\0';
+        close(pipefd[0]);
+        for (size_t i = 0; i < used; ++i)
+            if (buf[i] == '\n' || buf[i] == '\r') {
+                buf[i] = '\0';
+                break;
+            }
+    }
     int status;
     while (waitpid(process, &status, 0) < 0)
         if (errno != EINTR)
             return -1;
-    return !WIFEXITED(status) || WEXITSTATUS(status) ? -1 : 0;
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+        int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (err && err_len) {
+            if (buf[0])
+                snprintf(err, err_len, "exit %d: %s", code, buf);
+            else
+                snprintf(err, err_len, "exit %d", code);
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static void linux_enable_forwarding_and_nat(fp_sdwan *state) {
+    /* Best-effort: enable IPv4 forwarding when sharing LocalRoutes. */
+    int fd = open("/proc/sys/net/ipv4/ip_forward", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)write(fd, "1\n", 2);
+        close(fd);
+    }
+    const char *nft = nft_command();
+    if (nft) {
+        const char *rules[] = {
+            "add table inet fastp2p_sdwan",
+            "add chain inet fastp2p_sdwan forward { type filter hook forward priority -10; policy accept; }",
+            "flush chain inet fastp2p_sdwan forward",
+            "add rule inet fastp2p_sdwan forward iifname \"" TUN_NAME "\" accept",
+            "add rule inet fastp2p_sdwan forward oifname \"" TUN_NAME "\" accept",
+            "add table ip fastp2p_sdwan_nat",
+            "add chain ip fastp2p_sdwan_nat postrouting { type nat hook postrouting priority srcnat; policy accept; }",
+            "flush chain ip fastp2p_sdwan_nat postrouting",
+            "add rule ip fastp2p_sdwan_nat postrouting iifname \"" TUN_NAME "\" oifname != \"" TUN_NAME "\" masquerade",
+        };
+        int ok = 1;
+        for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); ++i) {
+            char *argv[] = {"nft", (char *)rules[i], NULL};
+            if (run_cmd_capture(nft, argv, NULL, 0)) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok) {
+            state->linux_nat_backend = 1;
+            return;
+        }
+        char *del1[] = {"nft", "delete table inet fastp2p_sdwan", NULL};
+        char *del2[] = {"nft", "delete table ip fastp2p_sdwan_nat", NULL};
+        (void)run_cmd_capture(nft, del1, NULL, 0);
+        (void)run_cmd_capture(nft, del2, NULL, 0);
+    }
+    const char *ipt = iptables_command();
+    if (ipt) {
+        char *c1[] = {"iptables", "-N", "FASTP2P_SDWAN_FWD", NULL};
+        char *f1[] = {"iptables", "-F", "FASTP2P_SDWAN_FWD", NULL};
+        char *a1[] = {"iptables", "-A", "FASTP2P_SDWAN_FWD", "-i", TUN_NAME, "-j", "ACCEPT", NULL};
+        char *a2[] = {"iptables", "-A", "FASTP2P_SDWAN_FWD", "-o", TUN_NAME, "-j", "ACCEPT", NULL};
+        char *j1c[] = {"iptables", "-C", "FORWARD", "-j", "FASTP2P_SDWAN_FWD", NULL};
+        char *j1a[] = {"iptables", "-I", "FORWARD", "-j", "FASTP2P_SDWAN_FWD", NULL};
+        char *c2[] = {"iptables", "-t", "nat", "-N", "FASTP2P_SDWAN_NAT", NULL};
+        char *f2[] = {"iptables", "-t", "nat", "-F", "FASTP2P_SDWAN_NAT", NULL};
+        char *a3[] = {"iptables", "-t", "nat", "-A", "FASTP2P_SDWAN_NAT", "-i", TUN_NAME, "!", "-o", TUN_NAME, "-j", "MASQUERADE", NULL};
+        char *j2c[] = {"iptables", "-t", "nat", "-C", "POSTROUTING", "-j", "FASTP2P_SDWAN_NAT", NULL};
+        char *j2a[] = {"iptables", "-t", "nat", "-I", "POSTROUTING", "-j", "FASTP2P_SDWAN_NAT", NULL};
+        (void)run_cmd_capture(ipt, c1, NULL, 0);
+        (void)run_cmd_capture(ipt, f1, NULL, 0);
+        (void)run_cmd_capture(ipt, a1, NULL, 0);
+        (void)run_cmd_capture(ipt, a2, NULL, 0);
+        if (run_cmd_capture(ipt, j1c, NULL, 0))
+            (void)run_cmd_capture(ipt, j1a, NULL, 0);
+        (void)run_cmd_capture(ipt, c2, NULL, 0);
+        (void)run_cmd_capture(ipt, f2, NULL, 0);
+        if (!run_cmd_capture(ipt, a3, NULL, 0)) {
+            if (run_cmd_capture(ipt, j2c, NULL, 0))
+                (void)run_cmd_capture(ipt, j2a, NULL, 0);
+            state->linux_nat_backend = 2;
+        }
+    }
+}
+
+static void linux_cleanup_nat(fp_sdwan *state) {
+    if (!state || !state->linux_nat_backend)
+        return;
+    if (state->linux_nat_backend == 1) {
+        const char *nft = nft_command();
+        if (nft) {
+            char *del1[] = {"nft", "delete table inet fastp2p_sdwan", NULL};
+            char *del2[] = {"nft", "delete table ip fastp2p_sdwan_nat", NULL};
+            (void)run_cmd_capture(nft, del1, NULL, 0);
+            (void)run_cmd_capture(nft, del2, NULL, 0);
+        }
+    } else if (state->linux_nat_backend == 2) {
+        const char *ipt = iptables_command();
+        if (ipt) {
+            char *d1[] = {"iptables", "-D", "FORWARD", "-j", "FASTP2P_SDWAN_FWD", NULL};
+            char *f1[] = {"iptables", "-F", "FASTP2P_SDWAN_FWD", NULL};
+            char *x1[] = {"iptables", "-X", "FASTP2P_SDWAN_FWD", NULL};
+            char *d2[] = {"iptables", "-t", "nat", "-D", "POSTROUTING", "-j", "FASTP2P_SDWAN_NAT", NULL};
+            char *f2[] = {"iptables", "-t", "nat", "-F", "FASTP2P_SDWAN_NAT", NULL};
+            char *x2[] = {"iptables", "-t", "nat", "-X", "FASTP2P_SDWAN_NAT", NULL};
+            (void)run_cmd_capture(ipt, d1, NULL, 0);
+            (void)run_cmd_capture(ipt, f1, NULL, 0);
+            (void)run_cmd_capture(ipt, x1, NULL, 0);
+            (void)run_cmd_capture(ipt, d2, NULL, 0);
+            (void)run_cmd_capture(ipt, f2, NULL, 0);
+            (void)run_cmd_capture(ipt, x2, NULL, 0);
+        }
+    }
+    state->linux_nat_backend = 0;
 }
 
 static int open_tun(const char *name) {
@@ -271,6 +443,10 @@ const char *fp_sdwan_check(void) {
     return NULL;
 }
 
+const char *fp_sdwan_check_capability(void) {
+    return fp_sdwan_check();
+}
+
 static void cidr(char text[19], uint32_t address, unsigned bits) {
     snprintf(text, 19, "%u.%u.%u.%u/%u", (unsigned)(address >> 24),
              (unsigned)((address >> 16) & 255), (unsigned)((address >> 8) & 255),
@@ -278,20 +454,28 @@ static void cidr(char text[19], uint32_t address, unsigned bits) {
 }
 
 const char *fp_sdwan_start(fp_sdwan *state) {
+    state->error[0] = '\0';
     const char *ip = ip_command();
     if (!ip)
         return "SD-WAN requires iproute2 (ip)";
     state->fd = open_tun(TUN_NAME);
-    if (state->fd < 0)
-        return "SD-WAN cannot create fastp2p0; check /dev/net/tun, CAP_NET_ADMIN and the interface name";
-    char address[19], mtu[8];
+    if (state->fd < 0) {
+        snprintf(state->error, sizeof(state->error),
+                 "SD-WAN cannot create %s (errno=%d: %s)", TUN_NAME, errno, strerror(errno));
+        return state->error;
+    }
+    snprintf(state->ifname, sizeof(state->ifname), "%s", TUN_NAME);
+    char address[19], mtu[8], detail[112];
     cidr(address, state->address, 32);
     snprintf(mtu, sizeof(mtu), "%u", FP_SDWAN_MTU);
     char *link[] = {"ip", "link", "set", "dev", TUN_NAME, "mtu", mtu, "up", NULL};
-    char *assign[] = {"ip", "-4", "address", "add", address, "dev", TUN_NAME, NULL};
-    if (run_ip(ip, link) || run_ip(ip, assign)) {
+    char *assign[] = {"ip", "-4", "address", "replace", address, "dev", TUN_NAME, NULL};
+    if (run_cmd_capture(ip, link, detail, sizeof(detail)) ||
+        run_cmd_capture(ip, assign, detail, sizeof(detail))) {
         fp_sdwan_stop(state);
-        return "SD-WAN could not configure fastp2p0";
+        snprintf(state->error, sizeof(state->error),
+                 "SD-WAN could not configure %s (%s)", TUN_NAME, detail[0] ? detail : "ip failed");
+        return state->error;
     }
     for (unsigned i = 0; i < state->route_count; ++i) {
         const fp_sdwan_route *route = &state->routes[i];
@@ -299,15 +483,20 @@ const char *fp_sdwan_start(fp_sdwan *state) {
             continue;
         cidr(address, route->network, route->bits);
         char *add[] = {"ip", "-4", "route", "add", address, "dev", TUN_NAME, "proto", "static", NULL};
-        if (run_ip(ip, add)) {
+        if (run_cmd_capture(ip, add, detail, sizeof(detail))) {
             fp_sdwan_stop(state);
-            return "SD-WAN route installation failed; check for an existing route";
+            snprintf(state->error, sizeof(state->error),
+                     "SD-WAN route add %s failed (%s)", address, detail[0] ? detail : "conflict");
+            return state->error;
         }
     }
+    if (sdwan_has_local_routes(state))
+        linux_enable_forwarding_and_nat(state);
     return NULL;
 }
 
 void fp_sdwan_stop(fp_sdwan *state) {
+    linux_cleanup_nat(state);
     if (state->fd >= 0)
         close(state->fd);
     state->fd = -1;
@@ -325,6 +514,9 @@ void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
 #include <unistd.h>
 const char *fp_sdwan_check(void) {
     return "Android SD-WAN requires a TUN supplied by the app";
+}
+const char *fp_sdwan_check_capability(void) {
+    return fp_sdwan_check();
 }
 const char *fp_sdwan_start(fp_sdwan *state) {
     return state->fd >= 0 ? NULL : fp_sdwan_check();
@@ -357,15 +549,65 @@ void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
 #include <sys/wait.h>
 #include <unistd.h>
 
-static int run_cmd(const char *path, char *const *arguments) {
+static int run_cmd(const char *path, char *const *arguments, char *err, size_t err_len) {
+    if (err && err_len)
+        err[0] = '\0';
+    int pipefd[2] = {-1, -1};
+    posix_spawn_file_actions_t actions;
+    int have_pipe = (pipe(pipefd) == 0);
+    if (have_pipe) {
+        (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+        posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+    }
     pid_t process;
-    if (posix_spawn(&process, path, NULL, NULL, arguments, *_NSGetEnviron()))
+    int rc = posix_spawn(&process, path, have_pipe ? &actions : NULL, NULL, arguments, *_NSGetEnviron());
+    if (have_pipe) {
+        posix_spawn_file_actions_destroy(&actions);
+        close(pipefd[1]);
+    }
+    if (rc) {
+        if (have_pipe)
+            close(pipefd[0]);
+        if (err && err_len)
+            snprintf(err, err_len, "spawn %s failed (errno=%d)", path, rc);
         return -1;
+    }
+    char buf[120] = "";
+    if (have_pipe) {
+        size_t used = 0;
+        while (used + 1 < sizeof(buf)) {
+            ssize_t n = read(pipefd[0], buf + used, sizeof(buf) - 1 - used);
+            if (n <= 0)
+                break;
+            used += (size_t)n;
+        }
+        buf[used] = '\0';
+        close(pipefd[0]);
+        for (size_t i = 0; i < used; ++i)
+            if (buf[i] == '\n' || buf[i] == '\r') {
+                buf[i] = '\0';
+                break;
+            }
+    }
     int status;
     while (waitpid(process, &status, 0) < 0)
         if (errno != EINTR)
             return -1;
-    return !WIFEXITED(status) || WEXITSTATUS(status) ? -1 : 0;
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+        int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (err && err_len) {
+            if (buf[0])
+                snprintf(err, err_len, "exit %d: %s", code, buf);
+            else
+                snprintf(err, err_len, "exit %d", code);
+        }
+        return -1;
+    }
+    return 0;
 }
 
 static int open_utun(char ifname[IFNAMSIZ]) {
@@ -419,9 +661,18 @@ static void cidr(char text[19], uint32_t address, unsigned bits) {
              (unsigned)(address & 255), bits);
 }
 
-const char *fp_sdwan_check(void) {
+const char *fp_sdwan_check_capability(void) {
     if (access("/sbin/ifconfig", X_OK) || access("/sbin/route", X_OK))
         return "SD-WAN requires /sbin/ifconfig and /sbin/route";
+    if (geteuid() != 0)
+        return "SD-WAN requires root privileges on macOS";
+    return NULL;
+}
+
+const char *fp_sdwan_check(void) {
+    const char *cap = fp_sdwan_check_capability();
+    if (cap)
+        return cap;
     char ifname[IFNAMSIZ];
     int fd = open_utun(ifname);
     if (fd < 0)
@@ -431,19 +682,26 @@ const char *fp_sdwan_check(void) {
 }
 
 const char *fp_sdwan_start(fp_sdwan *state) {
+    state->error[0] = '\0';
     if (access("/sbin/ifconfig", X_OK) || access("/sbin/route", X_OK))
         return "SD-WAN requires /sbin/ifconfig and /sbin/route";
     char ifname[IFNAMSIZ];
     state->fd = open_utun(ifname);
-    if (state->fd < 0)
-        return "SD-WAN cannot create a macOS utun interface; check root privileges";
-    char local[16], mtu[8];
+    if (state->fd < 0) {
+        snprintf(state->error, sizeof(state->error),
+                 "SD-WAN cannot create a macOS utun interface (errno=%d: %s)", errno, strerror(errno));
+        return state->error;
+    }
+    snprintf(state->ifname, sizeof(state->ifname), "%s", ifname);
+    char local[16], mtu[8], detail[112];
     ipv4_text(local, state->address);
     snprintf(mtu, sizeof(mtu), "%u", FP_SDWAN_MTU);
     char *cfg[] = {"ifconfig", ifname, "inet", local, local, "mtu", mtu, "up", NULL};
-    if (run_cmd("/sbin/ifconfig", cfg)) {
+    if (run_cmd("/sbin/ifconfig", cfg, detail, sizeof(detail))) {
         fp_sdwan_stop(state);
-        return "SD-WAN could not configure the macOS utun interface";
+        snprintf(state->error, sizeof(state->error),
+                 "SD-WAN could not configure %s (%s)", ifname, detail[0] ? detail : "ifconfig failed");
+        return state->error;
     }
     for (unsigned i = 0; i < state->route_count; ++i) {
         const fp_sdwan_route *route = &state->routes[i];
@@ -453,18 +711,26 @@ const char *fp_sdwan_start(fp_sdwan *state) {
         if (route->bits == 32) {
             ipv4_text(target, route->network);
             char *add[] = {"route", "-n", "add", "-host", target, "-interface", ifname, NULL};
-            if (run_cmd("/sbin/route", add)) {
+            if (run_cmd("/sbin/route", add, detail, sizeof(detail))) {
                 fp_sdwan_stop(state);
-                return "SD-WAN route installation failed; check for an existing route";
+                snprintf(state->error, sizeof(state->error),
+                         "SD-WAN route add %s failed (%s)", target, detail[0] ? detail : "conflict");
+                return state->error;
             }
         } else {
             cidr(target, route->network, route->bits);
             char *add[] = {"route", "-n", "add", "-net", target, "-interface", ifname, NULL};
-            if (run_cmd("/sbin/route", add)) {
+            if (run_cmd("/sbin/route", add, detail, sizeof(detail))) {
                 fp_sdwan_stop(state);
-                return "SD-WAN route installation failed; check for an existing route";
+                snprintf(state->error, sizeof(state->error),
+                         "SD-WAN route add %s failed (%s)", target, detail[0] ? detail : "conflict");
+                return state->error;
             }
         }
+    }
+    if (sdwan_has_local_routes(state) && !access("/usr/sbin/sysctl", X_OK)) {
+        char *fwd[] = {"sysctl", "-w", "net.inet.ip.forwarding=1", NULL};
+        (void)run_cmd("/usr/sbin/sysctl", fwd, NULL, 0);
     }
     return NULL;
 }
@@ -494,7 +760,7 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
 }
 
 void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
-    uint32_t family = htonl(AF_INET);
+    uint32_t family = (length > 0 && (packet[0] >> 4) == 6) ? htonl(AF_INET6) : htonl(AF_INET);
     struct iovec iov[2] = {
         {.iov_base = &family, .iov_len = sizeof(family)},
         {.iov_base = (void *)packet, .iov_len = length},
@@ -504,6 +770,9 @@ void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
 #elif !defined(_WIN32)
 const char *fp_sdwan_check(void) {
     return "SD-WAN TUN is unavailable on this platform";
+}
+const char *fp_sdwan_check_capability(void) {
+    return fp_sdwan_check();
 }
 const char *fp_sdwan_start(fp_sdwan *state) {
     (void)state;

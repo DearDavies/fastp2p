@@ -872,6 +872,8 @@ struct fastp2p_client {
     void *user;
     fp_sdwan *sdwan;
     uint64_t sdwan_report_at;
+    uint64_t sdwan_retry_at, sdwan_retry_delay;
+    int sdwan_capable_cache; /* 0=unchecked, 1=supported, -1=unsupported */
     tunnel tunnels[NT];
     app apps[NA];
     overlay overlays[NO];
@@ -5991,6 +5993,11 @@ static void report_sdwan(fastp2p_client *c, uint64_t now) {
     op_js(root, "mode", state->central ? "central" : "mesh");
     if (state->central)
         op_js(root, "center", state->center);
+    op_ju(root, "rxPackets", state->rx_packets);
+    op_ju(root, "txPackets", state->tx_packets);
+    op_ju(root, "dropRoute", state->drop_route);
+    op_ju(root, "dropLink", state->drop_link);
+    op_ju(root, "dropParse", state->drop_parse);
     json_object_object_add(root, "links", links);
     for (unsigned i = 0; i < state->peer_count; ++i) {
         int index = state->peers[i].app_index;
@@ -6732,18 +6739,23 @@ static void sdwan_note_drop(fastp2p_client *c, const char *why) {
 }
 
 static void sdwan_send(fastp2p_client *c, int owner, const uint8_t *packet, size_t length) {
-    const fp_sdwan *state = c->sdwan;
+    fp_sdwan *state = c->sdwan;
     if (state->central && state->center_index != FP_SDWAN_LOCAL)
         owner = state->center_index;
     if (owner < 0 || state->peers[owner].app_index < 0) {
+        ++state->drop_route;
         sdwan_note_drop(c, "no route or rule slot for the destination peer");
         return;
     }
     const app *a = &c->apps[state->peers[owner].app_index];
     if (a->synced && a->tunnel_index >= 0 && tunnel_ready(&c->tunnels[a->tunnel_index])) {
-        (void)tseal(c, &c->tunnels[a->tunnel_index], TUN_SDWAN_IPV4, packet, length);
+        if (!tseal(c, &c->tunnels[a->tunnel_index], TUN_SDWAN_IPV4, packet, length))
+            ++state->tx_packets;
+        else
+            ++state->drop_link;
         return;
     }
+    ++state->drop_link;
     {
         char why[96];
         snprintf(why, sizeof(why), "link to %s is not ready (synced=%d tunnel=%d)",
@@ -6755,10 +6767,13 @@ static void sdwan_send(fastp2p_client *c, int owner, const uint8_t *packet, size
 static void sdwan_receive(fastp2p_client *c, const tunnel *t, uint8_t *packet, size_t length) {
     fp_sdwan *state = c->sdwan;
     uint32_t source, destination;
-    if (fp_sdwan_ipv4(packet, length, &source, &destination))
+    if (fp_sdwan_ipv4(packet, length, &source, &destination)) {
+        ++state->drop_parse;
         return;
+    }
     int from = fp_sdwan_owner(state, source), to = fp_sdwan_owner(state, destination);
     if (from < 0 || to == FP_SDWAN_NO_ROUTE) {
+        ++state->drop_route;
         sdwan_note_drop(c, "received a packet from an unknown overlay source");
         return;
     }
@@ -6767,10 +6782,12 @@ static void sdwan_receive(fastp2p_client *c, const tunnel *t, uint8_t *packet, s
     const char *peer = t->relay_wait ? t->relay_peer : t->peer;
     if (incoming < 0 || state->peers[incoming].app_index < 0 ||
         strcmp(peer, c->apps[state->peers[incoming].app_index].peer)) {
+        ++state->drop_route;
         sdwan_note_drop(c, "received a packet on a link that is not its route");
         return;
     }
     if (to == FP_SDWAN_LOCAL) {
+        ++state->rx_packets;
         fp_sdwan_write(state, packet, length);
         return;
     }
@@ -9018,7 +9035,9 @@ static void report_client(fastp2p_client *c) {
     op_ju(j, "sdwanPush", c->config_handler != NULL);
     op_ju(j, "sdwanTopology", c->config_handler != NULL);
 #elif defined(_WIN32) || defined(__APPLE__)
-    int sdwan_supported = c->config_handler && !fp_sdwan_check();
+    if (!c->sdwan_capable_cache)
+        c->sdwan_capable_cache = !fp_sdwan_check_capability() ? 1 : -1;
+    int sdwan_supported = c->config_handler && c->sdwan_capable_cache > 0;
     op_ju(j, "sdwanPush", sdwan_supported);
     op_ju(j, "sdwanTopology", sdwan_supported);
 #endif
@@ -11248,16 +11267,43 @@ static void sdwan_reconcile(fastp2p_client *c) {
  * overlay is unchanged, so the tunnels that are not part of it must keep running: the
  * reload path tears the whole instance down, which on Windows blinks every forward rule
  * and every tunnel just because a branch moved. */
-int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *detail,
-                                size_t detail_length) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
-    if (!c || !config)
-        return FASTP2P_EINVAL;
-    if (!c->running)
-        return fp_client_sdwan_config(c, config);
-    /* No overlay yet is the normal case for the first push after login: the swap below
-     * has nothing to tear down and starts the new one, which fp_client_sdwan_config
-     * alone does not do (startup starts it when the client starts). */
+static void sdwan_clear_apps(fastp2p_client *c) {
+    for (int i = 0; i < NA; ++i) {
+        if (!c->apps[i].used || !c->apps[i].sdwan)
+            continue;
+        if (c->apps[i].fd >= 0)
+            op_close(c->apps[i].fd);
+        memset(&c->apps[i], 0, sizeof(c->apps[i]));
+        c->apps[i].fd = -1;
+        c->apps[i].tunnel_index = -1;
+    }
+}
+
+static void sdwan_install_apps(fastp2p_client *c, fp_sdwan *state) {
+    if (!state)
+        return;
+    for (unsigned i = 0; i < state->peer_count; ++i)
+        state->peers[i].app_index = -1;
+    int slot = 0;
+    for (unsigned i = 0; i < state->peer_count; ++i) {
+        if (state->central && state->center_index != FP_SDWAN_LOCAL && state->center_index != (int)i)
+            continue;
+        while (slot < NA && c->apps[slot].used)
+            ++slot;
+        if (slot >= NA)
+            break;
+        fp_sdwan_peer *peer = &state->peers[i];
+        peer->app_index = slot;
+        app *a = &c->apps[slot++];
+        *a = (app){.used = 1, .local = 1, .sdwan = 1, .fd = -1, .tunnel_index = -1,
+                   .transport = state->transport, .no_relay = state->no_relay, .id = random_id()};
+        strcpy(a->peer, peer->node);
+    }
+}
+
+static int sdwan_prepare_state(fastp2p_client *c, json_object *config, int replacing,
+                               fp_sdwan **out) {
     fp_sdwan *state = malloc(sizeof(*state));
     if (!state)
         return FASTP2P_EIO;
@@ -11285,7 +11331,7 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
                       state->center_index >= 0 ? 1 : 0;
     unsigned available = 0;
     for (int i = 0; i < NA; ++i)
-        available += !c->apps[i].used || c->apps[i].sdwan;
+        available += !c->apps[i].used || (replacing && c->apps[i].sdwan);
     if (needed > available) {
         char note[160];
         snprintf(note, sizeof(note), "sdwan needs %u rule slots, only %u are free", needed, available);
@@ -11293,42 +11339,67 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
         free(state);
         return FASTP2P_EINVAL;
     }
-    /* Everything fallible has been checked; from here the swap cannot be refused. */
-    if (c->sdwan)
-        fp_sdwan_stop(c->sdwan);
-    for (int i = 0; i < NA; ++i) {
-        if (!c->apps[i].used || !c->apps[i].sdwan)
-            continue;
-        if (c->apps[i].fd >= 0)
-            op_close(c->apps[i].fd);
-        memset(&c->apps[i], 0, sizeof(c->apps[i]));
-        c->apps[i].fd = -1;
-        c->apps[i].tunnel_index = -1;
+    if (state->central && state->center[0] && state->center_index == FP_SDWAN_NO_ROUTE) {
+        char note[192];
+        snprintf(note, sizeof(note),
+                 "sdwan center %s is not this node (%s) and not among the peers; peers still connect",
+                 state->center, c->node[0] ? c->node : "?");
+        emit(c, FASTP2P_EVENT_ERROR, 0, 0, note);
+        fprintf(stderr, "sdwan configuration warning: %s\n", note);
     }
-    free(c->sdwan);
-    c->sdwan = NULL;
-    int slot = 0;
-    for (unsigned i = 0; i < state->peer_count; ++i) {
-        if (state->central && state->center_index != FP_SDWAN_LOCAL && state->center_index != (int)i)
-            continue;
-        while (slot < NA && c->apps[slot].used)
-            ++slot;
-        if (slot >= NA)
-            break;
-        fp_sdwan_peer *peer = &state->peers[i];
-        peer->app_index = slot;
-        app *a = &c->apps[slot++];
-        *a = (app){.used = 1, .local = 1, .sdwan = 1, .fd = -1, .tunnel_index = -1,
-                   .transport = state->transport, .no_relay = state->no_relay, .id = random_id()};
-        strcpy(a->peer, peer->node);
-    }
+    *out = state;
+    return FASTP2P_OK;
+}
+#endif
+
+int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *detail,
+                                size_t detail_length) {
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+    if (!c || !config)
+        return FASTP2P_EINVAL;
+    if (!c->running)
+        return fp_client_sdwan_config(c, config);
+    fp_sdwan *state = NULL;
+    int rv = sdwan_prepare_state(c, config, 1, &state);
+    if (rv)
+        return rv;
+    /* Keep the previous state alive across fp_sdwan_start(new) so a route conflict
+     * or TUN failure rolls back cleanly instead of leaving SD-WAN dead until restart. */
+    fp_sdwan *old = c->sdwan;
+    int old_active = fp_sdwan_active(old);
+    if (old)
+        fp_sdwan_stop(old);
+    sdwan_clear_apps(c);
+    sdwan_install_apps(c, state);
     c->sdwan = state;
     sdwan_reconcile(c);
     const char *error = fp_sdwan_start(c->sdwan);
     if (error) {
         emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
+        fp_sdwan_stop(state);
+        free(state);
+        sdwan_clear_apps(c);
+        c->sdwan = old;
+        if (old) {
+            sdwan_install_apps(c, old);
+            sdwan_reconcile(c);
+            if (old_active) {
+                const char *restore_err = fp_sdwan_start(old);
+                if (restore_err) {
+                    emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, restore_err);
+                    c->sdwan_retry_delay = 30 * NS;
+                    c->sdwan_retry_at = mono() + c->sdwan_retry_delay;
+                } else {
+                    emit(c, FASTP2P_EVENT_TUNNEL, 0, 0,
+                         "SD-WAN update failed; restored previous SD-WAN configuration");
+                }
+            }
+        }
         return FASTP2P_EIO;
     }
+    free(old);
+    c->sdwan_retry_at = 0;
+    c->sdwan_retry_delay = 0;
     if (detail && detail_length)
         snprintf(detail, detail_length, "%s transport, %u peers, %s",
                  state->transport == FASTP2P_TRANSPORT_TCP ? "tcp" : "quic", state->peer_count,
@@ -11346,66 +11417,11 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
 
 int fp_client_sdwan_config(fastp2p_client *c, json_object *config) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
-    fp_sdwan *state = malloc(sizeof(*state));
-    if (!state)
-        return FASTP2P_EIO;
-    char why[192] = "";
-    if (fp_sdwan_parse(state, config, why, sizeof(why))) {
-        sdwan_refusal(c, why[0] ? why : "sdwan configuration rejected");
-        free(state);
-        return FASTP2P_EINVAL;
-    }
-    unsigned available = 0;
-    for (int i = 0; i < NA; ++i)
-        available += !c->apps[i].used;
-    if (state->central && !strcmp(state->center, c->node))
-        state->center_index = FP_SDWAN_LOCAL;
-    for (unsigned i = 0; i < state->peer_count; ++i) {
-        const char *peer = state->peers[i].node;
-        if (!valid_node(peer) || !strcmp(c->node, peer)) {
-            char note[128];
-            snprintf(note, sizeof(note), "sdwan peer name %s is not a valid remote node", peer);
-            sdwan_refusal(c, note);
-            free(state);
-            return FASTP2P_EINVAL;
-        }
-        if (state->central && !strcmp(state->center, peer))
-            state->center_index = (int)i;
-    }
-    unsigned needed = !state->central || state->center_index == FP_SDWAN_LOCAL ? state->peer_count :
-                      state->center_index >= 0 ? 1 : 0;
-    if (needed > available) {
-        char note[160];
-        snprintf(note, sizeof(note), "sdwan needs %u rule slots, only %u are free", needed, available);
-        sdwan_refusal(c, note);
-        free(state);
-        return FASTP2P_EINVAL;
-    }
-    /* A center that is neither this node nor one of the peers has no tunnel to build,
-     * but it is not a reason to refuse the whole configuration - doing so blocked
-     * every push of a central network to its own hub and took the SD-WAN down with
-     * it. Say it once and keep the section: the peers that do resolve still connect. */
-    if (state->central && state->center[0] && state->center_index == FP_SDWAN_NO_ROUTE) {
-        char note[192];
-        snprintf(note, sizeof(note),
-                 "sdwan center %s is not this node (%s) and not among the peers; peers still connect",
-                 state->center, c->node[0] ? c->node : "?");
-        emit(c, FASTP2P_EVENT_ERROR, 0, 0, note);
-        fprintf(stderr, "sdwan configuration warning: %s\n", note);
-    }
-    int slot = 0;
-    for (unsigned i = 0; i < state->peer_count; ++i) {
-        if (state->central && state->center_index != FP_SDWAN_LOCAL && state->center_index != (int)i)
-            continue;
-        while (c->apps[slot].used)
-            ++slot;
-        fp_sdwan_peer *peer = &state->peers[i];
-        peer->app_index = slot;
-        app *a = &c->apps[slot++];
-        *a = (app){.used = 1, .local = 1, .sdwan = 1, .fd = -1, .tunnel_index = -1,
-                   .transport = state->transport, .no_relay = state->no_relay, .id = random_id()};
-        strcpy(a->peer, peer->node);
-    }
+    fp_sdwan *state = NULL;
+    int rv = sdwan_prepare_state(c, config, 0, &state);
+    if (rv)
+        return rv;
+    sdwan_install_apps(c, state);
     c->sdwan = state;
     sdwan_reconcile(c);
     return FASTP2P_OK;
@@ -11424,19 +11440,53 @@ int fastp2p_client_attach_sdwan_tun(fastp2p_client *c, int fd) {
 
 static void tick_sdwan(fastp2p_client *c) {
     fp_sdwan *state = c->sdwan;
-    if (!fp_sdwan_active(state))
+    if (!state)
         return;
+    if (!fp_sdwan_active(state)) {
+        uint64_t now = mono();
+        if (c->sdwan_retry_at && now >= c->sdwan_retry_at) {
+            const char *error = fp_sdwan_start(state);
+            if (!error) {
+                c->sdwan_retry_at = 0;
+                c->sdwan_retry_delay = 0;
+                emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, "SD-WAN TUN interface recovered");
+                char detail[64];
+                const char *ifname = state->ifname[0] ? state->ifname : "fastp2p0";
+                if (fp_firewall_open(c->public_port, has_udp_listener(c), ifname, detail,
+                                     sizeof(detail)) == FP_FIREWALL_OK) {
+                    char note[128];
+                    snprintf(note, sizeof(note), "firewall: overlay interface open %s", detail);
+                    emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, note);
+                }
+            } else {
+                fp_sdwan_stop(state);
+                uint64_t next = c->sdwan_retry_delay ? c->sdwan_retry_delay * 2 : 30 * NS;
+                if (next > 600 * NS)
+                    next = 600 * NS;
+                c->sdwan_retry_delay = next;
+                c->sdwan_retry_at = now + next;
+                emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
+            }
+        }
+        return;
+    }
     for (int i = 0; i < 32; ++i) {
         uint8_t packet[FP_SDWAN_MTU];
         int length = fp_sdwan_read(state, packet);
         if (length <= 0)
             break;
         uint32_t source, destination;
-        if (fp_sdwan_ipv4(packet, (size_t)length, &source, &destination) ||
-            fp_sdwan_owner(state, source) != FP_SDWAN_LOCAL)
+        if (fp_sdwan_ipv4(packet, (size_t)length, &source, &destination)) {
+            ++state->drop_parse;
             continue;
+        }
+        if (fp_sdwan_owner(state, source) != FP_SDWAN_LOCAL) {
+            ++state->drop_route;
+            continue;
+        }
         int owner = fp_sdwan_owner(state, destination);
         if (owner < 0) {
+            ++state->drop_route;
             sdwan_note_drop(c, "no peer owns the destination");
             continue;
         }
@@ -11541,22 +11591,29 @@ int fastp2p_client_start(fastp2p_client *c) {
     if (c->sdwan) {
         const char *error = fp_sdwan_start(c->sdwan);
         if (error) {
+            /* Degrade gracefully: keep port forwards and SOCKS5 online and retry SD-WAN
+             * with exponential backoff instead of crashing the whole client. */
             emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
-            fastp2p_client_stop(c);
-            return FASTP2P_EIO;
-        }
-        char ready[128];
-        snprintf(ready, sizeof(ready), "SD-WAN TUN interface ready (%s transport, %u peers, %s)",
-                 c->sdwan->transport == FASTP2P_TRANSPORT_TCP ? "tcp" : "quic",
-                 c->sdwan->peer_count, c->sdwan->central ? "central" : "mesh");
-        emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, ready);
-        {
-            char detail[64];
-            if (fp_firewall_open(c->public_port, has_udp_listener(c), "fastp2p0", detail,
-                                 sizeof(detail)) == FP_FIREWALL_OK) {
-                char note[128];
-                snprintf(note, sizeof(note), "firewall: overlay interface open %s", detail);
-                emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, note);
+            fp_sdwan_stop(c->sdwan);
+            c->sdwan_retry_delay = 30 * NS;
+            c->sdwan_retry_at = mono() + c->sdwan_retry_delay;
+        } else {
+            c->sdwan_retry_at = 0;
+            c->sdwan_retry_delay = 0;
+            char ready[128];
+            snprintf(ready, sizeof(ready), "SD-WAN TUN interface ready (%s transport, %u peers, %s)",
+                     c->sdwan->transport == FASTP2P_TRANSPORT_TCP ? "tcp" : "quic",
+                     c->sdwan->peer_count, c->sdwan->central ? "central" : "mesh");
+            emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, ready);
+            {
+                char detail[64];
+                const char *ifname = c->sdwan->ifname[0] ? c->sdwan->ifname : "fastp2p0";
+                if (fp_firewall_open(c->public_port, has_udp_listener(c), ifname, detail,
+                                     sizeof(detail)) == FP_FIREWALL_OK) {
+                    char note[128];
+                    snprintf(note, sizeof(note), "firewall: overlay interface open %s", detail);
+                    emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, note);
+                }
             }
         }
     }
@@ -11836,6 +11893,8 @@ int fastp2p_client_stop(fastp2p_client *c) {
     c->running = 0;
     if (c->sdwan)
         fp_sdwan_stop(c->sdwan);
+    c->sdwan_retry_at = 0;
+    c->sdwan_retry_delay = 0;
     fp_port_mapping_stop(c->port_mapping);
     c->port_mapping = NULL;
     c->mapped_listener = (fp_mapped_ports){0};

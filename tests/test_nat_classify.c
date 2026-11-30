@@ -3599,6 +3599,100 @@ static void udp_stun_uses_shared_async_resolver(void) {
     free(c);
 }
 
+static void sdwan_parse_boundaries_and_rollback(void) {
+    /* 1. fp_sdwan_parse boundary validation (no root required). */
+    const char *bad_cases[] = {
+        "{\"Subnet\":\"10.3.2.0/31\",\"Address\":\"10.3.2.0\",\"Peers\":[{\"Node\":\"peer-a\",\"Address\":\"10.3.2.1\"}]}",
+        "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.3.1\",\"Peers\":[{\"Node\":\"peer-a\",\"Address\":\"10.3.2.2\"}]}",
+        "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.255\",\"Peers\":[{\"Node\":\"peer-a\",\"Address\":\"10.3.2.2\"}]}",
+        "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.1\",\"Peers\":[{\"Node\":\"peer-a\",\"Address\":\"10.3.2.2\"},{\"Node\":\"peer-a\",\"Address\":\"10.3.2.3\"}]}",
+        "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.1\",\"Peers\":[{\"Node\":\"peer-a\",\"Address\":\"10.3.2.2\",\"Routes\":[\"192.168.50.0/24\"]},{\"Node\":\"peer-b\",\"Address\":\"10.3.2.3\",\"Routes\":[\"192.168.50.0/24\"]}]}",
+        "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.1\",\"LocalRoutes\":[\"10.3.2.0/24\"],\"Peers\":[{\"Node\":\"peer-a\",\"Address\":\"10.3.2.2\"}]}",
+    };
+    for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
+        json_object *cfg = json_tokener_parse(bad_cases[i]);
+        assert(cfg);
+        fp_sdwan st;
+        char why[192] = "";
+        assert(fp_sdwan_parse(&st, cfg, why, sizeof(why)) != 0);
+        assert(why[0] != '\0');
+        json_object_put(cfg);
+    }
+    /* >32 peers rejected */
+    {
+        json_object *cfg = json_object_new_object();
+        op_js(cfg, "Subnet", "10.3.2.0/24");
+        op_js(cfg, "Address", "10.3.2.1");
+        json_object *peers = json_object_new_array();
+        for (int i = 0; i < FP_SDWAN_MAX_PEERS + 1; ++i) {
+            json_object *p = json_object_new_object();
+            char name[32], addr[32];
+            snprintf(name, sizeof(name), "peer-%02d", i);
+            snprintf(addr, sizeof(addr), "10.3.2.%d", i + 2);
+            op_js(p, "Node", name);
+            op_js(p, "Address", addr);
+            json_object_array_add(peers, p);
+        }
+        json_object_object_add(cfg, "Peers", peers);
+        fp_sdwan st;
+        char why[192] = "";
+        assert(fp_sdwan_parse(&st, cfg, why, sizeof(why)) != 0);
+        assert(why[0] != '\0');
+        json_object_put(cfg);
+    }
+    /* Valid LocalRoutes + Peers[].Routes */
+    {
+        json_object *cfg = json_tokener_parse(
+            "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.1\","
+            "\"LocalRoutes\":[\"192.168.50.0/24\"],"
+            "\"Peers\":[{\"Node\":\"peer-a\",\"Address\":\"10.3.2.2\",\"Routes\":[\"192.168.60.0/24\"]}]}");
+        assert(cfg);
+        fp_sdwan st;
+        char why[192] = "";
+        assert(fp_sdwan_parse(&st, cfg, why, sizeof(why)) == 0);
+        assert(st.peer_count == 1 && st.route_count == 4);
+        json_object_put(cfg);
+    }
+
+    /* 2. P0-2: fp_client_sdwan_reconfigure preserves old c->sdwan when start/parse fails. */
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        snprintf(c->node, sizeof(c->node), "hub-node");
+        json_object *good = json_tokener_parse(
+            "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.1\","
+            "\"Peers\":[{\"Node\":\"peer-old\",\"Address\":\"10.3.2.2\"}]}");
+        assert(good);
+        assert(fp_client_sdwan_config(c, good) == FASTP2P_OK);
+        fp_sdwan *orig = c->sdwan;
+        assert(orig && orig->peer_count == 1 && !strcmp(orig->peers[0].node, "peer-old"));
+        c->running = 1;
+        json_object *bad = json_tokener_parse("{\"Subnet\":\"10.3.2.0/31\",\"Address\":\"10.3.2.0\",\"Peers\":[]}");
+        assert(bad);
+        assert(fp_client_sdwan_reconfigure(c, bad, NULL, 0) == FASTP2P_EINVAL);
+        assert(c->sdwan == orig);
+        json_object_put(bad);
+        if (fp_sdwan_check_capability() != NULL) {
+            json_object *next = json_tokener_parse(
+                "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.1\","
+                "\"Peers\":[{\"Node\":\"peer-new\",\"Address\":\"10.3.2.3\"}]}");
+            assert(next);
+            assert(fp_client_sdwan_reconfigure(c, next, NULL, 0) == FASTP2P_EIO);
+            assert(c->sdwan == orig);
+            assert(orig->peers[0].app_index >= 0);
+            assert(!strcmp(c->apps[orig->peers[0].app_index].peer, "peer-old"));
+            json_object_put(next);
+        }
+        c->running = 0;
+        free(c->sdwan);
+        c->sdwan = NULL;
+        json_object_put(good);
+        free(c);
+    }
+#endif
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -3859,5 +3953,6 @@ int main(void) {
     tcp_alloc_sample_fallback_and_fresh_pool_span();
     cross_stepped_diagonals_low_ttl_preserve_and_drift();
     udp_stun_uses_shared_async_resolver();
+    sdwan_parse_boundaries_and_rollback();
     return 0;
 }

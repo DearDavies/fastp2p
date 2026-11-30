@@ -26,8 +26,12 @@ typedef struct {
     int fd;
 #ifdef _WIN32
     struct fp_sdwan_windows *windows;
-    char error[160];
 #endif
+    char error[160];
+    char ifname[32];
+    int linux_nat_backend; /* 0=none, 1=nft, 2=iptables */
+    uint64_t rx_packets, tx_packets;
+    uint64_t drop_route, drop_link, drop_parse;
     int central, center_index;
     /* Transport for every rule this section creates: FASTP2P_TRANSPORT_QUIC (UDP punch
      * plus QUIC) unless the operator asks for TCP hole punching instead. */
@@ -57,6 +61,8 @@ static inline int fp_sdwan_active(const fp_sdwan *state) {
 }
 
 const char *fp_sdwan_check(void);
+/* Lightweight side-effect-free capability check for report_client() caching. */
+const char *fp_sdwan_check_capability(void);
 const char *fp_sdwan_start(fp_sdwan *state);
 int fp_sdwan_attach(fp_sdwan *state, int fd);
 void fp_sdwan_stop(fp_sdwan *state);

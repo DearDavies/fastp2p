@@ -56,6 +56,10 @@ static int has_admin_rights(void) {
            CheckTokenMembership(NULL, sid, &member) && member;
 }
 
+const char *fp_sdwan_check_capability(void) {
+    return fp_sdwan_check();
+}
+
 const char *fp_sdwan_check(void) {
     DWORD size;
     if (!driver_image(&size))
