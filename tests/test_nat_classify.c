@@ -996,6 +996,20 @@ static void window_offer_decides_the_role(void) {
     t->sym_count = SYM_WINDOW_HARD;
     t->sym_split = 1;
     assert(ordered_udp_role(c, t) == UDP_PUNCH_SEND);
+    /* Both Hard-Sym, only one side has a blade pool: blade-pool side receives so
+     * the peer sends the drift-compensated blade comb, regardless of initiator. */
+    t->udp_punch_kind = 2;
+    t->udp_peer_kind = 2;
+    t->initiator = 1;
+    t->udp_pool_blade_count = 5;
+    t->peer_udp_blade_count = 0;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_RECEIVE);
+    t->initiator = 0;
+    t->udp_pool_blade_count = 0;
+    t->peer_udp_blade_count = 5;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_SEND);
+    t->udp_pool_blade_count = 0;
+    t->peer_udp_blade_count = 0;
     t->udp_punch_kind = 0;
 
     /* No offer at all keeps the legacy single-endpoint punch. */

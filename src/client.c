@@ -3597,6 +3597,11 @@ static int ordered_udp_role(const fastp2p_client *c, const tunnel *t) {
     /* Both published: the side whose mapping is more predictable does the walking. */
     if (mine != theirs)
         return mine == 1 ? UDP_PUNCH_SEND : UDP_PUNCH_RECEIVE;
+    /* Equally unpredictable windows where only one side published a blade pool:
+     * the blade-pool side receives (opening candidate sockets across its blades)
+     * so the peer sends the drift-compensated blade comb against those blades. */
+    if ((t->udp_pool_blade_count > 0) != (t->peer_udp_blade_count > 0))
+        return t->peer_udp_blade_count > 0 ? UDP_PUNCH_SEND : UDP_PUNCH_RECEIVE;
     return t->initiator ? UDP_PUNCH_SEND : UDP_PUNCH_RECEIVE;
 }
 
@@ -5486,6 +5491,27 @@ static void start_underlay(fastp2p_client *c, int index) {
                  t->peer_blade_count > 0
                      ? "TCP punch strategy: paced strided held-SYN blade comb (deferring 150 ms for dialer burst)"
                      : "TCP punch strategy: paced birthday held-SYN spray (deferring 150 ms for dialer burst)");
+            return;
+        }
+        if (t->punch_role == TCP_PUNCH_AUTO &&
+            (t->peer_tcp_dependent || t->peer_tcp_mapping == FP_TCP_MAP_UNPREDICTABLE) &&
+            (t->peer_blade_count > 0 || tcp_peer_birthday(t)) &&
+            !t->lan && !peer_is_local(&t->peer_addr)) {
+            t->spray_deferred = 0;
+            t->tcp_retry_at = 0;
+            tcp_punch_spray(c, index);
+            int listened = tcp_punch_listen_try(c, index, 0) == 0;
+            if (listened || t->spray_count > 0) {
+                t->deadline = now + 30 * NS;
+                emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0,
+                     t->peer_blade_count > 0
+                         ? (listened ? "TCP symmetric blade comb launched immediately and parked listening"
+                                     : "TCP symmetric blade comb launched immediately (listener unavailable)")
+                         : (listened ? "TCP symmetric birthday spray launched immediately and parked listening"
+                                     : "TCP symmetric birthday spray launched immediately (listener unavailable)"));
+            } else {
+                close_tunnel(c, index, "TCP punch listener failed");
+            }
             return;
         }
         tcp_punch_dial(c, index, now);
