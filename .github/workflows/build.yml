@@ -84,6 +84,7 @@ jobs:
           export OPENSSL_EXE="$(brew --prefix openssl@3)/bin/openssl"
           ctest --test-dir build --output-on-failure
           dist/${{ matrix.target }}/bin/fastp2p --version
+          sudo dist/${{ matrix.target }}/bin/fastp2p --check-sdwan
       - name: Enroll a profile through the macOS /etc system alias
         if: matrix.run_tests
         run: |
@@ -478,6 +479,7 @@ jobs:
       - name: Native tests and installed SDK consumer
         run: |
           ctest --test-dir build/client-release --output-on-failure
+          build/client-release/fastp2p --check-sdwan
           cmake -S tests/sdk-consumer -B build/consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/dist/sdk-linux-x86_64"
           cmake --build build/consumer
           build/consumer/sdk-consumer

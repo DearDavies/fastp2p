@@ -5993,6 +5993,10 @@ static void report_sdwan(fastp2p_client *c, uint64_t now) {
     op_js(root, "mode", state->central ? "central" : "mesh");
     if (state->central)
         op_js(root, "center", state->center);
+    op_js(root, "nat", state->linux_nat_backend == 2 ? "iptables"
+                      : state->linux_nat_backend == 1 ? "nft" : "none");
+    op_ju(root, "rxFromPeer", state->rx_from_peer);
+    op_ju(root, "rxToTun", state->rx_packets);
     op_ju(root, "rxPackets", state->rx_packets);
     op_ju(root, "txPackets", state->tx_packets);
     op_ju(root, "dropRoute", state->drop_route);
@@ -6786,6 +6790,7 @@ static void sdwan_receive(fastp2p_client *c, const tunnel *t, uint8_t *packet, s
         sdwan_note_drop(c, "received a packet on a link that is not its route");
         return;
     }
+    ++state->rx_from_peer;
     if (to == FP_SDWAN_LOCAL) {
         ++state->rx_packets;
         fp_sdwan_write(state, packet, length);
@@ -11268,6 +11273,11 @@ static void sdwan_reconcile(fastp2p_client *c) {
  * reload path tears the whole instance down, which on Windows blinks every forward rule
  * and every tunnel just because a branch moved. */
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+static const char *(*sdwan_start_hook)(fp_sdwan *) = NULL;
+static const char *sdwan_start_call(fp_sdwan *state) {
+    return sdwan_start_hook ? sdwan_start_hook(state) : fp_sdwan_start(state);
+}
+
 static void sdwan_clear_apps(fastp2p_client *c) {
     for (int i = 0; i < NA; ++i) {
         if (!c->apps[i].used || !c->apps[i].sdwan)
@@ -11373,7 +11383,7 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
     sdwan_install_apps(c, state);
     c->sdwan = state;
     sdwan_reconcile(c);
-    const char *error = fp_sdwan_start(c->sdwan);
+    const char *error = sdwan_start_call(c->sdwan);
     if (error) {
         emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
         fp_sdwan_stop(state);
@@ -11384,7 +11394,7 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
             sdwan_install_apps(c, old);
             sdwan_reconcile(c);
             if (old_active) {
-                const char *restore_err = fp_sdwan_start(old);
+                const char *restore_err = sdwan_start_call(old);
                 if (restore_err) {
                     emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, restore_err);
                     c->sdwan_retry_delay = 30 * NS;
@@ -11445,7 +11455,7 @@ static void tick_sdwan(fastp2p_client *c) {
     if (!fp_sdwan_active(state)) {
         uint64_t now = mono();
         if (c->sdwan_retry_at && now >= c->sdwan_retry_at) {
-            const char *error = fp_sdwan_start(state);
+            const char *error = sdwan_start_call(state);
             if (!error) {
                 c->sdwan_retry_at = 0;
                 c->sdwan_retry_delay = 0;
@@ -11459,12 +11469,18 @@ static void tick_sdwan(fastp2p_client *c) {
                     emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, note);
                 }
             } else {
+                int permanent = state->permanent_error;
                 fp_sdwan_stop(state);
-                uint64_t next = c->sdwan_retry_delay ? c->sdwan_retry_delay * 2 : 30 * NS;
-                if (next > 600 * NS)
-                    next = 600 * NS;
-                c->sdwan_retry_delay = next;
-                c->sdwan_retry_at = now + next;
+                if (permanent) {
+                    c->sdwan_retry_at = 0;
+                    c->sdwan_retry_delay = 0;
+                } else {
+                    uint64_t next = c->sdwan_retry_delay ? c->sdwan_retry_delay * 2 : 30 * NS;
+                    if (next > 600 * NS)
+                        next = 600 * NS;
+                    c->sdwan_retry_delay = next;
+                    c->sdwan_retry_at = now + next;
+                }
                 emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
             }
         }
@@ -11472,9 +11488,25 @@ static void tick_sdwan(fastp2p_client *c) {
     }
     for (int i = 0; i < 32; ++i) {
         uint8_t packet[FP_SDWAN_MTU];
+        errno = 0;
         int length = fp_sdwan_read(state, packet);
-        if (length <= 0)
+        if (length <= 0) {
+            if (length < 0 && errno && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                if (++state->read_errors >= 3) {
+                    char note[128];
+                    snprintf(note, sizeof(note),
+                             "SD-WAN TUN read failed (%s); scheduling interface rebuild",
+                             strerror(errno));
+                    emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, note);
+                    state->read_errors = 0;
+                    fp_sdwan_stop(state);
+                    c->sdwan_retry_delay = 30 * NS;
+                    c->sdwan_retry_at = mono() + c->sdwan_retry_delay;
+                }
+            }
             break;
+        }
+        state->read_errors = 0;
         uint32_t source, destination;
         if (fp_sdwan_ipv4(packet, (size_t)length, &source, &destination)) {
             ++state->drop_parse;
@@ -11591,19 +11623,24 @@ int fastp2p_client_start(fastp2p_client *c) {
     if (c->sdwan) {
         const char *error = fp_sdwan_start(c->sdwan);
         if (error) {
-            /* Degrade gracefully: keep port forwards and SOCKS5 online and retry SD-WAN
-             * with exponential backoff instead of crashing the whole client. */
+            /* Degrade gracefully: keep port forwards and SOCKS5 online; retry transient
+             * errors with exponential backoff, but stop retrying permanent permission/tool errors. */
+            int permanent = c->sdwan->permanent_error;
             emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
             fp_sdwan_stop(c->sdwan);
-            c->sdwan_retry_delay = 30 * NS;
-            c->sdwan_retry_at = mono() + c->sdwan_retry_delay;
+            if (!permanent) {
+                c->sdwan_retry_delay = 30 * NS;
+                c->sdwan_retry_at = mono() + c->sdwan_retry_delay;
+            }
         } else {
             c->sdwan_retry_at = 0;
             c->sdwan_retry_delay = 0;
-            char ready[128];
-            snprintf(ready, sizeof(ready), "SD-WAN TUN interface ready (%s transport, %u peers, %s)",
+            char ready[160];
+            const char *nat = c->sdwan->linux_nat_backend == 2 ? ", nat=iptables"
+                            : c->sdwan->linux_nat_backend == 1 ? ", nat=nft" : "";
+            snprintf(ready, sizeof(ready), "SD-WAN TUN interface ready (%s transport, %u peers, %s%s)",
                      c->sdwan->transport == FASTP2P_TRANSPORT_TCP ? "tcp" : "quic",
-                     c->sdwan->peer_count, c->sdwan->central ? "central" : "mesh");
+                     c->sdwan->peer_count, c->sdwan->central ? "central" : "mesh", nat);
             emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, ready);
             {
                 char detail[64];

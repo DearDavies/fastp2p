@@ -3599,6 +3599,14 @@ static void udp_stun_uses_shared_async_resolver(void) {
     free(c);
 }
 
+static int test_sdwan_restore_calls;
+static const char *test_sdwan_fail_new(fp_sdwan *st) {
+    if (st && st->peer_count == 1 && !strcmp(st->peers[0].node, "peer-new"))
+        return "simulated route conflict";
+    ++test_sdwan_restore_calls;
+    return NULL;
+}
+
 static void sdwan_parse_boundaries_and_rollback(void) {
     /* 1. fp_sdwan_parse boundary validation (no root required). */
     const char *bad_cases[] = {
@@ -3673,17 +3681,35 @@ static void sdwan_parse_boundaries_and_rollback(void) {
         assert(fp_client_sdwan_reconfigure(c, bad, NULL, 0) == FASTP2P_EINVAL);
         assert(c->sdwan == orig);
         json_object_put(bad);
-        if (fp_sdwan_check_capability() != NULL) {
+        /* Deterministic rollback test (runs regardless of root/CAP_NET_ADMIN):
+         * fail start() for peer-new and succeed on restore of peer-old. */
+        {
+            test_sdwan_restore_calls = 0;
+            sdwan_start_hook = test_sdwan_fail_new;
             json_object *next = json_tokener_parse(
                 "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.1\","
                 "\"Peers\":[{\"Node\":\"peer-new\",\"Address\":\"10.3.2.3\"}]}");
             assert(next);
             assert(fp_client_sdwan_reconfigure(c, next, NULL, 0) == FASTP2P_EIO);
+            sdwan_start_hook = NULL;
             assert(c->sdwan == orig);
             assert(orig->peers[0].app_index >= 0);
             assert(!strcmp(c->apps[orig->peers[0].app_index].peer, "peer-old"));
             json_object_put(next);
         }
+        /* P2-3: 3 consecutive hard TUN read errors (EBADF) stop SD-WAN and schedule retry. */
+#ifndef _WIN32
+        {
+            orig->fd = 99999; /* guaranteed EBADF */
+            orig->read_errors = 0;
+            c->sdwan_retry_at = 0;
+            for (int r = 0; r < 3; ++r)
+                tick_sdwan(c);
+            assert(orig->fd == -1);
+            assert(c->sdwan_retry_at > 0);
+            assert(c->sdwan_retry_delay == 30 * NS);
+        }
+#endif
         c->running = 0;
         free(c->sdwan);
         c->sdwan = NULL;

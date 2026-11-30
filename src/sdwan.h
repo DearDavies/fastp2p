@@ -30,7 +30,9 @@ typedef struct {
     char error[160];
     char ifname[32];
     int linux_nat_backend; /* 0=none, 1=nft, 2=iptables */
-    uint64_t rx_packets, tx_packets;
+    int permanent_error;   /* 1=permission/missing-tool error, do not retry forever */
+    unsigned read_errors;
+    uint64_t rx_from_peer, rx_packets, tx_packets;
     uint64_t drop_route, drop_link, drop_parse;
     int central, center_index;
     /* Transport for every rule this section creates: FASTP2P_TRANSPORT_QUIC (UDP punch

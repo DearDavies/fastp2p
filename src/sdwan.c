@@ -319,6 +319,8 @@ static int run_cmd_capture(const char *path, char *const *arguments, char *err, 
     return 0;
 }
 
+static void linux_cleanup_nat(fp_sdwan *state);
+
 static void linux_enable_forwarding_and_nat(fp_sdwan *state) {
     /* Best-effort: enable IPv4 forwarding when sharing LocalRoutes. */
     int fd = open("/proc/sys/net/ipv4/ip_forward", O_WRONLY | O_CLOEXEC);
@@ -326,8 +328,47 @@ static void linux_enable_forwarding_and_nat(fp_sdwan *state) {
         (void)write(fd, "1\n", 2);
         close(fd);
     }
+    /* Prefer iptables first (works on both iptables-legacy and iptables-nft): inserting at
+     * the top of filter/FORWARD yields a terminal ACCEPT even when Docker or the host sets
+     * FORWARD policy DROP, whereas a separate nft base chain does not bypass other drop chains. */
+    const char *ipt = iptables_command();
+    if (ipt) {
+        char *c1[] = {"iptables", "-N", "FASTP2P_SDWAN_FWD", NULL};
+        char *f1[] = {"iptables", "-F", "FASTP2P_SDWAN_FWD", NULL};
+        char *a1[] = {"iptables", "-A", "FASTP2P_SDWAN_FWD", "-i", TUN_NAME, "-j", "ACCEPT", NULL};
+        char *a2[] = {"iptables", "-A", "FASTP2P_SDWAN_FWD", "-o", TUN_NAME, "-j", "ACCEPT", NULL};
+        char *j1c[] = {"iptables", "-C", "FORWARD", "-j", "FASTP2P_SDWAN_FWD", NULL};
+        char *j1a[] = {"iptables", "-I", "FORWARD", "-j", "FASTP2P_SDWAN_FWD", NULL};
+        char *c2[] = {"iptables", "-t", "nat", "-N", "FASTP2P_SDWAN_NAT", NULL};
+        char *f2[] = {"iptables", "-t", "nat", "-F", "FASTP2P_SDWAN_NAT", NULL};
+        char *a3[] = {"iptables", "-t", "nat", "-A", "FASTP2P_SDWAN_NAT", "-i", TUN_NAME, "!", "-o", TUN_NAME, "-j", "MASQUERADE", NULL};
+        char *j2c[] = {"iptables", "-t", "nat", "-C", "POSTROUTING", "-j", "FASTP2P_SDWAN_NAT", NULL};
+        char *j2a[] = {"iptables", "-t", "nat", "-I", "POSTROUTING", "-j", "FASTP2P_SDWAN_NAT", NULL};
+        (void)run_cmd_capture(ipt, c1, NULL, 0);
+        (void)run_cmd_capture(ipt, f1, NULL, 0);
+        int fwd_ok = !run_cmd_capture(ipt, a1, NULL, 0) && !run_cmd_capture(ipt, a2, NULL, 0);
+        if (fwd_ok && run_cmd_capture(ipt, j1c, NULL, 0))
+            fwd_ok = !run_cmd_capture(ipt, j1a, NULL, 0);
+        (void)run_cmd_capture(ipt, c2, NULL, 0);
+        (void)run_cmd_capture(ipt, f2, NULL, 0);
+        if (fwd_ok && !run_cmd_capture(ipt, a3, NULL, 0)) {
+            if (run_cmd_capture(ipt, j2c, NULL, 0))
+                (void)run_cmd_capture(ipt, j2a, NULL, 0);
+            state->linux_nat_backend = 2;
+            return;
+        }
+        /* Clean up partial iptables state before falling back to nftables. */
+        state->linux_nat_backend = 2;
+        linux_cleanup_nat(state);
+    }
+    /* Pure-nftables fallback (e.g. minimal Debian or OpenWrt fw4 without iptables). */
     const char *nft = nft_command();
     if (nft) {
+        /* Pre-delete any stale tables left behind by an unclean exit (kill -9). */
+        char *del1[] = {"nft", "delete table inet fastp2p_sdwan", NULL};
+        char *del2[] = {"nft", "delete table ip fastp2p_sdwan_nat", NULL};
+        (void)run_cmd_capture(nft, del1, NULL, 0);
+        (void)run_cmd_capture(nft, del2, NULL, 0);
         const char *rules[] = {
             "add table inet fastp2p_sdwan",
             "add chain inet fastp2p_sdwan forward { type filter hook forward priority -10; policy accept; }",
@@ -351,37 +392,8 @@ static void linux_enable_forwarding_and_nat(fp_sdwan *state) {
             state->linux_nat_backend = 1;
             return;
         }
-        char *del1[] = {"nft", "delete table inet fastp2p_sdwan", NULL};
-        char *del2[] = {"nft", "delete table ip fastp2p_sdwan_nat", NULL};
         (void)run_cmd_capture(nft, del1, NULL, 0);
         (void)run_cmd_capture(nft, del2, NULL, 0);
-    }
-    const char *ipt = iptables_command();
-    if (ipt) {
-        char *c1[] = {"iptables", "-N", "FASTP2P_SDWAN_FWD", NULL};
-        char *f1[] = {"iptables", "-F", "FASTP2P_SDWAN_FWD", NULL};
-        char *a1[] = {"iptables", "-A", "FASTP2P_SDWAN_FWD", "-i", TUN_NAME, "-j", "ACCEPT", NULL};
-        char *a2[] = {"iptables", "-A", "FASTP2P_SDWAN_FWD", "-o", TUN_NAME, "-j", "ACCEPT", NULL};
-        char *j1c[] = {"iptables", "-C", "FORWARD", "-j", "FASTP2P_SDWAN_FWD", NULL};
-        char *j1a[] = {"iptables", "-I", "FORWARD", "-j", "FASTP2P_SDWAN_FWD", NULL};
-        char *c2[] = {"iptables", "-t", "nat", "-N", "FASTP2P_SDWAN_NAT", NULL};
-        char *f2[] = {"iptables", "-t", "nat", "-F", "FASTP2P_SDWAN_NAT", NULL};
-        char *a3[] = {"iptables", "-t", "nat", "-A", "FASTP2P_SDWAN_NAT", "-i", TUN_NAME, "!", "-o", TUN_NAME, "-j", "MASQUERADE", NULL};
-        char *j2c[] = {"iptables", "-t", "nat", "-C", "POSTROUTING", "-j", "FASTP2P_SDWAN_NAT", NULL};
-        char *j2a[] = {"iptables", "-t", "nat", "-I", "POSTROUTING", "-j", "FASTP2P_SDWAN_NAT", NULL};
-        (void)run_cmd_capture(ipt, c1, NULL, 0);
-        (void)run_cmd_capture(ipt, f1, NULL, 0);
-        (void)run_cmd_capture(ipt, a1, NULL, 0);
-        (void)run_cmd_capture(ipt, a2, NULL, 0);
-        if (run_cmd_capture(ipt, j1c, NULL, 0))
-            (void)run_cmd_capture(ipt, j1a, NULL, 0);
-        (void)run_cmd_capture(ipt, c2, NULL, 0);
-        (void)run_cmd_capture(ipt, f2, NULL, 0);
-        if (!run_cmd_capture(ipt, a3, NULL, 0)) {
-            if (run_cmd_capture(ipt, j2c, NULL, 0))
-                (void)run_cmd_capture(ipt, j2a, NULL, 0);
-            state->linux_nat_backend = 2;
-        }
     }
 }
 
@@ -455,13 +467,19 @@ static void cidr(char text[19], uint32_t address, unsigned bits) {
 
 const char *fp_sdwan_start(fp_sdwan *state) {
     state->error[0] = '\0';
+    state->permanent_error = 0;
     const char *ip = ip_command();
-    if (!ip)
+    if (!ip) {
+        state->permanent_error = 1;
         return "SD-WAN requires iproute2 (ip)";
+    }
     state->fd = open_tun(TUN_NAME);
     if (state->fd < 0) {
+        int saved = errno;
+        if (saved == EPERM || saved == EACCES || saved == ENOENT)
+            state->permanent_error = 1;
         snprintf(state->error, sizeof(state->error),
-                 "SD-WAN cannot create %s (errno=%d: %s)", TUN_NAME, errno, strerror(errno));
+                 "SD-WAN cannot create %s (errno=%d: %s)", TUN_NAME, saved, strerror(saved));
         return state->error;
     }
     snprintf(state->ifname, sizeof(state->ifname), "%s", TUN_NAME);
@@ -683,13 +701,19 @@ const char *fp_sdwan_check(void) {
 
 const char *fp_sdwan_start(fp_sdwan *state) {
     state->error[0] = '\0';
-    if (access("/sbin/ifconfig", X_OK) || access("/sbin/route", X_OK))
+    state->permanent_error = 0;
+    if (access("/sbin/ifconfig", X_OK) || access("/sbin/route", X_OK)) {
+        state->permanent_error = 1;
         return "SD-WAN requires /sbin/ifconfig and /sbin/route";
+    }
     char ifname[IFNAMSIZ];
     state->fd = open_utun(ifname);
     if (state->fd < 0) {
+        int saved = errno;
+        if (saved == EPERM || saved == EACCES)
+            state->permanent_error = 1;
         snprintf(state->error, sizeof(state->error),
-                 "SD-WAN cannot create a macOS utun interface (errno=%d: %s)", errno, strerror(errno));
+                 "SD-WAN cannot create a macOS utun interface (errno=%d: %s)", saved, strerror(saved));
         return state->error;
     }
     snprintf(state->ifname, sizeof(state->ifname), "%s", ifname);
