@@ -213,6 +213,57 @@ int fp_sdwan_ipv4(const uint8_t *packet, size_t length, uint32_t *source, uint32
     return unicast(*source) && unicast(*destination) ? 0 : -1;
 }
 
+static void sdwan_cidr_text(char text[19], uint32_t address, unsigned bits) {
+    snprintf(text, 19, "%u.%u.%u.%u/%u", (unsigned)(address >> 24),
+             (unsigned)((address >> 16) & 255), (unsigned)((address >> 8) & 255),
+             (unsigned)(address & 255), bits);
+}
+
+int fp_sdwan_is_permanent_route_error(const char *detail) {
+    if (!detail || !*detail)
+        return 0;
+    return strstr(detail, "File exists") != NULL ||
+           strstr(detail, "Operation not permitted") != NULL ||
+           strstr(detail, "Permission denied") != NULL ||
+           strstr(detail, "not in table") != NULL;
+}
+
+size_t fp_sdwan_format_pf_rules(const fp_sdwan *state, const char *const *ext_ifs,
+                                char *out, size_t cap) {
+    if (!state || !ext_ifs || !out || !cap || !state->subnet || !state->subnet_bits || !state->ifname[0])
+        return 0;
+    char overlay[19];
+    sdwan_cidr_text(overlay, state->subnet, state->subnet_bits);
+    size_t used = 0;
+    out[0] = '\0';
+    /* PF requires translation rules (nat) to precede filter rules (pass). */
+    for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        if (!ext_ifs[i] || !ext_ifs[i][0])
+            continue;
+        char dst[19];
+        sdwan_cidr_text(dst, state->routes[i].network, state->routes[i].bits);
+        int w = snprintf(out + used, cap - used,
+                         "nat on %s from %s to %s -> (%s)\n", ext_ifs[i], overlay, dst, ext_ifs[i]);
+        if (w <= 0 || (size_t)w >= cap - used)
+            break;
+        used += (size_t)w;
+    }
+    for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        if (!ext_ifs[i] || !ext_ifs[i][0])
+            continue;
+        char dst[19];
+        sdwan_cidr_text(dst, state->routes[i].network, state->routes[i].bits);
+        int w = snprintf(out + used, cap - used,
+                         "pass in quick on %s inet from %s to %s keep state\n"
+                         "pass out quick on %s inet from (%s) to %s keep state\n",
+                         state->ifname, overlay, dst, ext_ifs[i], ext_ifs[i], dst);
+        if (w <= 0 || (size_t)w >= cap - used)
+            break;
+        used += (size_t)w;
+    }
+    return used;
+}
+
 static int sdwan_has_local_routes(const fp_sdwan *state) {
     if (!state)
         return 0;
@@ -512,8 +563,7 @@ const char *fp_sdwan_start(fp_sdwan *state) {
         char *add[] = {"ip", "-4", "route", "add", address, "dev", TUN_NAME, "proto", "static", NULL};
         if (run_cmd_capture(ip, add, detail, sizeof(detail))) {
             fp_sdwan_stop(state);
-            if (strstr(detail, "File exists") || strstr(detail, "Operation not permitted") ||
-                strstr(detail, "Permission denied"))
+            if (fp_sdwan_is_permanent_route_error(detail))
                 state->permanent_error = 1;
             snprintf(state->error, sizeof(state->error),
                      "SD-WAN route add %s failed (%s)", address, detail[0] ? detail : "conflict");
@@ -796,23 +846,19 @@ static void macos_enable_pf_nat(fp_sdwan *state) {
                  "SD-WAN LocalRoutes NAT disabled: /sbin/pfctl not found");
         return;
     }
-    char overlay[19];
-    cidr(overlay, state->subnet, state->subnet_bits);
-    /* Size buffer for up to FP_SDWAN_MAX_ROUTES (both nat and pass rules). */
-    size_t cap = (size_t)FP_SDWAN_MAX_ROUTES * 224u;
+    size_t cap = (size_t)FP_SDWAN_MAX_ROUTES * 256u;
     char *rules = malloc(cap);
     if (!rules) {
         snprintf(state->nat_warning, sizeof(state->nat_warning),
                  "SD-WAN LocalRoutes NAT disabled: out of memory");
         return;
     }
-    size_t used = 0;
-    rules[0] = '\0';
-    char ext_ifs[FP_SDWAN_MAX_ROUTES][IFNAMSIZ];
+    char ext_buf[FP_SDWAN_MAX_ROUTES][IFNAMSIZ];
+    const char *ext_ptrs[FP_SDWAN_MAX_ROUTES];
     unsigned matched = 0;
-    /* PF requires translation rules (nat) to precede filter rules (pass). */
     for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
-        ext_ifs[i][0] = '\0';
+        ext_buf[i][0] = '\0';
+        ext_ptrs[i] = NULL;
         const fp_sdwan_route *r = &state->routes[i];
         if (r->owner != FP_SDWAN_LOCAL || (r->bits == 32 && r->network == state->address))
             continue;
@@ -821,30 +867,11 @@ static void macos_enable_pf_nat(fp_sdwan *state) {
             continue;
         if (!strcmp(ext_if, state->ifname) || !strcmp(ext_if, "lo0"))
             continue;
-        snprintf(ext_ifs[i], sizeof(ext_ifs[i]), "%s", ext_if);
+        snprintf(ext_buf[i], sizeof(ext_buf[i]), "%s", ext_if);
+        ext_ptrs[i] = ext_buf[i];
         ++matched;
-        char dst[19];
-        cidr(dst, r->network, r->bits);
-        int w = snprintf(rules + used, cap - used,
-                         "nat on %s from %s to %s -> (%s)\n", ext_if, overlay, dst, ext_if);
-        if (w <= 0 || (size_t)w >= cap - used)
-            break;
-        used += (size_t)w;
     }
-    for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
-        if (!ext_ifs[i][0])
-            continue;
-        const fp_sdwan_route *r = &state->routes[i];
-        char dst[19];
-        cidr(dst, r->network, r->bits);
-        int w = snprintf(rules + used, cap - used,
-                         "pass quick on %s inet from %s to %s keep state\n"
-                         "pass quick on %s inet from %s to %s keep state\n",
-                         state->ifname, overlay, dst, ext_ifs[i], overlay, dst);
-        if (w <= 0 || (size_t)w >= cap - used)
-            break;
-        used += (size_t)w;
-    }
+    size_t used = matched ? fp_sdwan_format_pf_rules(state, ext_ptrs, rules, cap) : 0;
     if (!matched || !used) {
         free(rules);
         snprintf(state->nat_warning, sizeof(state->nat_warning),
@@ -957,8 +984,7 @@ const char *fp_sdwan_start(fp_sdwan *state) {
             char *add[] = {"route", "-n", "add", "-host", target, "-interface", ifname, NULL};
             if (run_cmd("/sbin/route", add, detail, sizeof(detail))) {
                 fp_sdwan_stop(state);
-                if (strstr(detail, "File exists") || strstr(detail, "not in table") ||
-                    strstr(detail, "Operation not permitted") || strstr(detail, "Permission denied"))
+                if (fp_sdwan_is_permanent_route_error(detail))
                     state->permanent_error = 1;
                 snprintf(state->error, sizeof(state->error),
                          "SD-WAN route add %s failed (%s)", target, detail[0] ? detail : "conflict");
@@ -969,8 +995,7 @@ const char *fp_sdwan_start(fp_sdwan *state) {
             char *add[] = {"route", "-n", "add", "-net", target, "-interface", ifname, NULL};
             if (run_cmd("/sbin/route", add, detail, sizeof(detail))) {
                 fp_sdwan_stop(state);
-                if (strstr(detail, "File exists") || strstr(detail, "Operation not permitted") ||
-                    strstr(detail, "Permission denied"))
+                if (fp_sdwan_is_permanent_route_error(detail))
                     state->permanent_error = 1;
                 snprintf(state->error, sizeof(state->error),
                          "SD-WAN route add %s failed (%s)", target, detail[0] ? detail : "conflict");

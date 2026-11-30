@@ -3710,6 +3710,39 @@ static void sdwan_parse_boundaries_and_rollback(void) {
             assert(c->sdwan_retry_delay == 30 * NS);
         }
 #endif
+        /* F5: verify PF rule formatting (nat before pass, correct in/out directions, >40 routes)
+         * and permanent route error classification. */
+        {
+            fp_sdwan pf = {0};
+            pf.subnet = 0x0a030200u; /* 10.3.2.0/24 */
+            pf.subnet_bits = 24;
+            snprintf(pf.ifname, sizeof(pf.ifname), "utun7");
+            const char *ext_ifs[FP_SDWAN_MAX_ROUTES] = {0};
+            for (unsigned i = 0; i < 45; ++i) {
+                pf.routes[i].network = 0xc0a80000u | (i << 8); /* 192.168.i.0/24 */
+                pf.routes[i].bits = 24;
+                pf.routes[i].owner = FP_SDWAN_LOCAL;
+                ext_ifs[i] = "en0";
+            }
+            pf.route_count = 45;
+            size_t cap = (size_t)FP_SDWAN_MAX_ROUTES * 256u;
+            char *buf = malloc(cap);
+            assert(buf);
+            size_t len = fp_sdwan_format_pf_rules(&pf, ext_ifs, buf, cap);
+            assert(len > 2048); /* proves no 2048-byte truncation */
+            const char *nat0 = strstr(buf, "nat on en0 from 10.3.2.0/24 to 192.168.0.0/24 -> (en0)\n");
+            const char *nat44 = strstr(buf, "nat on en0 from 10.3.2.0/24 to 192.168.44.0/24 -> (en0)\n");
+            const char *pass_in = strstr(buf, "pass in quick on utun7 inet from 10.3.2.0/24 to 192.168.0.0/24 keep state\n");
+            const char *pass_out = strstr(buf, "pass out quick on en0 inet from (en0) to 192.168.0.0/24 keep state\n");
+            assert(nat0 && nat44 && pass_in && pass_out);
+            assert(nat44 < pass_in); /* all nat rules precede pass rules */
+            free(buf);
+
+            assert(fp_sdwan_is_permanent_route_error("exit 2: RTNETLINK answers: File exists") == 1);
+            assert(fp_sdwan_is_permanent_route_error("exit 1: Operation not permitted") == 1);
+            assert(fp_sdwan_is_permanent_route_error("exit 1: Network is down") == 0);
+            assert(fp_sdwan_is_permanent_route_error("") == 0);
+        }
         c->running = 0;
         free(c->sdwan);
         c->sdwan = NULL;

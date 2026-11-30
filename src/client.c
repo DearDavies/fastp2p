@@ -5988,8 +5988,8 @@ static void report_sdwan(fastp2p_client *c, uint64_t now) {
     fp_sdwan *state = c->sdwan;
     if (!state || c->state != FASTP2P_ONLINE || now < c->sdwan_report_at)
         return;
-    c->sdwan_report_at = now + 5 * NS;
     int active = fp_sdwan_active(state) ? 1 : 0;
+    c->sdwan_report_at = now + (active ? 5 : 60) * NS;
     json_object *root = json_object_new_object(), *links = json_object_new_array();
     op_ju(root, "active", (uint64_t)active);
     op_js(root, "mode", state->central ? "central" : "mesh");
@@ -11423,7 +11423,7 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
                  state->central ? "central" : "mesh");
     emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, "SD-WAN section applied without restarting the client");
     if (state->nat_warning[0])
-        emit(c, FASTP2P_EVENT_ERROR, 0, 0, state->nat_warning);
+        emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, state->nat_warning);
     return FASTP2P_OK;
 #else
     (void)c;
@@ -11470,7 +11470,7 @@ static void tick_sdwan(fastp2p_client *c) {
                 c->sdwan_retry_delay = 0;
                 emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, "SD-WAN TUN interface recovered");
                 if (state->nat_warning[0])
-                    emit(c, FASTP2P_EVENT_ERROR, 0, 0, state->nat_warning);
+                    emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, state->nat_warning);
                 char detail[64];
                 const char *ifname = state->ifname[0] ? state->ifname : "fastp2p0";
                 if (fp_firewall_open(c->public_port, has_udp_listener(c), ifname, detail,
@@ -11483,8 +11483,8 @@ static void tick_sdwan(fastp2p_client *c) {
                 int permanent = state->permanent_error;
                 fp_sdwan_stop(state);
                 if (permanent) {
-                    c->sdwan_retry_at = 0;
-                    c->sdwan_retry_delay = 0;
+                    c->sdwan_retry_delay = 1800 * NS;
+                    c->sdwan_retry_at = now + c->sdwan_retry_delay;
                 } else {
                     uint64_t next = c->sdwan_retry_delay ? c->sdwan_retry_delay * 2 : 30 * NS;
                     if (next > 600 * NS)
@@ -11639,10 +11639,8 @@ int fastp2p_client_start(fastp2p_client *c) {
             int permanent = c->sdwan->permanent_error;
             emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
             fp_sdwan_stop(c->sdwan);
-            if (!permanent) {
-                c->sdwan_retry_delay = 30 * NS;
-                c->sdwan_retry_at = mono() + c->sdwan_retry_delay;
-            }
+            c->sdwan_retry_delay = (permanent ? 1800 : 30) * NS;
+            c->sdwan_retry_at = mono() + c->sdwan_retry_delay;
         } else {
             c->sdwan_retry_at = 0;
             c->sdwan_retry_delay = 0;
@@ -11655,7 +11653,7 @@ int fastp2p_client_start(fastp2p_client *c) {
                      c->sdwan->peer_count, c->sdwan->central ? "central" : "mesh", nat);
             emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, ready);
             if (c->sdwan->nat_warning[0])
-                emit(c, FASTP2P_EVENT_ERROR, 0, 0, c->sdwan->nat_warning);
+                emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, c->sdwan->nat_warning);
             {
                 char detail[64];
                 const char *ifname = c->sdwan->ifname[0] ? c->sdwan->ifname : "fastp2p0";

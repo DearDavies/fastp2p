@@ -386,6 +386,9 @@ static int client_main(int argc, char **argv) {
         json_object_put(root);
         return 2;
     }
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);
+#endif
     signal(SIGINT, signal_stop);
     if (fastp2p_runtime_begin(config_file, background)) {
         fputs("Cannot open the FastP2P runtime log or start another service instance.\n", stderr);
