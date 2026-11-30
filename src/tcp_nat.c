@@ -664,6 +664,27 @@ static void cycle_finish(fp_tcp_family *k, uint64_t now) {
         for (unsigned i = 1; i < k->samples; ++i)
             if (op_addr_port(&k->mapped[i]) != op_addr_port(&k->mapped[0]) ||
                 !op_addr_equal(&k->mapped[i], &k->mapped[0])) k->type = FP_NAT_DEPENDENT;
+        /* Quasi-cone carrier NAT (e.g. mobile 5G preserving ~73% of ports across
+         * 11 witnesses with occasional 5-tuple collisions): when >= 2/3 of samples
+         * (at least 3) across >= 3 distinct destination IPs map to the exact same
+         * external (IP, port), treat the NAT as FP_NAT_STABLE so per-tunnel probes
+         * run punch_sample and assign OPENER/DIALER symmetrically. */
+        if (k->type == FP_NAT_DEPENDENT && k->samples >= 4 && k->destinations >= 3) {
+            unsigned best = 0;
+            for (unsigned i = 0; i < k->samples; ++i) {
+                uint16_t pi = op_addr_port(&k->mapped[i]);
+                if (!pi) continue;
+                unsigned cnt = 0;
+                for (unsigned j = 0; j < k->samples; ++j)
+                    if (op_addr_port(&k->mapped[j]) == pi &&
+                        op_addr_equal(&k->mapped[j], &k->mapped[i]))
+                        ++cnt;
+                if (cnt > best)
+                    best = cnt;
+            }
+            if (best >= 3 && best * 3u >= k->samples * 2u)
+                k->type = FP_NAT_STABLE;
+        }
     }
     for (unsigned i = 0; i < FP_TCP_PROBE_MAX; ++i) {
         if (k->held[i] >= 0) op_close(k->held[i]);
@@ -862,25 +883,29 @@ int fp_tcp_punch_sample_step(fp_tcp_family *sample, uint64_t now, unsigned *mapp
         *port = op_addr_port(&sample->mapped[sample->samples - 1]);
         return 1;
     }
-    /* Quasi-cone port-preserving carrier NAT (e.g. mobile 5G preserving ~73% of
-     * ports with occasional 5-tuple collisions): when >= 2/3 of samples preserve
-     * the exact local source port on the same external IP, treat as STABLE. */
-    if (sample->samples >= 3 && sample->source_port) {
-        unsigned preserved = 0;
-        op_addr preserved_ip = {0};
-        for (unsigned i = 0; i < sample->samples && i < FP_TCP_PROBE_MAX; ++i) {
-            if (op_addr_port(&sample->mapped[i]) != sample->source_port)
-                continue;
-            if (!preserved_ip.len) {
-                preserved_ip = sample->mapped[i];
-                preserved = 1;
-            } else if (op_addr_equal(&sample->mapped[i], &preserved_ip)) {
-                ++preserved;
+    /* Quasi-cone carrier NAT (e.g. mobile 5G preserving ~73% of ports with
+     * occasional 5-tuple collisions): when >= 2/3 of samples map to the exact
+     * same external (IP, port), treat as STABLE. */
+    if (sample->samples >= 3) {
+        unsigned best = 0;
+        uint16_t best_port = 0;
+        unsigned limit = sample->samples < FP_TCP_PROBE_MAX ? sample->samples : FP_TCP_PROBE_MAX;
+        for (unsigned i = 0; i < limit; ++i) {
+            uint16_t pi = op_addr_port(&sample->mapped[i]);
+            if (!pi) continue;
+            unsigned cnt = 0;
+            for (unsigned j = 0; j < limit; ++j)
+                if (op_addr_port(&sample->mapped[j]) == pi &&
+                    op_addr_equal(&sample->mapped[j], &sample->mapped[i]))
+                    ++cnt;
+            if (cnt > best) {
+                best = cnt;
+                best_port = pi;
             }
         }
-        if (preserved >= 2 && preserved * 3u >= sample->samples * 2u) {
+        if (best >= 2 && best * 3u >= limit * 2u && best_port) {
             *mapping = FP_TCP_MAP_STABLE;
-            *port = sample->source_port;
+            *port = best_port;
         }
     }
     return 1;
