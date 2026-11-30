@@ -1950,7 +1950,7 @@ static void sdwan_section_builds_rules(void) {
                  cases[k].mode, cases[k].center, cases[k].transport);
         json_object *cfg = json_tokener_parse(text);
         assert(cfg);
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         assert(fp_client_sdwan_config(c, cfg) == FASTP2P_OK);
 #else
         /* SD-WAN needs a TUN device, so the section is refused on this platform; the
@@ -1996,7 +1996,7 @@ static void sdwan_section_builds_rules(void) {
                  "\"Address\":\"10.3.2.10\"}]}");
         json_object *cfg = json_tokener_parse(text);
         assert(cfg);
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         assert(fp_client_sdwan_config(c, cfg) == FASTP2P_OK);
         assert(c->sdwan->no_relay == 1);
         assert(c->sdwan->peers[0].app_index >= 0);
