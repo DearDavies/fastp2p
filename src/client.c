@@ -5986,16 +5986,22 @@ static void report_apps(fastp2p_client *c) {
 }
 static void report_sdwan(fastp2p_client *c, uint64_t now) {
     fp_sdwan *state = c->sdwan;
-    if (!fp_sdwan_active(state) || c->state != FASTP2P_ONLINE || now < c->sdwan_report_at)
+    if (!state || c->state != FASTP2P_ONLINE || now < c->sdwan_report_at)
         return;
     c->sdwan_report_at = now + 5 * NS;
+    int active = fp_sdwan_active(state) ? 1 : 0;
     json_object *root = json_object_new_object(), *links = json_object_new_array();
+    op_ju(root, "active", (uint64_t)active);
     op_js(root, "mode", state->central ? "central" : "mesh");
     if (state->central)
         op_js(root, "center", state->center);
+    if (!active && state->error[0])
+        op_js(root, "error", state->error);
     op_js(root, "nat", state->nat_backend == 3 ? "pf"
                       : state->nat_backend == 2 ? "iptables"
                       : state->nat_backend == 1 ? "nft" : "none");
+    if (state->nat_warning[0])
+        op_js(root, "natWarning", state->nat_warning);
     op_ju(root, "rxFromPeer", state->rx_from_peer);
     op_ju(root, "rxToTun", state->rx_packets);
     op_ju(root, "rxPackets", state->rx_packets);
@@ -11416,6 +11422,8 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
                  state->transport == FASTP2P_TRANSPORT_TCP ? "tcp" : "quic", state->peer_count,
                  state->central ? "central" : "mesh");
     emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, "SD-WAN section applied without restarting the client");
+    if (state->nat_warning[0])
+        emit(c, FASTP2P_EVENT_ERROR, 0, 0, state->nat_warning);
     return FASTP2P_OK;
 #else
     (void)c;
@@ -11461,6 +11469,8 @@ static void tick_sdwan(fastp2p_client *c) {
                 c->sdwan_retry_at = 0;
                 c->sdwan_retry_delay = 0;
                 emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, "SD-WAN TUN interface recovered");
+                if (state->nat_warning[0])
+                    emit(c, FASTP2P_EVENT_ERROR, 0, 0, state->nat_warning);
                 char detail[64];
                 const char *ifname = state->ifname[0] ? state->ifname : "fastp2p0";
                 if (fp_firewall_open(c->public_port, has_udp_listener(c), ifname, detail,
@@ -11644,6 +11654,8 @@ int fastp2p_client_start(fastp2p_client *c) {
                      c->sdwan->transport == FASTP2P_TRANSPORT_TCP ? "tcp" : "quic",
                      c->sdwan->peer_count, c->sdwan->central ? "central" : "mesh", nat);
             emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, ready);
+            if (c->sdwan->nat_warning[0])
+                emit(c, FASTP2P_EVENT_ERROR, 0, 0, c->sdwan->nat_warning);
             {
                 char detail[64];
                 const char *ifname = c->sdwan->ifname[0] ? c->sdwan->ifname : "fastp2p0";

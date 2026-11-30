@@ -280,24 +280,35 @@ static const char *failure(fp_sdwan *state, const char *action, DWORD code) {
  * wrote into it can arrive there. */
 
 const char *fp_sdwan_start(fp_sdwan *state) {
+    state->error[0] = '\0';
+    state->nat_warning[0] = '\0';
+    state->permanent_error = 0;
     if (state->windows)
         return "SD-WAN Wintun is already active";
     const char *unsupported = fp_sdwan_check();
-    if (unsupported)
+    if (unsupported) {
+        state->permanent_error = 1;
         return unsupported;
+    }
     fp_sdwan_windows *win = calloc(1, sizeof(*win));
     if (!win)
         return "SD-WAN cannot allocate the Windows adapter state";
     state->windows = win;
     DWORD error = load_driver(win);
-    if (error)
+    if (error) {
+        state->permanent_error = 1;
         return failure(state, "cannot load the bundled Wintun DLL", error);
+    }
     /* Keep Windows' network profile identity stable across service restarts. */
     static const GUID adapter_id = {0x2e865e8a, 0xe84b, 0x4c4b,
                                     {0x8c, 0xe5, 0x2a, 0x0f, 0x78, 0xe9, 0xbf, 0x31}};
     win->adapter = win->create_adapter(L"fastp2p0", L"FastP2P", &adapter_id);
-    if (!win->adapter)
-        return failure(state, "cannot create the Wintun adapter", GetLastError());
+    if (!win->adapter) {
+        DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED)
+            state->permanent_error = 1;
+        return failure(state, "cannot create the Wintun adapter", err);
+    }
     win->get_luid(win->adapter, &win->luid);
     win->session = win->start_session(win->adapter, WINTUN_RING_CAPACITY);
     if (!win->session)
@@ -306,14 +317,18 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     if (error)
         return failure(state, "cannot configure the Wintun interface", error);
     error = assign_address(state);
-    if (error == ERROR_OBJECT_ALREADY_EXISTS)
+    if (error == ERROR_OBJECT_ALREADY_EXISTS) {
+        state->permanent_error = 1;
         return failure(state, "virtual IPv4 address is already in use", error);
+    }
     if (error)
         return failure(state, "cannot assign the virtual IPv4 address", error);
     win->address_installed = 1;
     error = add_routes(state);
-    if (error == ERROR_OBJECT_ALREADY_EXISTS)
+    if (error == ERROR_OBJECT_ALREADY_EXISTS) {
+        state->permanent_error = 1;
         return failure(state, "route conflicts with an existing Windows route", error);
+    }
     if (error)
         return failure(state, "cannot install the Windows routes", error);
     return NULL;

@@ -28,6 +28,7 @@ typedef struct {
     struct fp_sdwan_windows *windows;
 #endif
     char error[160];
+    char nat_warning[160];
     char ifname[32];
     int nat_backend;       /* 0=none, 1=nft, 2=iptables, 3=pf */
     char pf_token[64];     /* macOS pfctl -E reference token for -X release */

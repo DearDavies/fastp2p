@@ -8,6 +8,7 @@
 #endif
 #ifndef _WIN32
 #include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
 #endif
 #ifdef _WIN32
@@ -91,6 +92,7 @@ void op_once_run(op_once *once, void (*function)(void)) {
     pthread_once(once, function);
 }
 int op_platform_init(void) {
+    (void)signal(SIGPIPE, SIG_IGN);
     return 0;
 }
 static int nonblocking(op_socket fd) {
