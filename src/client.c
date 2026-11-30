@@ -3927,12 +3927,12 @@ static unsigned tcp_spray_width(void) {
  *    window (predicted from its measured step, or sprayed when there is none). */
 enum { TCP_PEER_UNKNOWN, TCP_PEER_STABLE, TCP_PEER_MOVES };
 static int tcp_peer_kind(const tunnel *t) {
+    if (t->peer_tcp_mapping == FP_TCP_MAP_STABLE)
+        return TCP_PEER_STABLE;
     if (t->peer_tcp_dependent || t->peer_tcp_mapping == FP_TCP_MAP_INCREMENT ||
         t->peer_tcp_mapping == FP_TCP_MAP_DECREMENT ||
         t->peer_tcp_mapping == FP_TCP_MAP_UNPREDICTABLE)
         return TCP_PEER_MOVES;
-    if (t->peer_tcp_mapping == FP_TCP_MAP_STABLE)
-        return TCP_PEER_STABLE;
     return TCP_PEER_UNKNOWN;
 }
 /* 1 when the peer said its mapping moves but published no step: the only usable
@@ -4545,9 +4545,11 @@ static int punch_role_decide(const fastp2p_client *c, const tunnel *t) {
     if (t->punch_role)
         return t->punch_role;
     int mine = c->tcp_nat.family[OP_FAM_V4].type;
-    if (mine == FP_NAT_STABLE && t->peer_tcp_dependent)
+    int mine_stable = (mine == FP_NAT_STABLE || t->tcp_mapping == FP_TCP_MAP_STABLE);
+    int peer_stable = (t->peer_tcp_mapping == FP_TCP_MAP_STABLE);
+    if (mine_stable && t->peer_tcp_dependent && !peer_stable)
         return TCP_PUNCH_OPENER;
-    if (mine == FP_NAT_DEPENDENT && t->peer_tcp_mapping == FP_TCP_MAP_STABLE)
+    if (!mine_stable && mine == FP_NAT_DEPENDENT && peer_stable)
         return TCP_PUNCH_DIALER;
     return TCP_PUNCH_AUTO;
 }static void tcp_punch_failed(fastp2p_client *c, int index, uint64_t now) {

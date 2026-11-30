@@ -851,15 +851,38 @@ int fp_tcp_punch_sample_step(fp_tcp_family *sample, uint64_t now, unsigned *mapp
     if (sample->destinations < 3)
         return 1;
     int step = (int)op_addr_port(&sample->mapped[1]) - op_addr_port(&sample->mapped[0]);
-    if (step < -1 || step > 1)
-        return 1;
-    for (unsigned i = 1; i < sample->samples; ++i) {
+    int strict_ok = (step >= -1 && step <= 1);
+    for (unsigned i = 1; strict_ok && i < sample->samples; ++i) {
         if (!op_addr_equal(&sample->mapped[i], &sample->mapped[0]) ||
             (int)op_addr_port(&sample->mapped[i]) - op_addr_port(&sample->mapped[i - 1]) != step)
-            return 1;
+            strict_ok = 0;
     }
-    *mapping = step == 0 ? FP_TCP_MAP_STABLE : step > 0 ? FP_TCP_MAP_INCREMENT : FP_TCP_MAP_DECREMENT;
-    *port = op_addr_port(&sample->mapped[sample->samples - 1]);
+    if (strict_ok) {
+        *mapping = step == 0 ? FP_TCP_MAP_STABLE : step > 0 ? FP_TCP_MAP_INCREMENT : FP_TCP_MAP_DECREMENT;
+        *port = op_addr_port(&sample->mapped[sample->samples - 1]);
+        return 1;
+    }
+    /* Quasi-cone port-preserving carrier NAT (e.g. mobile 5G preserving ~73% of
+     * ports with occasional 5-tuple collisions): when >= 2/3 of samples preserve
+     * the exact local source port on the same external IP, treat as STABLE. */
+    if (sample->samples >= 3 && sample->source_port) {
+        unsigned preserved = 0;
+        op_addr preserved_ip = {0};
+        for (unsigned i = 0; i < sample->samples && i < FP_TCP_PROBE_MAX; ++i) {
+            if (op_addr_port(&sample->mapped[i]) != sample->source_port)
+                continue;
+            if (!preserved_ip.len) {
+                preserved_ip = sample->mapped[i];
+                preserved = 1;
+            } else if (op_addr_equal(&sample->mapped[i], &preserved_ip)) {
+                ++preserved;
+            }
+        }
+        if (preserved >= 2 && preserved * 3u >= sample->samples * 2u) {
+            *mapping = FP_TCP_MAP_STABLE;
+            *port = sample->source_port;
+        }
+    }
     return 1;
 }
 

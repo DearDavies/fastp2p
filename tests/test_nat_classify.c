@@ -3880,6 +3880,32 @@ static void dual_queue_pool_prefix_predict_held_and_udp_pacing(void) {
         assert(t->spray_count == 0 && t->spray_slots == 0 && c->tcp_array_used == 0);
         free(c);
     }
+
+    /* 5. Quasi-cone port-preserving peer (dependent catalog + per-tunnel STABLE). */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c != NULL);
+        tunnel *t = &c->tunnels[0];
+        /* Peer catalog says dependent, but per-tunnel probe proved STABLE -> TCP_PEER_STABLE. */
+        t->peer_tcp_dependent = 1;
+        t->peer_tcp_mapping = FP_TCP_MAP_STABLE;
+        assert(tcp_peer_kind(t) == TCP_PEER_STABLE);
+        /* Local is dependent (Telecom), peer is quasi-cone STABLE -> local becomes DIALER. */
+        c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        t->tcp_mapping = FP_TCP_MAP_NONE;
+        t->punch_role = TCP_PUNCH_AUTO;
+        assert(punch_role_decide(c, t) == TCP_PUNCH_DIALER);
+        /* Mirror side: local is quasi-cone STABLE, peer is dependent -> local becomes OPENER. */
+        t->tcp_mapping = FP_TCP_MAP_STABLE;
+        t->peer_tcp_mapping = FP_TCP_MAP_NONE;
+        t->punch_role = TCP_PUNCH_AUTO;
+        assert(punch_role_decide(c, t) == TCP_PUNCH_OPENER);
+        /* Both per-tunnel STABLE -> AUTO (symmetric cone-to-cone). */
+        t->peer_tcp_mapping = FP_TCP_MAP_STABLE;
+        t->punch_role = TCP_PUNCH_AUTO;
+        assert(punch_role_decide(c, t) == TCP_PUNCH_AUTO);
+        free(c);
+    }
 }
 
 int main(void) {
