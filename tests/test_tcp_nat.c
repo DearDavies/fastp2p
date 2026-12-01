@@ -566,6 +566,14 @@ static void waterfall_port_model_and_blade_sampling(void) {
     assert(fp_tcp_classify_ports(drift, 5, 0, &model) == 0);
     assert(model.kind == FP_TCP_MAP_DRIFT && model.step == 1 && model.err_hi >= 8);
 
+    uint16_t drift_spike[] = {5697, 5703, 5793, 5803, 5809};
+    assert(fp_tcp_classify_ports(drift_spike, 5, 0, &model) == 0);
+    assert(model.kind == FP_TCP_MAP_DRIFT && model.step == 10 && model.err_hi == 64);
+
+    uint16_t mono_pba[] = {3100, 3300, 3600, 3950};
+    assert(fp_tcp_classify_ports(mono_pba, 4, 0, &model) == 0);
+    assert(model.kind == FP_TCP_MAP_PBA_BLOCK && model.block_lo == 3072 && model.block_hi == 4095);
+
     uint16_t pba[] = {40200, 40310, 40255, 40412};
     assert(fp_tcp_classify_ports(pba, 4, 0, &model) == 0);
     assert(model.kind == FP_TCP_MAP_PBA_BLOCK && model.block_lo <= 40200 && model.block_hi >= 40412);

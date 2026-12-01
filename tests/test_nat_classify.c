@@ -3966,6 +3966,431 @@ static void dual_queue_pool_prefix_predict_held_and_udp_pacing(void) {
     }
 }
 
+static void bidirectional_nat4_adm_pba_delay_and_nomination(void) {
+    /* 1. Monotonic punchDelayMs overrides skewed wall-clock punchAt, and 0 ms fires immediately. */
+    {
+        fastp2p_client c = {0};
+        c.clock_delta = (int64_t)(5 * NS);
+        tunnel t = {0};
+        json_object *plan = json_object_new_object();
+        op_ju(plan, "punchAt", wall() + 10 * NS);
+        op_ju(plan, "punchDelaySet", 1);
+        op_ju(plan, "punchDelayMs", 450);
+        learn_punch_plan(&t, plan);
+        uint64_t wait_ns = punch_wait_ns(&c, &t);
+        assert(t.punch_delay_set == 1 && wait_ns >= 350 * MS && wait_ns <= 500 * MS);
+        json_object_put(plan);
+
+        json_object *late = json_object_new_object();
+        op_ju(late, "punchAt", wall() + 10 * NS);
+        op_ju(late, "punchDelaySet", 1);
+        op_ju(late, "punchDelayMs", 0);
+        learn_punch_plan(&t, late);
+        assert(punch_wait_ns(&c, &t) == 0);
+        json_object_put(late);
+    }
+
+    /* 2. Zero-extra-packet UDP ADM (udp_addr_only) detection. */
+    {
+        fastp2p_client c = {0};
+        start_second_address_question(&c, 35000);
+        answer_second_address(&c, 45123, 3 * NS); /* port moved across IP, same public IP -> ADM */
+        assert(c.nat[OP_FAM_V4].type == NAT_HARD_SYM && c.nat[OP_FAM_V4].udp_addr_only == 1);
+
+        fastp2p_client c_cone = {0};
+        start_second_address_question(&c_cone, 35000);
+        answer_second_address(&c_cone, 35000, 3 * NS);
+        assert(c_cone.nat[OP_FAM_V4].type == NAT_CONE && c_cone.nat[OP_FAM_V4].udp_addr_only == 0);
+
+        fastp2p_client c_pool = {0};
+        start_second_address_question(&c_pool, 35000);
+        static const uint8_t other_ip[4] = {203, 0, 113, 9};
+        answer_second_address_at(&c_pool, 45123, other_ip, 3 * NS);
+        assert(c_pool.nat[OP_FAM_V4].type == NAT_HARD_SYM && c_pool.nat[OP_FAM_V4].udp_addr_only == 0);
+    }
+
+    /* 3. ADM vs APDM role selection & PBA block bijection (256-port block covered 100% in 1 pass). */
+    {
+        fastp2p_client *adm = calloc(1, sizeof(*adm));
+        fastp2p_client *apdm = calloc(1, sizeof(*apdm));
+        assert(adm && apdm);
+        adm->families_wanted = apdm->families_wanted = FAM_V4;
+        adm->gateway_families = apdm->gateway_families = FAM_V4;
+        strcpy(adm->local_ip[OP_FAM_V4], "192.168.1.10");
+        strcpy(apdm->local_ip[OP_FAM_V4], "192.168.2.20");
+        strcpy(adm->ip[OP_FAM_V4], "198.51.100.10");
+        strcpy(apdm->ip[OP_FAM_V4], "203.0.113.20");
+        adm->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        adm->nat[OP_FAM_V4].udp_addr_only = 1;
+        apdm->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        apdm->nat[OP_FAM_V4].udp_addr_only = 0;
+
+        int ta = new_tunnel(adm, "apdm-node", 901, FASTP2P_TRANSPORT_QUIC, 0);
+        int tb = new_tunnel(apdm, "adm-node", 901, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(ta >= 0 && tb >= 0);
+        tunnel *t_adm = &adm->tunnels[ta], *t_apdm = &apdm->tunnels[tb];
+        strcpy(t_adm->mode, "udppunch");
+        strcpy(t_apdm->mode, "udppunch");
+        t_adm->family = t_apdm->family = OP_FAM_V4;
+        t_adm->mapped_port = t_adm->mapped_ports[OP_FAM_V4] = 31000;
+        strcpy(t_adm->mapped_ip, "198.51.100.10");
+        strcpy(t_adm->mapped_text[OP_FAM_V4], "198.51.100.10");
+
+        /* APDM has a 256-port CGNAT PBA block [24064..24319]. */
+        t_apdm->mapped_port = t_apdm->mapped_ports[OP_FAM_V4] = 24210;
+        strcpy(t_apdm->mapped_ip, "203.0.113.20");
+        strcpy(t_apdm->mapped_text[OP_FAM_V4], "203.0.113.20");
+        t_apdm->probes[OP_FAM_V4].udp_ports[0] = 24210;
+        t_apdm->probes[OP_FAM_V4].udp_ports[1] = 24070;
+        t_apdm->probes[OP_FAM_V4].udp_ports[2] = 24305;
+        t_apdm->probes[OP_FAM_V4].udp_ports[3] = 24115;
+
+        json_object *ja = json_object_new_object(), *jb = json_object_new_object();
+        t_adm->udp_punch_kind = announce_sym_window(adm, t_adm, ja, OP_FAM_V4);
+        t_apdm->udp_punch_kind = announce_sym_window(apdm, t_apdm, jb, OP_FAM_V4);
+        assert(op_integer(ja, "udpAddrOnly") == 1);
+        assert(op_integer(jb, "udpPbaLo") == 24064 && op_integer(jb, "udpPbaHi") == 24319);
+
+        tunnel_learn_peer(t_adm, "203.0.113.20", 24210);
+        tunnel_learn_peer(t_apdm, "198.51.100.10", 31000);
+        t_adm->udp_punch_order = t_apdm->udp_punch_order = 1;
+        learn_sym_window(t_adm, jb);
+        learn_sym_window(t_apdm, ja);
+        assert(t_adm->peer_udp_pba_lo == 24064 && t_adm->peer_udp_pba_hi == 24319);
+        assert(t_apdm->peer_udp_addr_only == 1);
+
+        /* Even though ADM is Responder (!initiator), ADM gets SEND and APDM gets RECEIVE! */
+        assert(ordered_udp_role(adm, t_adm) == UDP_PUNCH_SEND);
+        assert(ordered_udp_role(apdm, t_apdm) == UDP_PUNCH_RECEIVE);
+
+        /* First 256 birthday ports from ADM cover [24064..24319] bijectively in 1 pass. */
+        t_adm->punch_seed = 0x12345678u;
+        uint8_t seen_pba[256] = {0};
+        for (unsigned idx = 0; idx < 256; ++idx) {
+            uint16_t p = udp_birthday_port(t_adm, idx);
+            assert(p >= 24064 && p <= 24319);
+            assert(!seen_pba[p - 24064]);
+            seen_pba[p - 24064] = 1;
+        }
+        uint16_t overflow_p = udp_birthday_port(t_adm, 256);
+        assert(overflow_p >= 1024);
+
+        json_object_put(ja);
+        json_object_put(jb);
+        close_tunnel(adm, ta, NULL);
+        close_tunnel(apdm, tb, NULL);
+        free(adm);
+        free(apdm);
+    }
+
+    /* 4. ICE Controlling/Controlled sub=2 nomination & dual multi-blade candidate spreading. */
+    {
+        fastp2p_client *ctrl = calloc(1, sizeof(*ctrl));
+        assert(ctrl);
+        strcpy(ctrl->local_ip[OP_FAM_V4], "127.0.0.1");
+        int ti = new_tunnel(ctrl, "controlling-peer", 902, FASTP2P_TRANSPORT_QUIC, 0); /* Controlled (!initiator) */
+        assert(ti >= 0);
+        tunnel *t = &ctrl->tunnels[ti];
+        op_socket peer_a = socket_bound(1, "127.0.0.1", 0, 0);
+        op_socket blade_b = socket_bound(1, "127.0.0.1", 0, 0);
+        t->fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(peer_a >= 0 && blade_b >= 0 && t->fd >= 0);
+        assert(!op_addr_socketname(peer_a, &t->peer_addr));
+        assert(!op_addr_socketname(blade_b, &t->peer_udp_blades[0].addr));
+        t->peer_udp_blades[0].port = socket_port(blade_b);
+        t->peer_udp_blades[0].rate = 0;
+        t->peer_udp_blade_count = 1;
+        t->state = T_PUNCH;
+        t->udp_dual_punch = 1;
+        t->udp_punch_order = 1;
+        t->udp_punch_role = UDP_PUNCH_RECEIVE;
+        t->udp_punch_kind = 2;
+        t->sym_base = t->remote_port = socket_port(peer_a);
+        t->sym_count = SYM_WINDOW_HARD;
+        t->sym_split = 1;
+        uint64_t now = mono();
+        t->punch_started = now;
+        t->deadline = now + 5 * NS;
+        tick_tunnel(ctrl, ti, now);
+        assert(t->udp_candidate_count > 0);
+        /* Multi-blade candidate keepalive reached blade_b too! */
+        assert(drain(blade_b, SPRAY_WAIT) >= 1);
+        assert(drain(peer_a, SPRAY_WAIT) >= 1);
+
+        op_addr s0_addr, s1_addr, win_addr;
+        op_socket win_fd = t->udp_candidates[4];
+        assert(!op_addr_socketname(t->fd, &s0_addr));
+        assert(!op_addr_socketname(t->udp_candidates[1], &s1_addr));
+        assert(!op_addr_socketname(win_fd, &win_addr));
+
+        json_object *msg = json_object_new_object();
+        op_ju(msg, "id", t->id);
+        /* Blind sub=0 hits slot 0, un-nominated sub=1 hits slot 2 (candidates[1]): Controlled holds wall open! */
+        assert(!udp_packet(peer_a, &s0_addr, 4, 0, msg));
+        assert(!udp_packet(peer_a, &s1_addr, 4, 1, msg));
+        tick_tunnel(ctrl, ti, now + 10 * MS);
+        assert(t->state == T_PUNCH && t->udp_candidate_count > 0);
+        assert(t->udp_sub1_seen == 1 && t->udp_sub0_slot == 2);
+
+        /* Controlling peer sends sub=2 (NOMINATE) to win_addr (candidates[4]): Controlled commits immediately! */
+        assert(!udp_packet(peer_a, &win_addr, 4, 2, msg));
+        json_object_put(msg);
+        tick_tunnel(ctrl, ti, now + 20 * MS);
+        assert(t->state == T_UNDERLAY && t->fd == win_fd && t->udp_candidate_count == 0);
+
+        close_tunnel(ctrl, ti, NULL);
+        op_buffer_clear(&ctrl->ws_tx);
+        op_close(peer_a);
+        op_close(blade_b);
+        free(ctrl);
+    }
+}
+
+static void cgnat_pba_tuple_cap_rotation_anchor_glare_and_pause(void) {
+    /* 1. punch_role_decide step-safety & tcpStepKnown reporting. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        c->tcp_nat.family[OP_FAM_V4].addr_only_dep = 1;
+        c->tcp_nat.family[OP_FAM_V4].samples = 3;
+        assert(!op_addr_from_text(&c->tcp_nat.family[OP_FAM_V4].mapped[0], "198.51.100.1", 12000));
+        assert(!op_addr_from_text(&c->tcp_nat.family[OP_FAM_V4].mapped[1], "198.51.100.1", 49100));
+        assert(!op_addr_from_text(&c->tcp_nat.family[OP_FAM_V4].mapped[2], "198.51.100.1", 23400));
+        json_object *rep = json_object_new_object();
+        report_nat_subclasses(c, rep);
+        assert(op_integer(rep, "tcpAddrDep") == 1 && op_integer(rep, "tcpStepKnown") == 0);
+        json_object_put(rep);
+
+        c->tcp_cached_step = 1;
+        rep = json_object_new_object();
+        report_nat_subclasses(c, rep);
+        assert(op_integer(rep, "tcpStepKnown") == 1);
+        json_object_put(rep);
+
+        int ti = new_tunnel(c, "peer-dep", 950, FASTP2P_TRANSPORT_TCP, 1);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        t->peer_tcp_dependent = 1;
+        t->peer_tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+        t->punch_role = TCP_PUNCH_DIALER;
+        t->peer_tcp_addr_only = 1;
+        t->peer_tcp_step = 0; /* step missing on this round -> must downgrade to AUTO */
+        assert(punch_role_decide(c, t) == TCP_PUNCH_AUTO);
+        t->peer_tcp_step = 1;
+        t->peer_tcp_last_port = 31000;
+        assert(punch_role_decide(c, t) == TCP_PUNCH_DIALER);
+        close_tunnel(c, ti, NULL);
+        free(c);
+    }
+
+    /* 2. PBA block rotation (3072..4095 -> 5120..6143), 4096-port PBA, and TCP PBA bijection + anchors. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        strcpy(c->ip[OP_FAM_V4], "120.85.43.229");
+        c->tcp_nat.family[OP_FAM_V4].collected = 1;
+        c->tcp_nat.family[OP_FAM_V4].samples = 4;
+        const uint16_t old_block[4] = {3120, 3890, 3411, 3995};
+        for (unsigned i = 0; i < 4; ++i)
+            assert(!op_addr_from_text(&c->tcp_nat.family[OP_FAM_V4].mapped[i], "120.85.43.229", old_block[i]));
+
+        int ti = new_tunnel(c, "peer-easy", 951, FASTP2P_TRANSPORT_TCP, 0);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        t->family = OP_FAM_V4;
+        strcpy(t->mapped_ip, "120.85.43.229");
+        t->mapped_port = 5697;
+        t->tcp_last_port = 5809;
+        uint16_t lo = 0, hi = 0;
+        assert(detect_tcp_pba_block(c, t, &lo, &hi) == 1);
+        assert(lo == 5120 && hi == 6143);
+        assert(detect_udp_pba_block(c, t, &lo, &hi) == 1);
+        assert(lo == 5120 && hi == 6143);
+
+        json_object *pub = json_object_new_object();
+        publish_tcp_mapping(c, t, pub);
+        assert(op_integer(pub, "tcpPbaLo") == 5120 && op_integer(pub, "tcpPbaHi") == 6143);
+
+        tunnel rx = {0};
+        rx.family = OP_FAM_V4;
+        learn_tcp_mapping(&rx, pub);
+        assert(rx.peer_tcp_pba_lo == 5120 && rx.peer_tcp_pba_hi == 6143);
+        json_object_put(pub);
+
+        rx.punch_seed = 0xabcdef01u;
+        uint8_t seen[1024] = {0};
+        for (unsigned i = 0; i < 1024; ++i) {
+            uint16_t p = tcp_birthday_port(&rx, i);
+            assert(p >= 5120 && p <= 6143 && !seen[p - 5120]);
+            seen[p - 5120] = 1;
+        }
+
+        /* 4096-port PBA bounds accepted by UDP & TCP learners. */
+        json_object *j4k = json_object_new_object();
+        op_ju(j4k, "symBase", 21000);
+        op_ju(j4k, "symCount", SYM_WINDOW_HARD);
+        op_ju(j4k, "symSplit", 1);
+        op_ju(j4k, "udpPbaLo", 20480);
+        op_ju(j4k, "udpPbaHi", 24575);
+        learn_sym_window(&rx, j4k);
+        assert(rx.peer_udp_pba_lo == 20480 && rx.peer_udp_pba_hi == 24575);
+        json_object_put(j4k);
+
+        /* Dual-anchor forward prefix interleaves both ranges. */
+        tunnel dual = {0};
+        dual.family = OP_FAM_V4;
+        dual.peer_tcp_last_port = 49876;
+        dual.remote_ports[OP_FAM_V4] = 13940;
+        uint16_t anchors[64];
+        unsigned an = tcp_birthday_build_anchor_prefix(&dual, anchors, 64);
+        assert(an == 64 && anchors[0] == 49877 && anchors[1] == 13941 && anchors[2] == 49878 && anchors[3] == 13942);
+
+        close_tunnel(c, ti, NULL);
+        free(c);
+    }
+
+    /* 3. UDP birthday-sym PBA 5-tuple cap (<= 512 total across all 6 bands) & non-overflow at 383 sockets. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+        int ti = new_tunnel(c, "easy-sym-peer", 952, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        t->fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(t->fd >= 0);
+        assert(!op_addr_from_text(&t->peer_addr, "203.0.113.55", 40000));
+        t->state = T_PUNCH;
+        t->udp_punch_role = UDP_PUNCH_RECEIVE;
+        t->udp_punch_kind = 2;
+        t->udp_peer_kind = 1;
+        t->sym_base = 40000;
+        t->sym_count = SYM_WINDOW_MAX;
+        t->sym_up = 1;
+        t->sym_split = 0;
+        t->udp_own_pba_lo = 3072;
+        t->udp_own_pba_hi = 4095;
+        uint64_t now = mono();
+        t->punch_started = now;
+        t->deadline = now + 10 * NS;
+        for (unsigned b = 0; b < UDP_BIRTHDAY_SYM_MAX_BANDS; ++b)
+            tick_udp_punch(c, ti, now + b * SYM_SPRAY_GAP);
+        assert(t->udp_candidate_count == UDP_BIRTHDAY_SYM_PBA_ARRAY);
+        unsigned total_pba_tuples = UDP_BIRTHDAY_SYM_MAX_BANDS * (UDP_BIRTHDAY_SYM_BAND + t->udp_candidate_count);
+        assert(total_pba_tuples == 504 && total_pba_tuples <= 512);
+        close_tunnel(c, ti, NULL);
+
+        /* Also verify full 383-socket allocation fits safely within UDP_PUNCH_ARRAY_LIMIT (384). */
+        int ti2 = new_tunnel(c, "large-pool-peer", 953, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(ti2 >= 0);
+        open_udp_candidates_capped(c, &c->tunnels[ti2], UDP_BIRTHDAY_SYM_ARRAY, UDP_BIRTHDAY_CLIENT_ARRAY);
+        assert(c->tunnels[ti2].udp_candidate_count <= UDP_BIRTHDAY_SYM_ARRAY);
+        assert(c->tunnels[ti2].udp_candidate_count < UDP_PUNCH_ARRAY_LIMIT);
+        close_tunnel(c, ti2, NULL);
+        op_buffer_clear(&c->ws_tx);
+        free(c);
+    }
+
+    /* 4. PUSH_CONNECT simultaneous glare resolution & shared per-peer pausing 10 s cooldown. */
+    {
+        const char *na = "node-alpha", *nz = "node-zeta";
+        uint64_t ida = op_node_id(na), idz = op_node_id(nz);
+        const char *hi_name = ida > idz ? na : nz;
+        const char *lo_name = ida > idz ? nz : na;
+        uint64_t hi_id = ida > idz ? ida : idz;
+        uint64_t lo_id = ida > idz ? idz : ida;
+
+        /* Higher-ID node keeps its T_REPLY initiator tunnel when lower-ID PUSH_CONNECT arrives. */
+        fastp2p_client *hi = calloc(1, sizeof(*hi));
+        fastp2p_client *lo = calloc(1, sizeof(*lo));
+        assert(hi && lo);
+        strcpy(hi->node, hi_name);
+        hi->node_id = hi_id;
+        strcpy(hi->local_ip[OP_FAM_V4], "127.0.0.1");
+        strcpy(lo->node, lo_name);
+        lo->node_id = lo_id;
+        strcpy(lo->local_ip[OP_FAM_V4], "127.0.0.1");
+        lo->families_wanted = lo->gateway_families = FAM_V4;
+        assert(!op_addr_from_text(&lo->gateway_addr[OP_FAM_V4], "127.0.0.1", 27180));
+
+        int thi = new_tunnel(hi, lo_name, 701, FASTP2P_TRANSPORT_TCP, 1);
+        int tlo = new_tunnel(lo, hi_name, 702, FASTP2P_TRANSPORT_TCP, 1);
+        assert(thi >= 0 && tlo >= 0);
+        hi->tunnels[thi].state = T_REPLY;
+        strcpy(hi->tunnels[thi].mode, "tcppunch");
+        lo->tunnels[tlo].state = T_REPLY;
+        strcpy(lo->tunnels[tlo].mode, "tcppunch");
+        lo->apps[0].used = lo->apps[0].local = 1;
+        lo->apps[0].tunnel_index = tlo;
+        lo->apps[0].attempts = 1;
+        strcpy(lo->apps[0].peer, hi_name);
+
+        json_object *req_from_lo = json_object_new_object();
+        op_js(req_from_lo, "from", lo_name);
+        op_js(req_from_lo, "linkMode", "tcppunch");
+        op_js(req_from_lo, "fromIP", "203.0.113.10");
+        op_ju(req_from_lo, "coneNatPort", 41000);
+        op_ju(req_from_lo, "id", 702);
+        const char *b_lo = json_object_to_json_string_ext(req_from_lo, JSON_C_TO_STRING_PLAIN);
+        uint8_t pkt[512];
+        op_put64(pkt, lo_id);
+        op_put64(pkt + 8, hi_id);
+        memcpy(pkt + 16, b_lo, strlen(b_lo));
+        control_message(hi, 3, 1, pkt, 16 + strlen(b_lo));
+        assert(hi->tunnels[thi].state == T_REPLY && tunnel_by_id(hi, 702) < 0);
+        json_object_put(req_from_lo);
+
+        /* Lower-ID node yields its T_REPLY initiator tunnel (without fail_rounds penalty) and accepts 701. */
+        json_object *req_from_hi = json_object_new_object();
+        op_js(req_from_hi, "from", hi_name);
+        op_js(req_from_hi, "linkMode", "tcppunch");
+        op_js(req_from_hi, "fromIP", "198.51.100.20");
+        op_ju(req_from_hi, "coneNatPort", 42000);
+        op_ju(req_from_hi, "id", 701);
+        const char *b_hi = json_object_to_json_string_ext(req_from_hi, JSON_C_TO_STRING_PLAIN);
+        op_put64(pkt, hi_id);
+        op_put64(pkt + 8, lo_id);
+        memcpy(pkt + 16, b_hi, strlen(b_hi));
+        control_message(lo, 3, 1, pkt, 16 + strlen(b_hi));
+        assert(tunnel_by_id(lo, 702) < 0 && tunnel_by_id(lo, 701) >= 0);
+        assert(lo->apps[0].fail_rounds == 0 && lo->apps[0].attempts == 0);
+        json_object_put(req_from_hi);
+
+        for (int i = 0; i < NT; ++i) {
+            if (hi->tunnels[i].state) close_tunnel(hi, i, NULL);
+            if (lo->tunnels[i].state) close_tunnel(lo, i, NULL);
+        }
+        op_buffer_clear(&hi->ws_tx);
+        op_buffer_clear(&lo->ws_tx);
+        free(hi);
+        free(lo);
+
+        /* Shared per-peer pausing 10 s propagates to sibling rule targeting same peer. */
+        fastp2p_client *pc = calloc(1, sizeof(*pc));
+        assert(pc);
+        pc->state = FASTP2P_ONLINE;
+        pc->node_id = op_node_id("local-pause-node");
+        for (int m = 0; m < 2; ++m) {
+            pc->apps[m].used = pc->apps[m].local = 1;
+            pc->apps[m].transport = m == 0 ? FASTP2P_TRANSPORT_TCP : FASTP2P_TRANSPORT_QUIC;
+            pc->apps[m].tunnel_index = -1;
+            strcpy(pc->apps[m].peer, "shared-peer");
+            pc->apps[m].port = (uint16_t)(2000 + m);
+            pc->apps[m].dst_port = (uint16_t)(80 + m);
+        }
+        uint64_t tnow = mono();
+        pc->apps[0].punch_since = tnow - 61 * NS;
+        pc->apps[1].punch_since = tnow - 20 * NS;
+        pc->apps[1].retry = tnow + 1 * NS;
+        tick_apps(pc, tnow);
+        assert(pc->apps[0].retry >= tnow + 9 * NS);
+        assert(pc->apps[1].retry >= tnow + 9 * NS);
+        assert(pc->apps[1].punch_since == tnow);
+        free(pc);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -4228,5 +4653,7 @@ int main(void) {
     udp_stun_uses_shared_async_resolver();
     sdwan_parse_boundaries_and_rollback();
     dual_queue_pool_prefix_predict_held_and_udp_pacing();
+    bidirectional_nat4_adm_pba_delay_and_nomination();
+    cgnat_pba_tuple_cap_rotation_anchor_glare_and_pause();
     return 0;
 }

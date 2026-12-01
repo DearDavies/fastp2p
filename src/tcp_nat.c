@@ -929,6 +929,7 @@ int fp_tcp_alloc_delta(const op_addr *mapped, unsigned count, int *step, uint16_
 #define FP_EPHEMERAL_MIN 1024u
 #define FP_EPHEMERAL_MAX 65535u
 #define FP_DRIFT_MAX_JUMP 64
+#define FP_DRIFT_SPIKE_MAX 256
 #define FP_DRIFT_ERR_MIN 8
 #define FP_DRIFT_ERR_MAX 64
 #define FP_PBA_MAX_SPAN 2048u
@@ -997,23 +998,26 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
     /* Stage 2: monotone drift with background noise */
     int mono_inc = (neg_cnt == 0 && pos_cnt >= 2 && zero_cnt <= 1);
     int mono_dec = (pos_cnt == 0 && neg_cnt >= 2 && zero_cnt <= 1);
-    if ((mono_inc || mono_dec) && max_abs_diff <= FP_DRIFT_MAX_JUMP) {
+    if ((mono_inc || mono_dec) && max_abs_diff <= FP_DRIFT_SPIKE_MAX) {
         int32_t sorted[FP_TCP_PROBE_MAX];
         memcpy(sorted, diffs, dn * sizeof(int32_t));
         sort_i32(sorted, dn);
         int32_t med = sorted[dn / 2];
-        int16_t err = clamp_i16(max_abs_diff * 2 + 4, FP_DRIFT_ERR_MIN, FP_DRIFT_ERR_MAX);
-        out->kind = FP_TCP_MAP_DRIFT;
-        out->step = med != 0 ? med : (mono_inc ? 1 : -1);
-        if (mono_inc) {
-            out->err_lo = 0;
-            out->err_hi = err;
-        } else {
-            out->err_lo = (int16_t)(-err);
-            out->err_hi = 0;
+        int32_t abs_med = med < 0 ? -med : med;
+        if (abs_med <= FP_DRIFT_MAX_JUMP) {
+            int16_t err = clamp_i16(max_abs_diff * 2 + 4, FP_DRIFT_ERR_MIN, FP_DRIFT_ERR_MAX);
+            out->kind = FP_TCP_MAP_DRIFT;
+            out->step = med != 0 ? med : (mono_inc ? 1 : -1);
+            if (mono_inc) {
+                out->err_lo = 0;
+                out->err_hi = err;
+            } else {
+                out->err_lo = (int16_t)(-err);
+                out->err_hi = 0;
+            }
+            out->confidence = n >= 5 ? 85 : 70;
+            return 0;
         }
-        out->confidence = n >= 5 ? 85 : 70;
-        return 0;
     }
     /* Stage 3: CGNAT aligned PBA block */
     uint32_t span = (uint32_t)max_p - (uint32_t)min_p;
