@@ -281,11 +281,13 @@ enum { TCP_PUNCH_AUTO, TCP_PUNCH_OPENER, TCP_PUNCH_DIALER };
 #define UDP_BLADE_SLOTS_PER_BLADE 128u
 #define UDP_BLADE_SPRAY_ROUNDS 4u
 #define UDP_BLADE_SPRAY_GAP (500 * MS)
-#define UDP_BLADE_SYM_ARRAY 128u
+#define UDP_BLADE_SYM_ARRAY 64u
 #define UDP_BLADE_SYM_SLOTS_PER_BLADE 64u
-#define UDP_BLADE_SYM_SPRAY_ROUNDS 6u
-#define UDP_BLADE_SYM_SPRAY_GAP (450 * MS)
-#define UDP_BLADE_SYM_RX_SPAN 512u
+#define UDP_BLADE_SYM_SPRAY_ROUNDS 4u
+#define UDP_BLADE_SYM_SPRAY_GAP (500 * MS)
+#define UDP_BLADE_SYM_RX_SPAN 128u
+#define UDP_BLADE_SYM_DEGRADED_ROUNDS 2u
+#define UDP_BLADE_SYM_DEGRADED_SPAN 64u
 #define UDP_SYM_RATE_MAX 1500u
 /* Single-IP hard-symmetric (random port) UDP punching via birthday paradox:
  * open 255+1 source sockets on the NAT4 receiver and spray 256 fresh
@@ -630,6 +632,7 @@ typedef struct {
     udp_blade_sample udp_sample;
     tcp_blade udp_pool_blades[TCP_POOL_ADDR_MAX];
     unsigned udp_pool_blade_count;
+    int udp_pool_degraded;
     tcp_blade peer_udp_blades[TCP_POOL_ADDR_MAX];
     unsigned peer_udp_blade_count;
     uint64_t peer_udp_blades_at;
@@ -3278,6 +3281,16 @@ static uint16_t tcp_port_wrap_add(uint16_t base, int32_t delta) {
     if (port > 65535)
         port = 65535;
     return (uint16_t)port;
+}
+static uint16_t udp_port_half_wrap_add(uint16_t base, int32_t delta) {
+    if (base >= 1024u && base < 32768u) {
+        const int32_t span = 31744; /* 32768 - 1024 */
+        int32_t off = ((int32_t)base - 1024 + delta) % span;
+        if (off < 0)
+            off += span;
+        return (uint16_t)(1024 + off);
+    }
+    return tcp_port_wrap_add(base, delta);
 }
 static uint16_t tcp_port_fwd_diff(uint16_t newer, uint16_t older) {
     if (newer >= 1024u && older >= 1024u)
@@ -8360,7 +8373,11 @@ static uint16_t udp_blade_sym_rx_port(const tunnel *t, unsigned pass, double ela
         eff_span = (span + 1u) / 2u;
     }
     int32_t back = (int32_t)(eff_span / 4u);
-    return tcp_port_wrap_add(base, dir * (drift - back + (int32_t)pos));
+    int32_t delta = dir * (drift - back + (int32_t)pos);
+    int32_t raw = (int32_t)base + delta;
+    if (base >= 1024u && base < 32768u && (raw >= 32768 || raw < 1024) && (pos & 1u) != 0u)
+        return udp_port_half_wrap_add(base, delta);
+    return tcp_port_wrap_add(base, delta);
 }
 static void open_udp_candidates(fastp2p_client *c, tunnel *t) {
     open_udp_candidates_capped(c, t, udp_array_width(), UDP_PUNCH_CLIENT_ARRAY);
@@ -8522,6 +8539,7 @@ static void udp_blade_sample_tick(fastp2p_client *c, int ti, uint64_t now) {
     for (unsigned b = 0; b < s->blade_count && n_ans < TCP_POOL_ADDR_MAX; ++b)
         if (s->blade_done[b] && s->blade_mapped[b].len && op_addr_port(&s->blade_mapped[b]))
             answered[n_ans++] = s->blade_mapped[b];
+    t->udp_pool_degraded = (s->blade_count > 0 && n_ans < s->blade_count) ? 1 : 0;
     if (n_ans)
         tcp_blades_update(c->udp_blades, &c->udp_blade_count, answered, n_ans, now);
     t->udp_pool_blade_count = tcp_blades_export(c->udp_blades, c->udp_blade_count, now,
@@ -8807,7 +8825,8 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
         int blade_sym_rx = t->udp_punch_role == UDP_PUNCH_RECEIVE && t->udp_pool_blade_count > 0 &&
                            t->sym_count > 0 && !t->lan && !peer_is_local(&peer);
         unsigned sym_rounds = birthday_sym_rx ? udp_birthday_sym_bands(t->sym_count)
-                            : blade_sym_rx    ? UDP_BLADE_SYM_SPRAY_ROUNDS
+                            : blade_sym_rx    ? (t->udp_pool_degraded ? UDP_BLADE_SYM_DEGRADED_ROUNDS
+                                                                      : UDP_BLADE_SYM_SPRAY_ROUNDS)
                                               : SYM_SPRAY_ROUNDS;
         unsigned blade_rounds = blade_sym_tx ? UDP_BLADE_SYM_SPRAY_ROUNDS : UDP_BLADE_SPRAY_ROUNDS;
         unsigned birthday_rounds = t->udp_punch_kind ? UDP_BIRTHDAY_SYM_SPRAY_ROUNDS
@@ -8825,10 +8844,11 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
             udp_packet(t->fd, &peer, 4, 0, message);
         if (first && t->udp_punch_role == UDP_PUNCH_RECEIVE) {
             int busy = peer_heavy_spray_active(c, ti);
-            if (blade_sym_rx)
-                open_udp_candidates_capped(c, t, busy ? UDP_BLADE_ARRAY : UDP_BLADE_SYM_ARRAY,
-                                           UDP_BIRTHDAY_CLIENT_ARRAY);
-            else if (t->udp_pool_blade_count > 0)
+            if (blade_sym_rx) {
+                unsigned width = (busy || t->udp_pool_degraded) ? (UDP_BLADE_SYM_ARRAY / 2u)
+                                                                : UDP_BLADE_SYM_ARRAY;
+                open_udp_candidates_capped(c, t, width, UDP_BLADE_CLIENT_ARRAY);
+            } else if (t->udp_pool_blade_count > 0)
                 open_udp_blade_candidates(c, t);
             else if (birthday_sym_rx) {
                 int pba_mode = (t->udp_own_pba_hi > t->udp_own_pba_lo) ||
@@ -8881,10 +8901,11 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                                        ? (double)(now - t->peer_udp_learned_at) / (double)NS
                                        : 0.0;
                 unsigned total_socks = t->udp_candidate_count + 1u;
+                unsigned rx_span = t->udp_pool_degraded ? UDP_BLADE_SYM_DEGRADED_SPAN
+                                                        : UDP_BLADE_SYM_RX_SPAN;
                 unsigned sent = 0;
-                for (unsigned d = 0; d < UDP_BLADE_SYM_RX_SPAN; ++d) {
-                    uint16_t dport = udp_blade_sym_rx_port(t, pass, elapsed_s, d,
-                                                           UDP_BLADE_SYM_RX_SPAN);
+                for (unsigned d = 0; d < rx_span; ++d) {
+                    uint16_t dport = udp_blade_sym_rx_port(t, pass, elapsed_s, d, rx_span);
                     if (!dport)
                         continue;
                     op_socket sfd = (d % total_socks) == 0u
@@ -8897,8 +8918,9 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                 }
                 char bnote[192];
                 snprintf(bnote, sizeof(bnote),
-                         "UDP punch blade-sym rx pass %u/%u: %u packets across %u sockets (elapsed %.2fs, rate %u/s)",
-                         pass + 1, sym_rounds, sent, total_socks, elapsed_s, t->peer_udp_rate);
+                         "UDP punch blade-sym rx pass %u/%u: %u packets across %u sockets (elapsed %.2fs, rate %u/s)%s",
+                         pass + 1, sym_rounds, sent, total_socks, elapsed_s, t->peer_udp_rate,
+                         t->udp_pool_degraded ? " [degraded]" : "");
                 emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, bnote);
             } else {
                 send_udp_punch_window(t, t->fd, peer, message, target_span);

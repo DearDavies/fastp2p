@@ -4648,7 +4648,7 @@ static void udp_blade_sym_rx_sliding_and_own_rate(void) {
             assert(p >= 1024u);
             if (p > max_p0) max_p0 = p;
             if (p == 12395u) covered_low = 1;
-            if (p == 12715u) covered_high = 1;
+            if (p == 12485u) covered_high = 1;
         }
         assert(covered_low && covered_high);
 
@@ -4670,23 +4670,39 @@ static void udp_blade_sym_rx_sliding_and_own_rate(void) {
         }
         assert(saw_pri && saw_alt);
 
-        /* Decrementing wraps across 1024 <-> 65535 safely. */
+        /* Incrementing across 32768 alternates full-range continuation and [1024..32767] half-wrap. */
+        tunnel tu = {0};
+        tu.sym_base = 32600;
+        tu.sym_up = 1;
+        tu.peer_udp_rate = 350;
+        tu.udp_pool_blade_count = 5;
+        int saw_full = 0, saw_half = 0;
+        for (unsigned d = 0; d < UDP_BLADE_SYM_RX_SPAN; ++d) {
+            uint16_t p = udp_blade_sym_rx_port(&tu, 0, 0.72, d, UDP_BLADE_SYM_RX_SPAN);
+            assert(p >= 1024u);
+            if (p >= 32768u && p < 33200u) saw_full = 1;
+            if (p >= 1024u && p < 1500u) saw_half = 1;
+        }
+        assert(saw_full && saw_half);
+
+        /* Decrementing below 1024 alternates full-wrap (~65535) and half-wrap (~32767). */
         tunnel td = {0};
-        td.sym_base = 1150;
+        td.sym_base = 1250;
         td.sym_up = 0;
         td.peer_udp_rate = 350;
         td.udp_pool_blade_count = 5;
-        int saw_1024 = 0, saw_wrap = 0;
+        int saw_1024 = 0, saw_full_wrap = 0, saw_half_wrap = 0;
         for (unsigned d = 0; d < UDP_BLADE_SYM_RX_SPAN; ++d) {
             uint16_t p = udp_blade_sym_rx_port(&td, 0, 0.72, d, UDP_BLADE_SYM_RX_SPAN);
             assert(p >= 1024u);
             if (p >= 1024u && p <= 1040u) saw_1024 = 1;
-            if (p > 65000u) saw_wrap = 1;
+            if (p > 65000u) saw_full_wrap = 1;
+            if (p >= 32000u && p < 32768u) saw_half_wrap = 1;
         }
-        assert(saw_1024 && saw_wrap);
+        assert(saw_1024 && saw_full_wrap && saw_half_wrap);
     }
 
-    /* 4. Public-peer tick_udp_punch() opens 128 candidates and runs blade-sym rx pass. */
+    /* 4. Public-peer tick_udp_punch() opens 64 candidates normally and throttles to 32x2 when degraded. */
     {
         fastp2p_client *c = calloc(1, sizeof(*c));
         assert(c);
@@ -4716,6 +4732,41 @@ static void udp_blade_sym_rx_sliding_and_own_rate(void) {
         assert(t->sym_sprayed == 1 && t->sym_spray_at > now);
 
         close_tunnel(c, ti, NULL);
+        op_buffer_clear(&c->ws_tx);
+
+        int ti2 = new_tunnel(c, "udp-blade-sym-degraded", 883u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(ti2 >= 0);
+        tunnel *td = &c->tunnels[ti2];
+        strcpy(td->mode, "udppunch");
+        td->family = OP_FAM_V4;
+        td->state = T_PUNCH;
+        td->udp_punch_role = UDP_PUNCH_RECEIVE;
+        td->udp_pool_blade_count = 5;
+        td->udp_pool_degraded = 1;
+        td->sym_base = 12143;
+        td->sym_count = 50;
+        td->sym_up = 1;
+        td->peer_udp_rate = 350;
+        td->punch_started = now;
+        td->peer_udp_learned_at = now > 720 * MS ? now - 720 * MS : 1;
+        td->deadline = now + 10 * NS;
+        td->fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(td->fd >= 0);
+        assert(!op_addr_from_text(&td->peer_addr, "203.0.113.55", 12143));
+
+        tick_udp_punch(c, ti2, now);
+        assert(td->udp_candidate_count == UDP_BLADE_SYM_ARRAY / 2u);
+        assert(td->sym_sprayed == 1 && td->sym_spray_at > now);
+
+        now = td->sym_spray_at;
+        tick_udp_punch(c, ti2, now);
+        assert(td->sym_sprayed == 2);
+
+        now = td->sym_spray_at;
+        tick_udp_punch(c, ti2, now);
+        assert(td->sym_sprayed == 2);
+
+        close_tunnel(c, ti2, NULL);
         op_buffer_clear(&c->ws_tx);
         free(c);
     }
