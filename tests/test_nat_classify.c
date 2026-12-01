@@ -4594,6 +4594,133 @@ static void dual_queue_sliding_rate_and_symmetric_stepped_punch(void) {
     }
 }
 
+static void udp_blade_sym_rx_sliding_and_own_rate(void) {
+    /* 1. udp_own_rate_update() subtracts self_pkts and smooths rate cleanly. */
+    {
+        uint64_t now = 1000 * NS;
+        unsigned r1 = udp_own_rate_update(6546, now - 12 * NS, 2560u, 1, 12143, now, 0u);
+        assert(r1 >= 245u && r1 <= 260u);
+        unsigned r2 = udp_own_rate_update(12143, now - (uint64_t)(12.9 * NS), 2560u, 1, 21514, now, r1);
+        assert(r2 >= 360u && r2 <= 420u);
+        /* Wrap / queue-jump > 32256 is rejected without corrupting existing rate. */
+        unsigned r3 = udp_own_rate_update(10000, now - 10 * NS, 0u, 1, 50000, now, r2);
+        assert(r3 == r2);
+    }
+
+    /* 2. announce_sym_window() publishes symRate and learn_sym_window() ingests it. */
+    {
+        fastp2p_client c = {0};
+        c.nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        uint64_t now = mono();
+        c.udp_prev_port = 6546;
+        c.udp_prev_at = now > 12 * NS ? now - 12 * NS : 1;
+        c.udp_prev_self_pkts = 2560u;
+
+        tunnel pub = {0};
+        pub.transport = FASTP2P_TRANSPORT_QUIC;
+        pub.family = OP_FAM_V4;
+        pub.mapped_port = 12143;
+        json_object *wire = json_object_new_object();
+        assert(wire);
+        assert(announce_sym_window(&c, &pub, wire, OP_FAM_V4) == 1);
+        assert(c.udp_bg_rate >= 240u && c.udp_bg_rate <= 265u);
+
+        tunnel sub = {0};
+        learn_sym_window(&sub, wire);
+        json_object_put(wire);
+        assert(sub.peer_udp_rate >= 240u && sub.peer_udp_rate <= 265u);
+        assert(sub.peer_udp_learned_at > 0);
+    }
+
+    /* 3. udp_blade_sym_rx_port() covers full drifted Pass 0, slides on Pass 2, splits & wraps. */
+    {
+        tunnel t = {0};
+        t.sym_base = 12143;
+        t.sym_count = 50;
+        t.sym_up = 1;
+        t.peer_udp_rate = 350;
+        t.udp_pool_blade_count = 5;
+
+        int covered_low = 0, covered_high = 0;
+        uint16_t max_p0 = 0;
+        for (unsigned d = 0; d < UDP_BLADE_SYM_RX_SPAN; ++d) {
+            uint16_t p = udp_blade_sym_rx_port(&t, 0, 0.72, d, UDP_BLADE_SYM_RX_SPAN);
+            assert(p >= 1024u);
+            if (p > max_p0) max_p0 = p;
+            if (p == 12395u) covered_low = 1;
+            if (p == 12715u) covered_high = 1;
+        }
+        assert(covered_low && covered_high);
+
+        uint16_t min_p2 = 65535u;
+        for (unsigned d = 0; d < UDP_BLADE_SYM_RX_SPAN; ++d) {
+            uint16_t p = udp_blade_sym_rx_port(&t, 2, 1.62, d, UDP_BLADE_SYM_RX_SPAN);
+            if (p < min_p2) min_p2 = p;
+        }
+        assert(min_p2 > max_p0);
+
+        /* Dual-queue split interleaves primary & alternate queues. */
+        t.sym_split = 1;
+        t.sym_alt_base = 28000;
+        int saw_pri = 0, saw_alt = 0;
+        for (unsigned d = 0; d < 16u; ++d) {
+            uint16_t p = udp_blade_sym_rx_port(&t, 0, 0.72, d, UDP_BLADE_SYM_RX_SPAN);
+            if (p >= 12200u && p <= 12600u) saw_pri = 1;
+            if (p >= 28000u && p <= 28400u) saw_alt = 1;
+        }
+        assert(saw_pri && saw_alt);
+
+        /* Decrementing wraps across 1024 <-> 65535 safely. */
+        tunnel td = {0};
+        td.sym_base = 1150;
+        td.sym_up = 0;
+        td.peer_udp_rate = 350;
+        td.udp_pool_blade_count = 5;
+        int saw_1024 = 0, saw_wrap = 0;
+        for (unsigned d = 0; d < UDP_BLADE_SYM_RX_SPAN; ++d) {
+            uint16_t p = udp_blade_sym_rx_port(&td, 0, 0.72, d, UDP_BLADE_SYM_RX_SPAN);
+            assert(p >= 1024u);
+            if (p >= 1024u && p <= 1040u) saw_1024 = 1;
+            if (p > 65000u) saw_wrap = 1;
+        }
+        assert(saw_1024 && saw_wrap);
+    }
+
+    /* 4. Public-peer tick_udp_punch() opens 128 candidates and runs blade-sym rx pass. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+        int ti = new_tunnel(c, "udp-blade-sym-peer", 882u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        strcpy(t->mode, "udppunch");
+        t->family = OP_FAM_V4;
+        t->state = T_PUNCH;
+        t->udp_punch_role = UDP_PUNCH_RECEIVE;
+        t->udp_pool_blade_count = 5;
+        t->sym_base = 12143;
+        t->sym_count = 50;
+        t->sym_up = 1;
+        t->peer_udp_rate = 350;
+        uint64_t now = mono();
+        t->punch_started = now;
+        t->peer_udp_learned_at = now > 720 * MS ? now - 720 * MS : 1;
+        t->deadline = now + 10 * NS;
+        t->fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(t->fd >= 0);
+        assert(!op_addr_from_text(&t->peer_addr, "203.0.113.55", 12143));
+
+        tick_udp_punch(c, ti, now);
+        assert(t->udp_candidate_count == UDP_BLADE_SYM_ARRAY);
+        assert(t->sym_sprayed == 1 && t->sym_spray_at > now);
+
+        close_tunnel(c, ti, NULL);
+        op_buffer_clear(&c->ws_tx);
+        free(c);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -4859,5 +4986,6 @@ int main(void) {
     bidirectional_nat4_adm_pba_delay_and_nomination();
     cgnat_pba_tuple_cap_rotation_anchor_glare_and_pause();
     dual_queue_sliding_rate_and_symmetric_stepped_punch();
+    udp_blade_sym_rx_sliding_and_own_rate();
     return 0;
 }
