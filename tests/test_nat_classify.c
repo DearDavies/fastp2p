@@ -4128,14 +4128,22 @@ static void bidirectional_nat4_adm_pba_delay_and_nomination(void) {
         /* Blind sub=0 hits slot 0, un-nominated sub=1 hits slot 2 (candidates[1]): Controlled holds wall open! */
         assert(!udp_packet(peer_a, &s0_addr, 4, 0, msg));
         assert(!udp_packet(peer_a, &s1_addr, 4, 1, msg));
-        tick_tunnel(ctrl, ti, now + 10 * MS);
+        uint64_t wait_until = mono() + 250 * MS;
+        while ((!t->udp_sub1_seen || t->udp_sub0_slot != 2) && mono() < wait_until) {
+            tick_tunnel(ctrl, ti, now + 10 * MS);
+            op_sleep_ms(2);
+        }
         assert(t->state == T_PUNCH && t->udp_candidate_count > 0);
         assert(t->udp_sub1_seen == 1 && t->udp_sub0_slot == 2);
 
         /* Controlling peer sends sub=2 (NOMINATE) to win_addr (candidates[4]): Controlled commits immediately! */
         assert(!udp_packet(peer_a, &win_addr, 4, 2, msg));
         json_object_put(msg);
-        tick_tunnel(ctrl, ti, now + 20 * MS);
+        wait_until = mono() + NS;
+        while (t->state == T_PUNCH && mono() < wait_until) {
+            tick_tunnel(ctrl, ti, now + 20 * MS);
+            op_sleep_ms(2);
+        }
         assert(t->state == T_UNDERLAY && t->fd == win_fd && t->udp_candidate_count == 0);
 
         close_tunnel(ctrl, ti, NULL);
