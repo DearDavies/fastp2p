@@ -3946,7 +3946,7 @@ static int ordered_udp_role(const fastp2p_client *c, const tunnel *t) {
     if (t->lan || t->relay_wait || t->udp_direct_port || strcmp(t->mode, "udppunch") ||
         t->family != OP_FAM_V4 || choose_punch_family(c, t) != OP_FAM_V4)
         return UDP_PUNCH_LEGACY;
-    if (t->udp_dual_punch) {
+    if (t->udp_dual_punch && !t->udp_pool_blade_count && !t->peer_udp_blade_count) {
         /* The cone must open its address/port filter before the symmetric
          * side creates its mapping to the cone's stable public endpoint. */
         if (t->sym_alt_base && t->sym_base == t->remote_ports[OP_FAM_V4] &&
@@ -4120,7 +4120,8 @@ static void probe_complete(fastp2p_client *c, int index) {
         if (t->udp_punch_order)
             op_ju(j, "udpPunchOrder", 1);
         if (t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan && !t->relay_wait &&
-            t->mapped_ports[OP_FAM_V4] && !strcmp(t->mode, "udppunch"))
+            t->mapped_ports[OP_FAM_V4] && !strcmp(t->mode, "udppunch") &&
+            !t->udp_pool_blade_count)
             op_ju(j, "udpPunchDual", 1);
         push(c, t->peer, PUSH_CONNECT, j);
         {
@@ -4230,7 +4231,8 @@ static void probe_complete(fastp2p_client *c, int index) {
         if (t->udp_punch_kind)
             op_ju(j, "udpPunchOrder", 1);
         t->udp_punch_role = ordered_udp_role(c, t);
-        if (t->udp_punch_role && t->udp_dual_punch)
+        if (t->udp_punch_role && t->udp_dual_punch &&
+            !t->udp_pool_blade_count && !t->peer_udp_blade_count)
             op_ju(j, "udpPunchDual", 1);
         push(c, t->peer, 2, j);
         /* The v2 punch starts immediately: the ladder paces the retries and the

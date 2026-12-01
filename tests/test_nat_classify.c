@@ -1171,6 +1171,30 @@ static void udp_dual_window_wire(void) {
     assert(!tunnel_learn_peer(t, "198.51.100.20", samples[0]));
     learn_sym_window(t, j);
     assert(t->sym_alt_base == 45661 && ordered_udp_role(c, t) == UDP_PUNCH_RECEIVE);
+    {
+        /* Multi-blade NAT4 vs Cone must never reverse into udp_dual_punch roles:
+         * the multi-blade side stays RECEIVE (65 sockets) so Cone runs SEND (blade comb). */
+        int saved_order = t->udp_punch_order;
+        int saved_peer_kind = t->udp_peer_kind;
+        t->udp_punch_order = 1;
+        t->udp_peer_kind = 2;
+        t->peer_udp_blade_count = 5;
+        assert(ordered_udp_role(c, t) == UDP_PUNCH_SEND);
+        t->peer_udp_blade_count = 0;
+
+        c->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        t->udp_punch_kind = 2;
+        uint16_t saved_sym_count = t->sym_count;
+        t->sym_count = 0;
+        t->udp_pool_blade_count = 5;
+        assert(ordered_udp_role(c, t) == UDP_PUNCH_RECEIVE);
+        t->udp_pool_blade_count = 0;
+        t->sym_count = saved_sym_count;
+        t->udp_punch_kind = 0;
+        c->nat[OP_FAM_V4].type = NAT_CONE;
+        t->udp_punch_order = saved_order;
+        t->udp_peer_kind = saved_peer_kind;
+    }
     t->udp_dual_punch = 0;
     assert(ordered_udp_role(c, t) == UDP_PUNCH_LEGACY);
     op_ju(j, "symAltBase", 65536);
