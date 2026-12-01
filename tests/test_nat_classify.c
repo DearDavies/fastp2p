@@ -4399,6 +4399,201 @@ static void cgnat_pba_tuple_cap_rotation_anchor_glare_and_pause(void) {
     }
 }
 
+static void dual_queue_sliding_rate_and_symmetric_stepped_punch(void) {
+    /* 1. tcp_pool_dual_queue_rate() extracts background drift & direction from live samples. */
+    {
+        fp_tcp_family s = {0};
+        uint64_t t0 = 1000 * NS;
+        s.started_at = t0;
+        s.last_sample_at = t0 + 300 * MS;
+        s.samples = 4;
+        assert(!op_addr_from_text(&s.mapped[0], "58.220.188.10", 12002));
+        assert(!op_addr_from_text(&s.mapped[1], "58.220.188.10", 21612));
+        assert(!op_addr_from_text(&s.mapped[2], "58.220.188.10", 21622));
+        assert(!op_addr_from_text(&s.mapped[3], "58.220.188.10", 12020));
+        int dir = 0;
+        unsigned rate = tcp_pool_dual_queue_rate(&s, s.last_sample_at, &dir);
+        assert(dir == 1 && rate >= 50u && rate <= 120u);
+
+        assert(!op_addr_from_text(&s.mapped[0], "58.220.188.10", 18807));
+        assert(!op_addr_from_text(&s.mapped[1], "58.220.188.10", 9081));
+        assert(!op_addr_from_text(&s.mapped[2], "58.220.188.10", 9096));
+        assert(!op_addr_from_text(&s.mapped[3], "58.220.188.10", 9111));
+        rate = tcp_pool_dual_queue_rate(&s, s.last_sample_at, &dir);
+        assert(dir == 1 && rate >= 100u && rate <= 200u);
+
+        /* Decrementing dual-queue. */
+        assert(!op_addr_from_text(&s.mapped[0], "58.220.188.10", 30050));
+        assert(!op_addr_from_text(&s.mapped[1], "58.220.188.10", 30026));
+        assert(!op_addr_from_text(&s.mapped[2], "58.220.188.10", 14050));
+        assert(!op_addr_from_text(&s.mapped[3], "58.220.188.10", 14032));
+        rate = tcp_pool_dual_queue_rate(&s, s.last_sample_at, &dir);
+        assert(dir == -1 && rate > 0u);
+
+        /* Truly random -> dir=0, rate=0. */
+        assert(!op_addr_from_text(&s.mapped[0], "58.220.188.10", 12000));
+        assert(!op_addr_from_text(&s.mapped[1], "58.220.188.10", 45000));
+        assert(!op_addr_from_text(&s.mapped[2], "58.220.188.10", 31000));
+        assert(!op_addr_from_text(&s.mapped[3], "58.220.188.10", 58000));
+        rate = tcp_pool_dual_queue_rate(&s, s.last_sample_at, &dir);
+        assert(dir == 0 && rate == 0u);
+
+        /* Oscillating noise -> dir=0, rate=0. */
+        s.samples = 3;
+        assert(!op_addr_from_text(&s.mapped[0], "58.220.188.10", 10000));
+        assert(!op_addr_from_text(&s.mapped[1], "58.220.188.10", 10050));
+        assert(!op_addr_from_text(&s.mapped[2], "58.220.188.10", 10020));
+        rate = tcp_pool_dual_queue_rate(&s, s.last_sample_at, &dir);
+        assert(dir == 0 && rate == 0u);
+    }
+
+    /* 2. Directed dual-queue sliding targets stay active on Pass 0..9, track drift, and infer legacy dir. */
+    {
+        tunnel t = {0};
+        assert(!op_addr_from_text(&t.peer_pool_addrs[0], "58.220.188.10", 0));
+        t.peer_pool_addr_count = 1;
+        t.peer_pool_span_count = 2;
+        t.peer_pool_lo[0] = 21604; t.peer_pool_hi[0] = 21718; /* Queue A tip 21622 */
+        t.peer_pool_lo[1] = 11994; t.peer_pool_hi[1] = 12116; /* Queue B tip 12020 */
+        t.peer_pool_dir = 1;
+        t.peer_tcp_rate = 90;
+
+        assert(tcp_birthday_pool_prefix(&t, 0, 384) == 288);
+        assert(tcp_birthday_pool_prefix(&t, 1, 384) == 288);
+        assert(tcp_birthday_pool_prefix(&t, 5, 384) == 288);
+
+        int has_a_21733 = 0, has_a_21840 = 0, has_b_12100 = 0, has_b_12238 = 0;
+        uint16_t max_a_p0 = 0, max_b_p0 = 0;
+        for (unsigned i = 0; i < 288; ++i) {
+            op_addr out = {0};
+            assert(tcp_birthday_pool_target(&t, 0, 1.1, i, 288, &out) == 0);
+            uint16_t p = op_addr_port(&out);
+            if (p >= 21600 && p <= 23000) {
+                if ((i % 2u) == 0u) {
+                    if (p > max_a_p0) max_a_p0 = p;
+                }
+                if (p == 21733) has_a_21733 = 1;
+                if (p == 21840) has_a_21840 = 1;
+            }
+            if (p >= 12000 && p <= 13500) {
+                if ((i % 2u) == 1u) {
+                    if (p > max_b_p0) max_b_p0 = p;
+                }
+                if (p == 12100) has_b_12100 = 1;
+                if (p == 12238) has_b_12238 = 1;
+            }
+        }
+        assert(has_a_21733 && has_a_21840 && has_b_12100 && has_b_12238);
+
+        /* Pass 2 advances cleanly past Pass 0's ceiling. */
+        uint16_t min_a_p2 = 65535, min_b_p2 = 65535;
+        for (unsigned i = 0; i < 288; ++i) {
+            op_addr out = {0};
+            assert(tcp_birthday_pool_target(&t, 2, 6.1, i, 288, &out) == 0);
+            uint16_t p = op_addr_port(&out);
+            if ((i % 2u) == 0u && p < min_a_p2) min_a_p2 = p;
+            if ((i % 2u) == 1u && p < min_b_p2) min_b_p2 = p;
+        }
+        assert(min_a_p2 > max_a_p0 && min_b_p2 > max_b_p0);
+
+        /* Decrementing wraps across 1024 <-> 65535 boundary cleanly. */
+        tunnel td = {0};
+        assert(!op_addr_from_text(&td.peer_pool_addrs[0], "58.220.188.10", 0));
+        td.peer_pool_addr_count = 1;
+        td.peer_pool_span_count = 1;
+        td.peer_pool_lo[0] = 1100 - TCP_DUAL_QUEUE_FWD_PAD; /* tip 1100 */
+        td.peer_pool_hi[0] = 1110;
+        td.peer_pool_dir = -1;
+        td.peer_tcp_rate = 100;
+        int saw_high_wrap = 0, saw_above_1024 = 0;
+        for (unsigned i = 0; i < 288; ++i) {
+            op_addr out = {0};
+            assert(tcp_birthday_pool_target(&td, 0, 1.1, i, 288, &out) == 0);
+            uint16_t p = op_addr_port(&out);
+            assert(p >= 1024u);
+            if (p > 65000u) saw_high_wrap = 1;
+            if (p >= 1024u && p <= 1050u) saw_above_1024 = 1;
+        }
+        assert(saw_high_wrap && saw_above_1024);
+
+        /* learn_tcp_mapping parses tcpPoolDir + tcpPunchRate on UNPREDICTABLE, and infers legacy dir. */
+        tunnel lt = {0};
+        json_object *msg = json_object_new_object();
+        op_ju(msg, "tcpPunchMap", FP_TCP_MAP_UNPREDICTABLE);
+        op_ju(msg, "tcpPunchLastPort", 21622);
+        op_ju(msg, "tcpPunchRate", 140);
+        op_ju(msg, "tcpPoolDir", 1);
+        json_object *addrs = json_object_new_array();
+        json_object_array_add(addrs, json_object_new_string("58.220.188.10"));
+        json_object_object_add(msg, "tcpPoolAddr", addrs);
+        json_object *spans = json_object_new_array();
+        json_object_array_add(spans, json_object_new_int(21604));
+        json_object_array_add(spans, json_object_new_int(21718));
+        json_object_object_add(msg, "tcpPoolSpan", spans);
+        learn_tcp_mapping(&lt, msg);
+        assert(lt.peer_pool_dir == 1 && lt.peer_tcp_rate == 140 && lt.peer_pool_learned_at > 0);
+        json_object_put(msg);
+
+        tunnel legacy = {0};
+        json_object *lmsg = json_object_new_object();
+        op_ju(lmsg, "tcpPunchMap", FP_TCP_MAP_UNPREDICTABLE);
+        op_ju(lmsg, "tcpPunchLastPort", 21622);
+        json_object *laddrs = json_object_new_array();
+        json_object_array_add(laddrs, json_object_new_string("58.220.188.10"));
+        json_object_object_add(lmsg, "tcpPoolAddr", laddrs);
+        json_object *lspans = json_object_new_array();
+        json_object_array_add(lspans, json_object_new_int(21604));
+        json_object_array_add(lspans, json_object_new_int(21718));
+        json_object_object_add(lmsg, "tcpPoolSpan", lspans);
+        learn_tcp_mapping(&legacy, lmsg);
+        assert(legacy.peer_pool_dir == 1 && legacy.peer_pool_learned_at > 0);
+        json_object_put(lmsg);
+    }
+
+    /* 3. Symmetric peer_tcp_step != 0 launches tcp_punch_predict immediately & advances passes. */
+    {
+        tunnel pt = {0};
+        pt.peer_tcp_step = 6;
+        pt.peer_tcp_last_port = 15266;
+        pt.peer_tcp_rate = 84;
+        uint64_t now = mono();
+        pt.peer_tcp_learned_at = now - 600 * MS;
+        uint16_t p0[TCP_PUNCH_PREDICT_DENSE + TCP_PUNCH_PREDICT_PORTS + TCP_PUNCH_PREDICT_POOL_CAP];
+        uint16_t p2[TCP_PUNCH_PREDICT_DENSE + TCP_PUNCH_PREDICT_PORTS + TCP_PUNCH_PREDICT_POOL_CAP];
+        unsigned cap = (unsigned)(sizeof(p0) / sizeof(p0[0]));
+        unsigned n0 = tcp_predict_build_ports_pass(&pt, 0, now, p0, cap);
+        unsigned n2 = tcp_predict_build_ports_pass(&pt, 2, now + 5 * NS, p2, cap);
+        assert(n0 > 0 && n2 == TCP_PUNCH_PREDICT_DENSE);
+        assert(p2[0] > p0[0] + 400u);
+
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+        c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        int ti = new_tunnel(c, "dualq-step-peer", 881u, FASTP2P_TRANSPORT_TCP, 1);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        t->tcp_v2 = 1;
+        strcpy(t->mode, "tcppunch");
+        t->family = OP_FAM_V4;
+        t->punch_role = TCP_PUNCH_AUTO;
+        t->peer_tcp_dependent = 1;
+        t->peer_tcp_mapping = FP_TCP_MAP_INCREMENT;
+        t->peer_tcp_step = 6;
+        t->peer_tcp_last_port = 15266;
+        assert(!op_addr_from_text(&t->peer_addr, "203.0.113.10", 15240));
+        op_socket lp = socket_bound(0, "127.0.0.1", 0, 1);
+        assert(lp >= 0);
+        t->local_port = socket_port(lp);
+        op_close(lp);
+        start_underlay(c, ti);
+        assert(t->spray_passes == 1 && t->spray_until > 0);
+        close_tunnel(c, ti, NULL);
+        op_buffer_clear(&c->ws_tx);
+        free(c);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -4663,5 +4858,6 @@ int main(void) {
     dual_queue_pool_prefix_predict_held_and_udp_pacing();
     bidirectional_nat4_adm_pba_delay_and_nomination();
     cgnat_pba_tuple_cap_rotation_anchor_glare_and_pause();
+    dual_queue_sliding_rate_and_symmetric_stepped_punch();
     return 0;
 }
