@@ -96,6 +96,8 @@ typedef struct {
     fp_tcp_slot slots[FP_TCP_PROBE_SLOTS];
     unsigned next_target, inflight, peak_inflight, held_count;
     op_addr cycle_mapped[FP_TCP_PROBE_MAX];
+    uint64_t cycle_at[FP_TCP_PROBE_MAX];
+    uint64_t sample_at[FP_TCP_PROBE_MAX];
     unsigned char cycle_ok[FP_TCP_PROBE_MAX];
     uint64_t measured_at;
     uint64_t started_at;

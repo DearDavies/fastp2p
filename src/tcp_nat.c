@@ -639,6 +639,7 @@ static void slot_step(fp_tcp_family *k, int family, fp_tcp_slot *s, uint64_t now
     if (parsed || s->received == sizeof(s->response)) {
         if (parsed > 0) {
             k->cycle_mapped[index] = mapped;
+            k->cycle_at[index] = now;
             k->cycle_ok[index] = 1;
             k->last_sample_at = now;
         }
@@ -654,6 +655,7 @@ static void cycle_finish(fp_tcp_family *k, uint64_t now) {
             if (op_addr_equal(&k->target_used[q], &k->targets[i].address)) known_ip = 1;
         if (!known_ip) ++k->collected_ips;
         k->target_used[k->collected] = k->targets[i].address;
+        k->sample_at[k->collected] = k->cycle_at[i] ? k->cycle_at[i] : now;
         k->mapped[k->collected++] = k->cycle_mapped[i];
     }
     k->samples = k->collected;
@@ -774,6 +776,8 @@ static int family_step(fp_tcp_family *k, int family, uint64_t now) {
         k->source_port = 0;
         k->next_target = k->inflight = k->peak_inflight = k->held_count = 0;
         memset(k->cycle_ok, 0, sizeof(k->cycle_ok));
+        memset(k->cycle_at, 0, sizeof(k->cycle_at));
+        memset(k->sample_at, 0, sizeof(k->sample_at));
     }
     while (k->next_target < k->target_count && slot_free(k) && (!k->sequential || k->inflight == 0))
         slot_launch(k, family, now);
@@ -861,6 +865,7 @@ fp_tcp_family *fp_tcp_punch_sample_start(const fp_tcp_family *catalog, const op_
     sample->target_count = count;
     sample->target_used[0] = catalog->targets[0].address;
     sample->mapped[0] = *first_mapping;
+    sample->sample_at[0] = op_monotonic_ns();
     sample->collected = sample->collected_ips = 1;
     sample->prepared = sample->phase = 1;
     return sample;

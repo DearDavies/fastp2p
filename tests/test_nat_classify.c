@@ -4648,7 +4648,8 @@ static void udp_blade_sym_rx_sliding_and_own_rate(void) {
         assert(wire);
         assert(announce_sym_window(&c, &pub, wire, OP_FAM_V4) == 2);
         assert(c.udp_bg_rate >= 240u && c.udp_bg_rate <= 265u);
-        assert(op_integer(wire, "symSplit") == 1 && op_integer(wire, "symCount") == SYM_WINDOW_HARD);
+        assert(op_integer(wire, "symSplit") == 0 && op_integer(wire, "symEscalated") == 1 &&
+               op_integer(wire, "symCount") == SYM_WINDOW_HARD);
 
         tunnel sub = {0};
         learn_sym_window(&sub, wire);
@@ -4951,7 +4952,8 @@ static void udp_easy_sym_fast_drift_escalation(void) {
         assert(wire);
         assert(announce_sym_window(c, &t, wire, OP_FAM_V4) == 2);
         assert(op_integer(wire, "symCount") == SYM_WINDOW_HARD);
-        assert(op_integer(wire, "symSplit") == 1);
+        assert(op_integer(wire, "symSplit") == 0);
+        assert(op_integer(wire, "symEscalated") == 1);
         assert(op_integer(wire, "symAltBase") == 0);
         json_object_put(wire);
         free(c);
@@ -5087,6 +5089,535 @@ static void udp_easy_sym_fast_drift_escalation(void) {
         c->udp_easy_escalated = 1;
         nat_remeasure(c);
         assert(c->udp_bg_rate == 0 && c->udp_easy_escalated == 0 && c->udp_easy_fail_streak == 0);
+        op_buffer_clear(&c->ws_tx);
+        free(c);
+    }
+}
+
+static uint32_t test_lcg_next(uint32_t *state) {
+    *state = (*state * 1664525u) + 1013904223u;
+    return *state;
+}
+
+static int simulate_pba_2d_trial(unsigned block_size, uint32_t seed, int sequential_alloc) {
+    unsigned grid_socks = 0, grid_ports = 0, grid_rounds = 0;
+    udp_pba_grid_plan(block_size, &grid_socks, &grid_ports, &grid_rounds);
+
+    uint32_t rng = seed ^ 0x9e3779b9u;
+    uint16_t lo_a = (uint16_t)(10000u + (test_lcg_next(&rng) % 20u) * block_size);
+    uint16_t lo_b = (uint16_t)(32000u + (test_lcg_next(&rng) % 20u) * block_size);
+
+    tunnel ta = {0}, tb = {0};
+    ta.initiator = 1;
+    tb.initiator = 0;
+    ta.punch_seed = tb.punch_seed = seed;
+    ta.punch_round = tb.punch_round = 0;
+    ta.udp_own_pba_lo = lo_a;
+    ta.udp_own_pba_hi = (uint16_t)(lo_a + block_size - 1u);
+    ta.peer_udp_pba_lo = lo_b;
+    ta.peer_udp_pba_hi = (uint16_t)(lo_b + block_size - 1u);
+    tb.udp_own_pba_lo = lo_b;
+    tb.udp_own_pba_hi = (uint16_t)(lo_b + block_size - 1u);
+    tb.peer_udp_pba_lo = lo_a;
+    tb.peer_udp_pba_hi = (uint16_t)(lo_a + block_size - 1u);
+
+    uint16_t perm_a[1024], perm_b[1024];
+    for (unsigned i = 0; i < block_size; ++i) {
+        perm_a[i] = (uint16_t)(lo_a + i);
+        perm_b[i] = (uint16_t)(lo_b + i);
+    }
+    for (unsigned i = block_size - 1u; i > 0u; --i) {
+        unsigned ja = test_lcg_next(&rng) % (i + 1u);
+        uint16_t tmp = perm_a[i];
+        perm_a[i] = perm_a[ja];
+        perm_a[ja] = tmp;
+        unsigned jb = test_lcg_next(&rng) % (i + 1u);
+        tmp = perm_b[i];
+        perm_b[i] = perm_b[jb];
+        perm_b[jb] = tmp;
+    }
+    unsigned seq_a0 = test_lcg_next(&rng) % block_size;
+    unsigned seq_b0 = test_lcg_next(&rng) % block_size;
+
+    /* Bitset of size block_size * block_size <= 1,048,576 bits = 128 KiB */
+    static uint8_t a_sent[1024 * 1024 / 8];
+    memset(a_sent, 0, (block_size * block_size + 7u) / 8u);
+
+    unsigned seq_a = 0;
+    for (unsigned r = 0; r < grid_rounds; ++r) {
+        for (unsigned s = 0; s < grid_socks; ++s) {
+            for (unsigned k = 0; k < grid_ports; ++k) {
+                uint16_t src_a = sequential_alloc
+                                     ? (uint16_t)(lo_a + ((seq_a0 + seq_a) % block_size))
+                                     : perm_a[s % block_size];
+                ++seq_a;
+                uint16_t dst_b = udp_pba_grid_port(&ta, s, r, k, grid_socks, grid_rounds, grid_ports);
+                assert(dst_b >= lo_b && dst_b < lo_b + block_size);
+                unsigned bit = (unsigned)(src_a - lo_a) * block_size + (unsigned)(dst_b - lo_b);
+                a_sent[bit >> 3] |= (uint8_t)(1u << (bit & 7u));
+            }
+        }
+    }
+
+    unsigned seq_b = 0;
+    for (unsigned r = 0; r < grid_rounds; ++r) {
+        for (unsigned s = 0; s < grid_socks; ++s) {
+            for (unsigned k = 0; k < grid_ports; ++k) {
+                uint16_t src_b = sequential_alloc
+                                     ? (uint16_t)(lo_b + ((seq_b0 + seq_b) % block_size))
+                                     : perm_b[s % block_size];
+                ++seq_b;
+                uint16_t dst_a = udp_pba_grid_port(&tb, s, r, k, grid_socks, grid_rounds, grid_ports);
+                assert(dst_a >= lo_a && dst_a < lo_a + block_size);
+                unsigned bit = (unsigned)(dst_a - lo_a) * block_size + (unsigned)(src_b - lo_b);
+                if (a_sent[bit >> 3] & (uint8_t)(1u << (bit & 7u)))
+                    return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void pba_2d_grid_and_sym_escalated_decoupling(void) {
+    /* 1. Escalated Easy-Sym keeps symSplit=0 via symEscalated=1 so Hard-Sym receiver
+     *    retains birthday_sym_rx (383+1 sockets) + rate-shifted directional bands. */
+    {
+        fastp2p_client *easy = calloc(1, sizeof(*easy));
+        fastp2p_client *hard = calloc(1, sizeof(*hard));
+        assert(easy && hard);
+        strcpy(easy->local_ip[OP_FAM_V4], "127.0.0.1");
+        strcpy(hard->local_ip[OP_FAM_V4], "127.0.0.1");
+        easy->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        easy->udp_bg_rate = 120u;
+        hard->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        hard->tcp_nat.family[OP_FAM_V4].collected = 1;
+
+        int te = new_tunnel(easy, "hard-peer", 950u, FASTP2P_TRANSPORT_QUIC, 1);
+        int th = new_tunnel(hard, "easy-peer", 950u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(te >= 0 && th >= 0);
+        tunnel *t_easy = &easy->tunnels[te], *t_hard = &hard->tunnels[th];
+        strcpy(t_easy->mode, "udppunch");
+        strcpy(t_hard->mode, "udppunch");
+        t_easy->family = t_hard->family = OP_FAM_V4;
+        t_easy->mapped_port = t_easy->mapped_ports[OP_FAM_V4] = 25000;
+        strcpy(t_easy->mapped_text[OP_FAM_V4], "198.51.100.11");
+        t_hard->mapped_port = t_hard->mapped_ports[OP_FAM_V4] = 42000;
+        strcpy(t_hard->mapped_text[OP_FAM_V4], "203.0.113.22");
+        assert(!tunnel_learn_peer(t_easy, "203.0.113.22", 42000));
+        assert(!tunnel_learn_peer(t_hard, "198.51.100.11", 25000));
+
+        json_object *offer = json_object_new_object();
+        json_object *reply = json_object_new_object();
+        assert(offer && reply);
+        t_easy->udp_punch_kind = announce_sym_window(easy, t_easy, offer, OP_FAM_V4);
+        t_hard->udp_punch_kind = announce_sym_window(hard, t_hard, reply, OP_FAM_V4);
+        assert(t_easy->udp_punch_kind == 2 && op_integer(offer, "symSplit") == 0 &&
+               op_integer(offer, "symEscalated") == 1);
+        assert(t_hard->udp_punch_kind == 2 && op_integer(reply, "symSplit") == 1);
+
+        t_easy->udp_punch_order = t_hard->udp_punch_order = 1;
+        learn_sym_window_client(hard, t_hard, offer);
+        learn_sym_window_client(easy, t_easy, reply);
+        assert(t_hard->udp_peer_kind == 2 && t_hard->sym_split == 0 && t_hard->sym_escalated == 1);
+        assert(ordered_udp_role(easy, t_easy) == UDP_PUNCH_SEND);
+        assert(ordered_udp_role(hard, t_hard) == UDP_PUNCH_RECEIVE);
+        t_hard->udp_punch_role = UDP_PUNCH_RECEIVE;
+
+        uint64_t now = mono();
+        t_hard->peer_udp_learned_at = now - 500 * MS;
+        uint16_t shifted_p0 = udp_birthday_sym_cand_port(t_hard, 144, 0, UDP_BIRTHDAY_SYM_BAND, 0);
+        assert(shifted_p0 >= 25055u && shifted_p0 <= 25068u);
+
+        t_hard->state = T_PUNCH;
+        t_hard->punch_started = now;
+        t_hard->deadline = now + 10 * NS;
+        t_hard->fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(t_hard->fd >= 0);
+        tick_udp_punch(hard, th, now);
+        assert(t_hard->udp_candidate_count == UDP_BIRTHDAY_SYM_ARRAY);
+
+        json_object_put(offer);
+        json_object_put(reply);
+        close_tunnel(easy, te, NULL);
+        close_tunnel(hard, th, NULL);
+        op_buffer_clear(&easy->ws_tx);
+        op_buffer_clear(&hard->ws_tx);
+        free(easy);
+        free(hard);
+    }
+
+    /* 2. PBA x PBA 2D 4-tuple collision Monte Carlo simulation (1,000 seeds per size). */
+    const unsigned sizes[3] = {256u, 512u, 1024u};
+    for (int mode = 0; mode < 2; ++mode) {
+        for (int si = 0; si < 3; ++si) {
+            unsigned b = sizes[si];
+            unsigned hits = 0;
+            for (unsigned trial = 0; trial < 1000u; ++trial) {
+                uint32_t seed = 100003u + trial * 7919u + (uint32_t)mode * 104729u;
+                hits += (unsigned)simulate_pba_2d_trial(b, seed, mode);
+            }
+            if (b == 512u)
+                assert(hits > 995u); /* > 99.5% single-round hit rate */
+            else
+                assert(hits > 985u); /* > 98.5% hit rate for B=256 (1 round) and B=1024 (2 rounds) */
+        }
+    }
+}
+
+static void udp_cross_stepped_multipass_and_wraparound(void) {
+    /* 1. Upward wraparound across 65535 -> 1024 without privilege-port leak or clipping. */
+    {
+        uint16_t ports[100];
+        unsigned n = udp_cross_sym_ports(65500, 1, 0, 50, ports, 100);
+        assert(n == 100);
+        int saw_65535 = 0, saw_1024 = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            assert(ports[i] >= 1024u);
+            if (ports[i] == 65535u)
+                saw_65535 = 1;
+            if (ports[i] == 1024u)
+                saw_1024 = 1;
+        }
+        assert(saw_65535 && saw_1024);
+    }
+
+    /* 2. Downward half-wrap across 1024 -> 32767 for [1024..32767] Linux ephemeral range. */
+    {
+        uint16_t ports[100];
+        unsigned n = udp_cross_sym_ports(1050, 0, 0, 50, ports, 100);
+        assert(n == 100);
+        int saw_1024 = 0, saw_32767 = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            assert(ports[i] >= 1024u && ports[i] < 32768u);
+            if (ports[i] == 1024u)
+                saw_1024 = 1;
+            if (ports[i] == 32767u)
+                saw_32767 = 1;
+        }
+        assert(saw_1024 && saw_32767);
+    }
+
+    /* 3. Pass 1 after 100-port Pass 0 consumption + background rate shift hits 100% for all a+b <= 98. */
+    {
+        uint64_t now = 100 * NS;
+        tunnel ta = {0}, tb = {0};
+        ta.sym_base = 65420;
+        ta.sym_up = 1;
+        ta.peer_udp_rate = 40;
+        ta.peer_udp_learned_at = now - 500 * MS; /* +20 drift on peer B */
+        tb.sym_base = 32640;
+        tb.sym_up = 1;
+        tb.peer_udp_rate = 20;
+        tb.peer_udp_learned_at = now - 500 * MS; /* +10 drift on peer A */
+
+        uint16_t base_for_a = udp_cross_shifted_base(&ta, 1, 50, now); /* B's shifted base after Pass 0 (100) + 20 */
+        uint16_t base_for_b = udp_cross_shifted_base(&tb, 1, 50, now); /* A's shifted base after Pass 0 (100) + 10 */
+        uint16_t dst_b_by_a[100], dst_a_by_b[100];
+        assert(udp_cross_sym_ports(base_for_a, 1, 0, 50, dst_b_by_a, 100) == 100);
+        assert(udp_cross_sym_ports(base_for_b, 1, 1, 50, dst_a_by_b, 100) == 100);
+
+        for (unsigned a = 0; a <= 49u; ++a) {
+            for (unsigned b = 0; a + b <= 49u; ++b) {
+                int hit = 0;
+                for (unsigned i = 0; i < 100u && !hit; ++i) {
+                    uint16_t src_a = udp_port_half_wrap_add(base_for_b, (int32_t)(a + 1u + i));
+                    uint16_t target_b = dst_b_by_a[i];
+                    for (unsigned j = 0; j < 100u; ++j) {
+                        uint16_t src_b = udp_port_half_wrap_add(base_for_a, (int32_t)(b + 1u + j));
+                        uint16_t target_a = dst_a_by_b[j];
+                        if (src_a == target_a && src_b == target_b) {
+                            hit = 1;
+                            break;
+                        }
+                    }
+                }
+                assert(hit);
+            }
+        }
+    }
+}
+
+static void tcp_generalized_step_cross_and_spray_low_ttl(void) {
+    /* 1. Generalized strict arithmetic step pairs (+2,+2), (+2,-4), (-2,+1): 100% 4-tuple hit. */
+    const int pairs[3][2] = {{2, 2}, {2, -4}, {-2, 1}};
+    for (int pi = 0; pi < 3; ++pi) {
+        int step_a = pairs[pi][0], step_b = pairs[pi][1];
+        tunnel ta = {0}, tb = {0};
+        ta.family = tb.family = OP_FAM_V4;
+        ta.initiator = 1;
+        tb.initiator = 0;
+        assert(!op_addr_from_text(&ta.peer_addr, "203.0.113.10", 30000));
+        assert(!op_addr_from_text(&tb.peer_addr, "198.51.100.10", 20000));
+        ta.tcp_step = step_a;
+        ta.tcp_step_strict = 1;
+        ta.peer_tcp_step = step_b;
+        ta.peer_tcp_step_strict = 1;
+        ta.peer_tcp_last_port = 30000;
+
+        tb.tcp_step = step_b;
+        tb.tcp_step_strict = 1;
+        tb.peer_tcp_step = step_a;
+        tb.peer_tcp_step_strict = 1;
+        tb.peer_tcp_last_port = 20000;
+
+        assert(tcp_both_stepped(&ta) && tcp_both_stepped(&tb));
+        uint16_t pa[64], pb[64];
+        assert(tcp_cross_build_ports(&ta, 0, pa, 64) == 64);
+        assert(tcp_cross_build_ports(&tb, 0, pb, 64) == 64);
+
+        for (unsigned a = 0; a <= 31u; ++a) {
+            for (unsigned b = 0; a + b <= 31u; ++b) {
+                int hit = 0;
+                for (unsigned i = 0; i < 64u && !hit; ++i) {
+                    uint16_t src_a = tcp_port_wrap_add(20000, step_a * (int32_t)(a + 1u + i));
+                    for (unsigned j = 0; j < 64u; ++j) {
+                        uint16_t src_b = tcp_port_wrap_add(30000, step_b * (int32_t)(b + 1u + j));
+                        if (src_a == pb[j] && src_b == pa[i]) {
+                            hit = 1;
+                            break;
+                        }
+                    }
+                }
+                assert(hit);
+            }
+        }
+    }
+
+    /* 2. Non-strict step != +-1 stays out of cross-stepped, preserving backward compatibility. */
+    {
+        tunnel t = {0};
+        t.family = OP_FAM_V4;
+        assert(!op_addr_from_text(&t.peer_addr, "203.0.113.10", 30000));
+        t.tcp_step = 4;
+        t.tcp_step_strict = 0;
+        t.peer_tcp_step = 4;
+        t.peer_tcp_step_strict = 1;
+        assert(!tcp_both_stepped(&t));
+    }
+
+    /* 3. Unstepped ADM + PBA keeps OPENER/DIALER division in punch_role_decide(). */
+    {
+        fastp2p_client c = {0};
+        c.tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        c.tcp_nat.family[OP_FAM_V4].addr_only_dep = 1;
+        tunnel t = {0};
+        t.peer_tcp_dependent = 1;
+        t.tcp_step = 0;
+        t.tcp_own_pba_lo = 24000;
+        t.tcp_own_pba_hi = 24511; /* 512-port PBA block with ADM */
+        t.punch_role = TCP_PUNCH_OPENER;
+        assert(punch_role_decide(&c, &t) == TCP_PUNCH_OPENER);
+    }
+
+    /* 4. tcp_spray_inject_batch() restores IP_TTL == 64 after transient low-TTL connect and shards 24 local ports. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        strcpy(c->local_ip[OP_FAM_V4], "0.0.0.0");
+        c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        int ti = new_tunnel(c, "dual-pba-tcp-peer", 960u, FASTP2P_TRANSPORT_TCP, 1);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        strcpy(t->mode, "tcppunch");
+        t->family = OP_FAM_V4;
+        t->punch_role = TCP_PUNCH_AUTO;
+        t->peer_tcp_dependent = 1;
+        t->peer_tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+        t->tcp_own_pba_lo = 16000;
+        t->tcp_own_pba_hi = 16511;
+        t->peer_tcp_pba_lo = 28000;
+        t->peer_tcp_pba_hi = 28511;
+        assert(!op_addr_from_text(&t->peer_addr, "198.51.100.77", 28010));
+        op_socket lp = socket_bound(0, "0.0.0.0", 0, 1);
+        assert(lp >= 0);
+        t->local_port = socket_port(lp);
+        op_close(lp);
+
+        tcp_punch_spray(c, ti);
+        assert(t->spray_count >= 24u);
+        uint16_t seen_locals[32];
+        unsigned n_locals = 0;
+        for (unsigned i = 0; i < t->spray_count; ++i) {
+            op_socket fd = t->spray[i].fd;
+            assert(fd >= 0);
+            int ttl = 0;
+            op_socklen tlen = sizeof(ttl);
+            if (op_getsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, &tlen) == 0)
+                assert(ttl == TCP_PUNCH_DEFAULT_TTL);
+            uint16_t sport = socket_port(fd);
+            assert(sport > 0);
+            int dup = 0;
+            for (unsigned k = 0; k < n_locals; ++k)
+                if (seen_locals[k] == sport)
+                    dup = 1;
+            if (!dup && n_locals < 32u)
+                seen_locals[n_locals++] = sport;
+        }
+        assert(n_locals == 24u);
+        close_tunnel(c, ti, NULL);
+        op_buffer_clear(&c->ws_tx);
+        free(c);
+    }
+}
+
+static void theil_sen_rate_sample_age_affinity_and_glare_yield(void) {
+    /* 1. Theil-Sen estimator resists huge middle outlier jump and 65535->1024 wraparound. */
+    {
+        fp_tcp_family outlier = {0};
+        const uint16_t p_out[4] = {20100, 20105, 48210, 20115};
+        uint64_t t0 = 100 * NS;
+        outlier.samples = 4;
+        outlier.started_at = t0;
+        outlier.last_sample_at = t0 + 600 * MS;
+        for (unsigned i = 0; i < 4; ++i) {
+            assert(!op_addr_from_text(&outlier.mapped[i], "198.51.100.1", p_out[i]));
+            outlier.sample_at[i] = t0 + (uint64_t)i * 200 * MS;
+        }
+        /* Net port advance per 200ms is (5 - 1) = 4 -> true background rate = 20 ports/s. */
+        unsigned r_out = tcp_alloc_bg_rate(&outlier, 1, t0 + 650 * MS);
+        assert(r_out >= 17u && r_out <= 23u);
+
+        fp_tcp_family wrapped = {0};
+        const uint16_t p_wrap[4] = {65530, 65535, 1028, 1033};
+        wrapped.samples = 4;
+        wrapped.started_at = t0;
+        wrapped.last_sample_at = t0 + 600 * MS;
+        for (unsigned i = 0; i < 4; ++i) {
+            assert(!op_addr_from_text(&wrapped.mapped[i], "198.51.100.1", p_wrap[i]));
+            wrapped.sample_at[i] = t0 + (uint64_t)i * 200 * MS;
+        }
+        unsigned r_wrap = tcp_alloc_bg_rate(&wrapped, 1, t0 + 650 * MS);
+        assert(r_wrap >= 17u && r_wrap <= 23u);
+    }
+
+    /* 2. sampleAgeMs + transitMs + rttVarMs end-to-end backward clock calibration. */
+    {
+        fastp2p_client pub_c = {0}, sub_c = {0};
+        pub_c.tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        sub_c.ws_rtt_ns = 120 * MS;
+        uint64_t before = mono();
+        tunnel pub_t = {0};
+        pub_t.tcp_mapping = FP_TCP_MAP_INCREMENT;
+        pub_t.tcp_step = 1;
+        pub_t.tcp_step_strict = 1;
+        pub_t.tcp_last_port = 31000;
+        pub_t.tcp_rate = 100;
+        pub_t.tcp_sample_at = before - 450 * MS;
+
+        json_object *j = json_object_new_object();
+        publish_tcp_mapping(&pub_c, &pub_t, j);
+        uint64_t age_ms = op_integer(j, "sampleAgeMs");
+        assert(age_ms >= 440u && age_ms <= 600u);
+        assert(op_integer(j, "tcpStepStrict") == 1);
+
+        op_ju(j, "transitMs", 80);
+        op_ju(j, "rttVarMs", 40);
+        op_ju(j, "peerReturnMs", 90);
+        op_ju(j, "peerPbaSize", 256);
+
+        tunnel sub_t = {0};
+        learn_punch_plan(&sub_t, j);
+        learn_tcp_mapping_client(&sub_c, &sub_t, j);
+        uint64_t after = mono();
+        assert(sub_t.peer_tcp_step_strict == 1);
+        assert(sub_t.peer_return_ms == 90u && sub_t.rtt_var_ms == 40u && sub_t.peer_pba_size == 256u);
+        /* learned_at must be shifted back by ~(450 + 80) ms = ~530 ms. */
+        assert(after - sub_t.peer_tcp_learned_at >= 500 * MS &&
+               after - sub_t.peer_tcp_learned_at <= 750 * MS);
+        unsigned drift = tcp_peer_drift_shift(&sub_t, after);
+        /* 100 ports/s * (~0.53s + 0.02s rttVar pad) ~= 55 ports */
+        assert(drift >= 50u && drift <= 80u);
+        json_object_put(j);
+    }
+
+    /* 3. 2-tuple multi-blade affinity tilts ~68% of budget at stride 10 to observed blade. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+        int ti = new_tunnel(c, "multi-blade-peer", 970u, FASTP2P_TRANSPORT_TCP, 1);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        t->family = OP_FAM_V4;
+        t->peer_blade_count = 4;
+        const char *ips[4] = {"203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"};
+        uint64_t now = mono();
+        for (unsigned b = 0; b < 4; ++b) {
+            assert(!op_addr_from_text(&t->peer_blades[b].addr, ips[b], (uint16_t)(20000 + b * 1000)));
+            t->peer_blades[b].port = (uint16_t)(20000 + b * 1000);
+            t->peer_blades[b].rate = 40;
+            t->peer_blades[b].at = now;
+        }
+        t->peer_blades_at = now;
+
+        op_addr inbound;
+        assert(!op_addr_from_text(&inbound, "203.0.113.3", 22345));
+        blade_affinity_note(c, t->peer_id, &inbound, now);
+        assert(blade_affinity_index(c, t->peer_id, t->peer_blades, 4, now) == 2);
+
+        unsigned aff_slots = 0, per_other = 0;
+        blade_affinity_split(200, 4, &aff_slots, &per_other);
+        unsigned total = aff_slots + per_other * 3u;
+        assert(aff_slots * 100u >= total * 65u && aff_slots * 100u <= total * 70u);
+
+        t->spray_affinity_blade = 2;
+        t->spray_affinity_slots = aff_slots;
+        t->spray_plan_per_blade = per_other;
+        t->spray_plan_total = total;
+        op_addr p0, p1;
+        tcp_spray_blade_target(t, 0, &p0);
+        tcp_spray_blade_target(t, 1, &p1);
+        assert(same_host(&p0, &t->peer_blades[2].addr) && same_host(&p1, &t->peer_blades[2].addr));
+        assert((unsigned)(op_addr_port(&p1) - op_addr_port(&p0)) == TCP_BLADE_AFFINITY_STRIDE);
+
+        close_tunnel(c, ti, NULL);
+        op_buffer_clear(&c->ws_tx);
+        free(c);
+    }
+
+    /* 4. Glare-yield (main=3, sub=0, error=2) cleanly releases T_REPLY without penalizing app,
+     *    responder peerReturnMs gates early T_TIME fire, and count_active_relays tracks used slots. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        strcpy(c->node, "alpha-low-node");
+        c->node_id = op_node_id(c->node);
+        strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+        c->relays[0].used = 1;
+        c->relays[2].used = 1;
+        assert(count_active_relays(c) == 2u);
+
+        int ti = new_tunnel(c, "omega-high-node", 980u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(ti >= 0);
+        c->apps[0].used = 1;
+        c->apps[0].local = 1;
+        c->apps[0].tunnel_index = ti;
+        c->apps[0].attempts = 2;
+        c->apps[0].fail_rounds = 1;
+
+        const char glare_json[] = "{\"error\":2,\"detail\":\"glare-yield\",\"msg\":\"glare-yield\",\"peer\":\"omega-high-node\"}";
+        control_message(c, 3, 0, (const uint8_t *)glare_json, sizeof(glare_json) - 1);
+        assert(c->tunnels[ti].state == T_FREE);
+        assert(c->apps[0].fail_rounds == 1u && c->apps[0].attempts == 1);
+
+        /* Responder with expired punchDelayMs still waits at least peer_return_ms * MS. */
+        int tr = new_tunnel(c, "omega-high-node", 981u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(tr >= 0);
+        tunnel *resp = &c->tunnels[tr];
+        strcpy(resp->mode, "udppunch");
+        resp->family = OP_FAM_V4;
+        resp->mapped_port = resp->mapped_ports[OP_FAM_V4] = 41000;
+        strcpy(resp->mapped_text[OP_FAM_V4], "198.51.100.55");
+        assert(!tunnel_learn_peer(resp, "203.0.113.88", 51000));
+        resp->punch_delay_set = 1;
+        resp->punch_fire_mono = mono() - 200 * MS; /* initial 600ms lead already expired */
+        resp->peer_return_ms = 85;
+        uint64_t t_send = mono();
+        probe_complete(c, tr);
+        assert(resp->state == T_TIME);
+        assert(resp->at >= t_send + 80 * MS);
+
+        close_tunnel(c, tr, NULL);
         op_buffer_clear(&c->ws_tx);
         free(c);
     }
@@ -5360,5 +5891,9 @@ int main(void) {
     udp_blade_sym_rx_sliding_and_own_rate();
     public_v4_no_nat_fast_probe_and_direct_retry_reset();
     udp_easy_sym_fast_drift_escalation();
+    pba_2d_grid_and_sym_escalated_decoupling();
+    udp_cross_stepped_multipass_and_wraparound();
+    tcp_generalized_step_cross_and_spray_low_ttl();
+    theil_sen_rate_sample_age_affinity_and_glare_yield();
     return 0;
 }
