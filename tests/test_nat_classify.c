@@ -4646,12 +4646,14 @@ static void udp_blade_sym_rx_sliding_and_own_rate(void) {
         pub.mapped_port = 12143;
         json_object *wire = json_object_new_object();
         assert(wire);
-        assert(announce_sym_window(&c, &pub, wire, OP_FAM_V4) == 1);
+        assert(announce_sym_window(&c, &pub, wire, OP_FAM_V4) == 2);
         assert(c.udp_bg_rate >= 240u && c.udp_bg_rate <= 265u);
+        assert(op_integer(wire, "symSplit") == 1 && op_integer(wire, "symCount") == SYM_WINDOW_HARD);
 
         tunnel sub = {0};
         learn_sym_window(&sub, wire);
         json_object_put(wire);
+        assert(sub.udp_peer_kind == 2);
         assert(sub.peer_udp_rate >= 240u && sub.peer_udp_rate <= 265u);
         assert(sub.peer_udp_learned_at > 0);
     }
@@ -4901,6 +4903,193 @@ static void public_v4_no_nat_fast_probe_and_direct_retry_reset(void) {
     op_close(listener);
     op_buffer_clear(&c->ws_tx);
     free(c);
+}
+
+static void udp_easy_sym_fast_drift_escalation(void) {
+    /* 1. Slow Easy-Sym with tight 4-probe spread and low drift stays kind 1. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        c->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        uint64_t now = mono();
+        c->udp_prev_port = 19900;
+        c->udp_prev_at = now > 10 * NS ? now - 10 * NS : 1;
+        tunnel t = {0};
+        t.transport = FASTP2P_TRANSPORT_QUIC;
+        t.family = OP_FAM_V4;
+        t.mapped_port = 20000;
+        const uint16_t tight[UDP_MAPPING_SAMPLES] = {20000, 20002, 20005, 20008};
+        for (int i = 0; i < UDP_MAPPING_SAMPLES; ++i) {
+            t.probes[OP_FAM_V4].udp_ports[i] = tight[i];
+            t.probes[OP_FAM_V4].udp_ips[i] = 0x3adcbc0au;
+        }
+        json_object *wire = json_object_new_object();
+        assert(wire);
+        assert(announce_sym_window(c, &t, wire, OP_FAM_V4) == 1);
+        assert(c->udp_bg_rate == 10u);
+        assert(op_integer(wire, "symCount") == SYM_WINDOW_MAX);
+        assert(op_integer(wire, "symSplit") == 0);
+        json_object_put(wire);
+        free(c);
+    }
+
+    /* 2. Round-1 4-queue probe spread exceeds Easy-Sym linear window and escalates to kind 2. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        c->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        tunnel t = {0};
+        t.transport = FASTP2P_TRANSPORT_QUIC;
+        t.family = OP_FAM_V4;
+        t.mapped_port = 9190;
+        const uint16_t queues[UDP_MAPPING_SAMPLES] = {9190, 20968, 7792, 2395};
+        for (int i = 0; i < UDP_MAPPING_SAMPLES; ++i) {
+            t.probes[OP_FAM_V4].udp_ports[i] = queues[i];
+            t.probes[OP_FAM_V4].udp_ips[i] = 0x3adcbc0au;
+        }
+        json_object *wire = json_object_new_object();
+        assert(wire);
+        assert(announce_sym_window(c, &t, wire, OP_FAM_V4) == 2);
+        assert(op_integer(wire, "symCount") == SYM_WINDOW_HARD);
+        assert(op_integer(wire, "symSplit") == 1);
+        assert(op_integer(wire, "symAltBase") == 0);
+        json_object_put(wire);
+        free(c);
+    }
+
+    /* 3. Cross-round jump vs half-wrap detection. */
+    {
+        uint64_t now = 1000 * NS;
+        assert(udp_own_port_jumped(20968, now - 12 * NS, 1, 7792, now) == 1);
+        assert(udp_own_port_jumped(32700, now - 12 * NS, 1, 1100, now) == 0);
+
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        c->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        c->udp_prev_port = 20968;
+        c->udp_prev_at = mono() - 12 * NS;
+        tunnel t = {0};
+        t.transport = FASTP2P_TRANSPORT_QUIC;
+        t.family = OP_FAM_V4;
+        t.mapped_port = 7792;
+        json_object *wire = json_object_new_object();
+        assert(wire);
+        assert(announce_sym_window(c, &t, wire, OP_FAM_V4) == 2);
+        assert(c->udp_easy_escalated == 1);
+        json_object_put(wire);
+        free(c);
+    }
+
+    /* 4. Fast-drift Easy-Sym vs Cone keeps Sym on RECEIVE (never flips via udp_dual_punch). */
+    {
+        fastp2p_client *sym = calloc(1, sizeof(*sym));
+        fastp2p_client *cone = calloc(1, sizeof(*cone));
+        assert(sym && cone);
+        sym->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        sym->udp_bg_rate = 300;
+        cone->nat[OP_FAM_V4].type = NAT_CONE;
+
+        int ts = new_tunnel(sym, "cone-peer", 911u, FASTP2P_TRANSPORT_QUIC, 1);
+        int tc = new_tunnel(cone, "sym-peer", 911u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(ts >= 0 && tc >= 0);
+        tunnel *t_sym = &sym->tunnels[ts], *t_cone = &cone->tunnels[tc];
+        strcpy(t_sym->mode, "udppunch");
+        strcpy(t_cone->mode, "udppunch");
+        t_sym->family = t_cone->family = OP_FAM_V4;
+        t_sym->mapped_port = t_sym->mapped_ports[OP_FAM_V4] = 20010;
+        strcpy(t_sym->mapped_ip, "58.220.188.10");
+        strcpy(t_sym->mapped_text[OP_FAM_V4], "58.220.188.10");
+        const uint16_t alt_samples[UDP_MAPPING_SAMPLES] = {20010, 20015, 45650, 45661};
+        for (int i = 0; i < UDP_MAPPING_SAMPLES; ++i) {
+            t_sym->probes[OP_FAM_V4].udp_ports[i] = alt_samples[i];
+            t_sym->probes[OP_FAM_V4].udp_ips[i] = 1;
+        }
+        t_sym->udp_dual_punch = t_sym->udp_peer_cone = t_sym->udp_punch_order = 1;
+        t_cone->mapped_port = t_cone->mapped_ports[OP_FAM_V4] = 59975;
+        strcpy(t_cone->mapped_ip, "36.140.165.200");
+        strcpy(t_cone->mapped_text[OP_FAM_V4], "36.140.165.200");
+        assert(!tunnel_learn_peer(t_sym, "36.140.165.200", 59975));
+        assert(!tunnel_learn_peer(t_cone, "58.220.188.10", 20010));
+
+        json_object *wire = json_object_new_object();
+        assert(wire);
+        t_sym->udp_punch_kind = announce_sym_window(sym, t_sym, wire, OP_FAM_V4);
+        assert(t_sym->udp_punch_kind == 2);
+        assert(op_integer(wire, "symAltBase") == 0);
+        assert(ordered_udp_role(sym, t_sym) == UDP_PUNCH_RECEIVE);
+
+        t_cone->udp_dual_punch = t_cone->udp_punch_order = 1;
+        learn_sym_window(t_cone, wire);
+        assert(t_cone->peer_udp_rate == 300);
+        assert(ordered_udp_role(cone, t_cone) == UDP_PUNCH_SEND);
+
+        json_object_put(wire);
+        close_tunnel(sym, ts, NULL);
+        close_tunnel(cone, tc, NULL);
+        op_buffer_clear(&sym->ws_tx);
+        op_buffer_clear(&cone->ws_tx);
+        free(sym);
+        free(cone);
+    }
+
+    /* 5. Fast-drift Sym (no blades) vs Multi-Blade Sym keeps Multi-Blade on RECEIVE. */
+    {
+        fastp2p_client *sym = calloc(1, sizeof(*sym));
+        assert(sym);
+        sym->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        sym->udp_bg_rate = 300;
+        int ti = new_tunnel(sym, "blade-peer", 912u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(ti >= 0);
+        tunnel *t = &sym->tunnels[ti];
+        strcpy(t->mode, "udppunch");
+        t->family = OP_FAM_V4;
+        t->mapped_port = t->mapped_ports[OP_FAM_V4] = 20010;
+        strcpy(t->mapped_text[OP_FAM_V4], "58.220.188.10");
+        t->udp_punch_kind = 2;
+        t->udp_punch_order = 1;
+        t->udp_peer_kind = 2;
+        t->sym_base = 35179;
+        t->sym_count = 128;
+        t->peer_udp_blade_count = 5;
+        assert(!tunnel_learn_peer(t, "223.104.72.209", 35179));
+        assert(ordered_udp_role(sym, t) == UDP_PUNCH_SEND);
+        close_tunnel(sym, ti, NULL);
+        op_buffer_clear(&sym->ws_tx);
+        free(sym);
+    }
+
+    /* 6. Failure-streak escalation & nat_remeasure() reset. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        probe_fds_closed(c);
+        c->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        int ti = new_tunnel(c, "fail-peer", 913u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        strcpy(t->mode, "udppunch");
+        t->family = OP_FAM_V4;
+        t->state = T_PUNCH;
+        t->udp_punch_kind = 1;
+        close_tunnel(c, ti, "timed out");
+        assert(c->udp_easy_fail_streak == 1u);
+
+        tunnel nxt = {0};
+        nxt.transport = FASTP2P_TRANSPORT_QUIC;
+        nxt.family = OP_FAM_V4;
+        nxt.mapped_port = 15000;
+        json_object *wire = json_object_new_object();
+        assert(wire);
+        assert(announce_sym_window(c, &nxt, wire, OP_FAM_V4) == 2);
+        json_object_put(wire);
+
+        c->udp_bg_rate = 300;
+        c->udp_easy_escalated = 1;
+        nat_remeasure(c);
+        assert(c->udp_bg_rate == 0 && c->udp_easy_escalated == 0 && c->udp_easy_fail_streak == 0);
+        op_buffer_clear(&c->ws_tx);
+        free(c);
+    }
 }
 
 int main(void) {
@@ -5170,5 +5359,6 @@ int main(void) {
     dual_queue_sliding_rate_and_symmetric_stepped_punch();
     udp_blade_sym_rx_sliding_and_own_rate();
     public_v4_no_nat_fast_probe_and_direct_retry_reset();
+    udp_easy_sym_fast_drift_escalation();
     return 0;
 }

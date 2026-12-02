@@ -289,6 +289,7 @@ enum { TCP_PUNCH_AUTO, TCP_PUNCH_OPENER, TCP_PUNCH_DIALER };
 #define UDP_BLADE_SYM_DEGRADED_ROUNDS 2u
 #define UDP_BLADE_SYM_DEGRADED_SPAN 64u
 #define UDP_SYM_RATE_MAX 1500u
+#define UDP_EASY_SYM_ESCALATE_RATE 50u
 /* Single-IP hard-symmetric (random port) UDP punching via birthday paradox:
  * open 255+1 source sockets on the NAT4 receiver and spray 256 fresh
  * non-repeating pseudo-random ports per pass (6 passes = 1,536 ports,
@@ -841,6 +842,8 @@ struct fastp2p_client {
     uint64_t udp_prev_at;
     unsigned udp_prev_self_pkts;
     unsigned udp_bg_rate;
+    int udp_easy_escalated;
+    unsigned udp_easy_fail_streak;
     int tcp_cached_step;
     uint64_t tcp_cached_step_at;
     unsigned tcp_preserve_seen, tcp_preserve_hits;
@@ -1711,6 +1714,29 @@ static uint16_t udp_alternate_mapping(const nat_probe *p) {
     }
     return nearby == 1 && high > low && high - low <= SYM_WINDOW_MAX ? high : 0;
 }
+/* Multi-queue CGNATs that shift or split beyond a single linear Easy-Sym span
+ * during initial STUN sampling should jump straight to birthday paradox on round 1. */
+static int udp_probe_exceeds_easy_window(const nat_probe *p) {
+    if (!p || !p->udp_ports[0])
+        return 0;
+    uint16_t base = p->udp_ports[0];
+    for (int i = 1; i < UDP_MAPPING_SAMPLES; ++i) {
+        uint16_t port = p->udp_ports[i];
+        if (!port)
+            continue;
+        if (p->udp_ips[0] && p->udp_ips[i] && p->udp_ips[i] != p->udp_ips[0])
+            return 1;
+        unsigned diff = port >= base ? (unsigned)(port - base) : (unsigned)(base - port);
+        if (port >= 1024u && base >= 1024u && diff < 64512u) {
+            unsigned wrap = 64512u - diff;
+            if (wrap < diff)
+                diff = wrap;
+        }
+        if (diff > SYM_WINDOW_MAX)
+            return 1;
+    }
+    return 0;
+}
 /* Read a peer's advertised window. Kept in one place because both the request
  * and the reply carry it, and an old peer sends neither. A window that cannot
  * describe at least two ports is dropped rather than half-honoured. */
@@ -1978,6 +2004,12 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
         !t->lan && t->peer_tcp_dependent &&
         c->tcp_nat.family[OP_FAM_V4].type == FP_NAT_DEPENDENT)
         punch_port_forget(c, t->peer);
+    if (reason && t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan && !t->relay_wait &&
+        !strcmp(t->mode, "udppunch") && t->family == OP_FAM_V4 &&
+        t->udp_punch_kind == 1 && t->state == T_PUNCH && !t->udp_pool_blade_count) {
+        if (c->udp_easy_fail_streak < 16u)
+            ++c->udp_easy_fail_streak;
+    }
     t->state = T_FREE;
     for (int i = 0; i < NO; ++i)
         if (c->overlays[i].used && c->overlays[i].tunnel_index == index)
@@ -3479,6 +3511,29 @@ static unsigned udp_own_rate_update(uint16_t prev_port, uint64_t prev_at, unsign
         return cur_rate / 2u;
     return cur_rate ? (cur_rate + r) / 2u : r;
 }
+/* Detect a cross-round jump or queue switch larger than half the port space,
+ * while ignoring a normal [32767 -> 1024] or [1024 -> 32767] half-range wrap. */
+static int udp_own_port_jumped(uint16_t prev_port, uint64_t prev_at,
+                               int up, uint16_t cur_port, uint64_t now) {
+    if (!prev_port || !prev_at || !cur_port || now <= prev_at)
+        return 0;
+    uint64_t dt_ns = now - prev_at;
+    if (dt_ns < 1 * NS || dt_ns > 60 * NS)
+        return 0;
+    uint16_t diff = up ? tcp_port_fwd_diff(cur_port, prev_port)
+                       : tcp_port_fwd_diff(prev_port, cur_port);
+    if (diff <= 32256u)
+        return 0;
+    if (up && prev_port >= 31744u && prev_port < 32768u && cur_port >= 1024u && cur_port < 2048u)
+        return 0;
+    if (!up && prev_port >= 1024u && prev_port < 2048u && cur_port >= 31744u && cur_port < 32768u)
+        return 0;
+    return 1;
+}
+static int udp_easy_should_escalate(const fastp2p_client *c) {
+    return c->udp_bg_rate >= UDP_EASY_SYM_ESCALATE_RATE ||
+           c->udp_easy_escalated || c->udp_easy_fail_streak > 0;
+}
 static void tcp_pool_narrow(unsigned addr_count, uint16_t *lo, uint16_t *hi, unsigned spans) {    if (!addr_count || !spans)
         return;
     for (;;) {
@@ -3953,36 +4008,43 @@ static int announce_sym_window(fastp2p_client *c, tunnel *t, json_object *j, int
     int kind = sym_window_kind(c->nat[index].type);
     if (!kind)
         return 0;
-    uint16_t alternate = index == OP_FAM_V4 ? udp_alternate_mapping(&t->probes[index]) : 0;
-    /* udp_alternate_mapping() already decides the shape: a second consistent base makes
-     * the window centred around it. Gating the directional form on more evidence here
-     * would make it unreachable, because that helper is the only source of kind 2. */
-    if (alternate) {
-        kind = 2;
-        op_ju(j, "symAltBase", alternate);
-    }
-    op_ju(j, "symBase", t->mapped_port);
-    if (kind == 1) {
-        op_ju(j, "symCount", SYM_WINDOW_MAX);
-        op_ju(j, "symUp", c->nat[index].type == NAT_EASY_SYM_INC ? 1 : 0);
-    } else {
-        /* No direction and no step to rely on: centre the window instead. */
-        op_ju(j, "symCount", SYM_WINDOW_HARD);
-        op_ju(j, "symUp", 1);
-        op_ju(j, "symSplit", 1);
-    }
+    int rate_up = c->nat[index].type == NAT_EASY_SYM_DEC ? 0 : 1;
     if (index == OP_FAM_V4 && t->udp_pool_blade_count == 0 && t->mapped_port) {
         uint64_t now = mono();
-        int up = (kind == 1) ? (c->nat[index].type == NAT_EASY_SYM_INC ? 1 : 0) : 1;
+        if (kind == 1 && udp_own_port_jumped(c->udp_prev_port, c->udp_prev_at,
+                                             rate_up, t->mapped_port, now))
+            c->udp_easy_escalated = 1;
         c->udp_bg_rate = udp_own_rate_update(c->udp_prev_port, c->udp_prev_at,
-                                             c->udp_prev_self_pkts, up,
+                                             c->udp_prev_self_pkts, rate_up,
                                              t->mapped_port, now, c->udp_bg_rate);
         c->udp_prev_port = t->mapped_port;
         c->udp_prev_at = now;
         c->udp_prev_self_pkts = 0;
-        if (c->udp_bg_rate > 0)
-            op_ju(j, "symRate", c->udp_bg_rate);
     }
+    int fast_escalate = index == OP_FAM_V4 && udp_easy_should_escalate(c);
+    uint16_t alternate = index == OP_FAM_V4 ? udp_alternate_mapping(&t->probes[index]) : 0;
+    /* udp_alternate_mapping() decides the dual-base shape; fast-drifting,
+     * multi-queue, or previously failed Easy-Sym mappings escalate to
+     * birthday-paradox kind 2 so the symmetric side opens a 256-socket wall. */
+    if (alternate && !fast_escalate) {
+        kind = 2;
+        op_ju(j, "symAltBase", alternate);
+    } else if (kind == 1 && index == OP_FAM_V4 &&
+               (fast_escalate || udp_probe_exceeds_easy_window(&t->probes[index]))) {
+        kind = 2;
+    }
+    op_ju(j, "symBase", t->mapped_port);
+    if (kind == 1) {
+        op_ju(j, "symCount", SYM_WINDOW_MAX);
+        op_ju(j, "symUp", rate_up);
+    } else {
+        /* No direction and no step to rely on: centre the window instead. */
+        op_ju(j, "symCount", SYM_WINDOW_HARD);
+        op_ju(j, "symUp", rate_up);
+        op_ju(j, "symSplit", 1);
+    }
+    if (index == OP_FAM_V4 && t->udp_pool_blade_count == 0 && c->udp_bg_rate > 0)
+        op_ju(j, "symRate", c->udp_bg_rate);
     if (t->udp_pool_blade_count > 0) {
         json_object *ublades = json_object_new_array();
         if (ublades) {
@@ -4023,7 +4085,8 @@ static int ordered_udp_role(const fastp2p_client *c, const tunnel *t) {
     if (t->lan || t->relay_wait || t->udp_direct_port || strcmp(t->mode, "udppunch") ||
         t->family != OP_FAM_V4 || choose_punch_family(c, t) != OP_FAM_V4)
         return UDP_PUNCH_LEGACY;
-    if (t->udp_dual_punch && !t->udp_pool_blade_count && !t->peer_udp_blade_count) {
+    if (t->udp_dual_punch && !t->udp_pool_blade_count && !t->peer_udp_blade_count &&
+        !udp_easy_should_escalate(c) && t->peer_udp_rate < UDP_EASY_SYM_ESCALATE_RATE) {
         /* The cone must open its address/port filter before the symmetric
          * side creates its mapping to the cone's stable public endpoint. */
         if (t->sym_alt_base && t->sym_base == t->remote_ports[OP_FAM_V4] &&
@@ -4198,7 +4261,7 @@ static void probe_complete(fastp2p_client *c, int index) {
             op_ju(j, "udpPunchOrder", 1);
         if (t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan && !t->relay_wait &&
             t->mapped_ports[OP_FAM_V4] && !strcmp(t->mode, "udppunch") &&
-            !t->udp_pool_blade_count)
+            !t->udp_pool_blade_count && !udp_easy_should_escalate(c))
             op_ju(j, "udpPunchDual", 1);
         push(c, t->peer, PUSH_CONNECT, j);
         {
@@ -4305,6 +4368,8 @@ static void probe_complete(fastp2p_client *c, int index) {
          * responder silently stopped offering one, which left a cone initiator with
          * nothing to spray. */
         t->udp_punch_kind = announce_sym_window(c, t, j, family);
+        if (udp_easy_should_escalate(c) || t->peer_udp_rate >= UDP_EASY_SYM_ESCALATE_RATE)
+            t->udp_dual_punch = 0;
         if (t->udp_punch_kind)
             op_ju(j, "udpPunchOrder", 1);
         t->udp_punch_role = ordered_udp_role(c, t);
@@ -8716,6 +8781,9 @@ static void udp_punch_commit(fastp2p_client *c, int ti, unsigned slot, const op_
         t->udp_punch_ack_until = now + UDP_PUNCH_ACK_WINDOW;
         t->punch_next = now + 50 * MS;
     }
+    if (t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan && !t->relay_wait &&
+        t->family == OP_FAM_V4 && t->udp_punch_kind == 1)
+        c->udp_easy_fail_streak = 0;
     /* Either role now has the peer's real endpoint, so the underlay (QUIC or
      * TCP) can start: the sender opens the handshake towards it. */
     start_underlay(c, ti);
@@ -9089,6 +9157,8 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                 for (unsigned i = 0; i < t->udp_candidate_count; ++i)
                     udp_packet(t->udp_candidates[i], &peer, 4, 0, message);
                 send_udp_candidate_blades(t, &peer, message, now, first);
+                if (first && t->udp_pool_blade_count == 0 && t->udp_candidate_count > 0)
+                    c->udp_prev_self_pkts += t->udp_candidate_count + 1u;
                 if (t->udp_candidate_count > UDP_PUNCH_ARRAY)
                     t->udp_candidates_tx_at = now + UDP_BIRTHDAY_KEEPALIVE_GAP;
             }
@@ -11671,6 +11741,12 @@ static int nat_remeasure(fastp2p_client *c) {
     c->tcp_cached_step_at = 0;
     c->tcp_preserve_seen = 0;
     c->tcp_preserve_hits = 0;
+    c->udp_prev_port = 0;
+    c->udp_prev_at = 0;
+    c->udp_prev_self_pkts = 0;
+    c->udp_bg_rate = 0;
+    c->udp_easy_escalated = 0;
+    c->udp_easy_fail_streak = 0;
     udp_stun_resolve_reset(c, 0);
     udp_stun_resolve_start(c);
     if (c->stun.fd >= 0) {
@@ -12884,6 +12960,12 @@ int fastp2p_client_start(fastp2p_client *c) {
     c->tcp_cached_step_at = 0;
     c->tcp_preserve_seen = 0;
     c->tcp_preserve_hits = 0;
+    c->udp_prev_port = 0;
+    c->udp_prev_at = 0;
+    c->udp_prev_self_pkts = 0;
+    c->udp_bg_rate = 0;
+    c->udp_easy_escalated = 0;
+    c->udp_easy_fail_streak = 0;
     udp_stun_resolve_reset(c, 0);
     udp_stun_resolve_start(c);
     c->udp_filter = c->tcp_filter = (nat_filter){0};
@@ -13155,6 +13237,12 @@ int fastp2p_client_stop(fastp2p_client *c) {
     c->tcp_cached_step_at = 0;
     c->tcp_preserve_seen = 0;
     c->tcp_preserve_hits = 0;
+    c->udp_prev_port = 0;
+    c->udp_prev_at = 0;
+    c->udp_prev_self_pkts = 0;
+    c->udp_bg_rate = 0;
+    c->udp_easy_escalated = 0;
+    c->udp_easy_fail_streak = 0;
     if (c->stun.fd >= 0)
         op_close(c->stun.fd);
     c->stun = (nat_stun){.fd = -1};
