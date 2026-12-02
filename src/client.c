@@ -2476,6 +2476,59 @@ static int probe_fallback_mapping(fastp2p_client *c, int index) {
     return 1;
 }
 
+static int probe_round(fastp2p_client *c, int index, uint64_t now);
+
+static int public_v4_no_nat_ip(const fastp2p_client *c, char out[OP_ADDR_TEXT]) {
+    if (!c || !family_wanted(c, OP_FAM_V4) || nat_filter_level(&c->udp_filter, mono()) < 6)
+        return 0;
+    const char *ip = c->ip[OP_FAM_V4];
+    if (addr_text_set(ip) && address_of_family(ip, OP_FAM_V4)) {
+        snprintf(out, OP_ADDR_TEXT, "%s", ip);
+        return 1;
+    }
+    if (c->stun.mapped_seen && op_family_index(op_addr_family(&c->stun.mapped)) == OP_FAM_V4) {
+        char stun_text[OP_ADDR_TEXT] = "";
+        if (!op_addr_text(&c->stun.mapped, stun_text, sizeof(stun_text)) &&
+            address_of_family(stun_text, OP_FAM_V4)) {
+            snprintf(out, OP_ADDR_TEXT, "%s", stun_text);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int probe_synth_public_v4(fastp2p_client *c, tunnel *t) {
+    if (!c || !t || t->transport != FASTP2P_TRANSPORT_QUIC || t->lan || t->relay_wait ||
+        strcmp(t->mode, "udppunch"))
+        return 0;
+    char pub_v4[OP_ADDR_TEXT] = "";
+    if (!public_v4_no_nat_ip(c, pub_v4))
+        return 0;
+    nat_probe *p = &t->probes[OP_FAM_V4];
+    probe_close(p);
+    *p = (nat_probe){.fd = -1};
+    if (!t->initiator && t->udp_direct_port && c->udp_listener[OP_FAM_V4] >= 0 && c->public_port) {
+        p->local_port = c->public_port;
+        p->mapped_port = c->public_port;
+        address_copy(p->mapped_ip, pub_v4);
+        p->state = PROBE_DONE;
+        return 1;
+    }
+    op_socket fd = -1;
+    if (t->prefer_local_port && t->prefer_local_port != c->public_port)
+        fd = socket_bound(1, c->local_ip[OP_FAM_V4], t->prefer_local_port, 1);
+    if (fd < 0)
+        fd = socket_bound(1, c->local_ip[OP_FAM_V4], 0, 1);
+    if (fd < 0)
+        return 0;
+    p->fd = fd;
+    p->local_port = socket_port(fd);
+    p->mapped_port = p->local_port;
+    address_copy(p->mapped_ip, pub_v4);
+    p->state = PROBE_DONE;
+    return 1;
+}
+
 static int start_probe(fastp2p_client *c, int index) {
     tunnel *t = &c->tunnels[index];
     probe_socket_close(t);
@@ -2517,9 +2570,25 @@ static int start_probe(fastp2p_client *c, int index) {
      * IPv4-only gateway (or an IPv4-resolving hostname) this is a single v4
      * probe: the same socket, the same 2/0 to port 27180, byte-identical to the
      * old sequence. */
-    int started = 0;
+    int started = 0, pending = 0;
     for (int family = 0; family < OP_FAM_COUNT; ++family) {
-        if ((t->ipv4_only && family != OP_FAM_V4) || !family_wanted(c, family) || !gateway_has(c, family))
+        if ((t->ipv4_only && family != OP_FAM_V4) || !family_wanted(c, family))
+            continue;
+        if (family == OP_FAM_V4 && !t->lan && !t->relay_wait &&
+            t->transport == FASTP2P_TRANSPORT_QUIC && !strcmp(t->mode, "udppunch")) {
+            int direct_public = !t->initiator && t->udp_direct_port &&
+                                c->udp_listener[OP_FAM_V4] >= 0 && c->public_port;
+            int gw_v4_down = !gateway_has(c, OP_FAM_V4) ||
+                             (c->nat[OP_FAM_V4].type == NAT_UNKNOWN && c->nat[OP_FAM_V4].phase == 0);
+            if ((direct_public || gw_v4_down) && probe_synth_public_v4(c, t)) {
+                ++started;
+                continue;
+            }
+        }
+        if (family == OP_FAM_V6 && !t->initiator && !t->peer_ready[OP_FAM_V6] &&
+            t->probes[OP_FAM_V4].state == PROBE_DONE)
+            continue;
+        if (!gateway_has(c, family))
             continue;
         /* A dialer re-binds the port it used last round, so its mapping towards
          * the peer does not move while the peer is opening its window. */
@@ -2578,6 +2647,7 @@ static int start_probe(fastp2p_client *c, int index) {
             }
         }
         ++started;
+        ++pending;
     }
     if (!started) {
         if (probe_fallback_mapping(c, index))
@@ -2585,6 +2655,8 @@ static int start_probe(fastp2p_client *c, int index) {
         return -1;
     }
     t->state = T_PROBE;
+    if (!pending)
+        return probe_round(c, index, mono()) < 0 ? -1 : 0;
     return 0;
 }
 static void read_udp_mapping(fastp2p_client *c, nat_probe *p, int family, uint64_t now) {
@@ -2666,6 +2738,10 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
         }
         uint64_t probe_deadline = family == required ? t->deadline : p->deadline;
         if (now > probe_deadline) {
+            if (family == OP_FAM_V4 && probe_synth_public_v4(c, t)) {
+                ++answered;
+                continue;
+            }
             if (family == required && !other_family_answered(t, required)) {
                 if (probe_fallback_mapping(c, index))
                     return 1;
@@ -2800,10 +2876,11 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
          * port we advertised, so a fresh socket every round moves the mapping and its
          * packets arrive at a port the NAT no longer forwards. A cone mapping is
          * destination-independent, which makes pinning the local port enough. */
-        int stable = c->nat[adopt].type == NAT_CONE;
+        int stable = c->nat[adopt].type == NAT_CONE || nat_filter_level(&c->udp_filter, now) >= 6;
         char note[176];
         if (stable) {
-            punch_port_note(c, t->peer, t->local_port);
+            if (t->probes[adopt].fd >= 0 && t->local_port != c->public_port)
+                punch_port_note(c, t->peer, t->local_port);
             snprintf(note, sizeof(note), "UDP punch local port %u (mapping %u: keeping it, mapping is stable)",
                      (unsigned)t->local_port, (unsigned)t->mapped_port);
         } else {
@@ -9933,6 +10010,9 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                         emit(c, FASTP2P_EVENT_TUNNEL, a->id, 0,
                              "direct attempts exhausted; the relay is disabled for this rule, retrying direct");
                         a->attempts = 0;
+                        a->udp_direct_tried = 0;
+                        a->udp_reverse6_retry = 0;
+                        a->ipv4_retry = 0;
                     } else if ((a->relay_node[0] && !a->no_relay) || a->attempts >= PUBLIC_PUNCH_ROUNDS ||
                                c->force_relay) {
                         /* Direct attempts may already have sealed certificate
@@ -11658,6 +11738,16 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
         c->path_recheck_at = now + 2 * NS;
         c->path_remeasure_at = now + 2 * NS;
         return;
+    }
+    if (why) {
+        for (int i = 0; i < NA; ++i) {
+            if (!c->apps[i].used || !c->apps[i].local)
+                continue;
+            c->apps[i].udp_direct_tried = 0;
+            c->apps[i].udp_reverse6_retry = 0;
+            c->apps[i].ipv4_retry = 0;
+            c->apps[i].lan_tried = 0;
+        }
     }
     c->restart_remeasure = 0;
     c->path_remeasure_at = now + NAT_PATH_SETTLE;

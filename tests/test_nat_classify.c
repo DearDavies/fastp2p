@@ -4796,6 +4796,113 @@ static void udp_blade_sym_rx_sliding_and_own_rate(void) {
     }
 }
 
+static void public_v4_no_nat_fast_probe_and_direct_retry_reset(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    probe_fds_closed(c);
+    c->nat[OP_FAM_V4].type = NAT_UNKNOWN;
+    c->nat[OP_FAM_V6].type = NAT_UNKNOWN;
+    strcpy(c->node, "xrwhk-test");
+    c->node_id = op_node_id(c->node);
+    c->ws = (struct lws *)c;
+    c->running = 1;
+    c->state = FASTP2P_ONLINE;
+    op_socket listener = socket_bound(1, "127.0.0.1", 0, 1);
+    assert(listener >= 0);
+    c->udp_listener[OP_FAM_V4] = listener;
+    c->udp_listener[OP_FAM_V6] = -1;
+    c->public_port = 6559;
+    strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+    strcpy(c->ip[OP_FAM_V4], "85.189.40.130");
+    c->families_wanted = FAM_V4 | FAM_V6;
+    c->gateway_families = FAM_V6;
+    nat_filter_record(&c->udp_filter, 6, mono());
+
+    /* 1. Direct-listener responder skips dead IPv4 gateway probe and keeps listener intact. */
+    {
+        int ti = new_tunnel(c, "phone-node", 901u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        strcpy(t->mode, "udppunch");
+        t->server = 1;
+        t->udp_direct_port = 6559;
+        assert(!tunnel_learn_peer(t, "223.104.72.209", 38118));
+
+        assert(start_probe(c, ti) == 0);
+        assert(t->state == T_UDP_DIRECT);
+        assert(t->family == OP_FAM_V4);
+        assert(t->mapped_ports[OP_FAM_V4] == 6559);
+        assert(!strcmp(t->mapped_text[OP_FAM_V4], "85.189.40.130"));
+        assert(c->udp_listener[OP_FAM_V4] == listener);
+
+        close_tunnel(c, ti, NULL);
+        op_buffer_clear(&c->ws_tx);
+    }
+
+    /* 2. Multi-blade punch fallback (udpDirect=0) synthesizes an ephemeral public IPv4 socket. */
+    {
+        int ti = new_tunnel(c, "phone-node", 902u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        strcpy(t->mode, "udppunch");
+        t->server = 1;
+        t->udp_direct_port = 0;
+        t->udp_punch_order = 1;
+        t->udp_peer_kind = 2;
+        t->peer_udp_blade_count = 5;
+        t->sym_base = 38118;
+        t->sym_count = 128;
+        assert(!tunnel_learn_peer(t, "223.104.72.209", 38118));
+
+        assert(start_probe(c, ti) == 0);
+        assert(t->state == T_TIME);
+        assert(t->family == OP_FAM_V4);
+        assert(t->local_port != 0 && t->local_port != c->public_port);
+        assert(t->mapped_ports[OP_FAM_V4] == t->local_port);
+        assert(t->udp_punch_role == UDP_PUNCH_SEND);
+        assert(c->udp_listener[OP_FAM_V4] == listener);
+
+        close_tunnel(c, ti, NULL);
+        op_buffer_clear(&c->ws_tx);
+    }
+
+    /* 3. Path change and direct-attempt exhaustion both clear udp_direct_tried. */
+    {
+        app *a = &c->apps[0];
+        a->used = a->local = 1;
+        a->fd = a->tunnel_index = -1;
+        a->transport = FASTP2P_TRANSPORT_QUIC;
+        strcpy(a->peer, "xrwhk-peer");
+        a->no_relay = 1;
+        a->udp_direct_tried = 1;
+        a->ipv4_retry = 1;
+        a->udp_reverse6_retry = 1;
+        a->lan_tried = 1;
+        c->ws_connected = 1;
+        c->restart_remeasure = 1;
+
+        watch_network_path(c, mono());
+        assert(!a->udp_direct_tried && !a->ipv4_retry && !a->udp_reverse6_retry && !a->lan_tried);
+        udp_stun_resolve_reset(c, 0);
+
+        a->attempts = PUBLIC_PUNCH_ROUNDS;
+        a->udp_direct_tried = 1;
+        a->ipv4_retry = 1;
+        a->udp_reverse6_retry = 1;
+        a->retry = 0;
+        a->tunnel_index = -1;
+        a->link_deadline = 0;
+        c->login_ok = 1;
+
+        tick_apps(c, mono());
+        assert(a->attempts == 0 && !a->udp_direct_tried && !a->ipv4_retry && !a->udp_reverse6_retry);
+    }
+
+    op_close(listener);
+    op_buffer_clear(&c->ws_tx);
+    free(c);
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -5062,5 +5169,6 @@ int main(void) {
     cgnat_pba_tuple_cap_rotation_anchor_glare_and_pause();
     dual_queue_sliding_rate_and_symmetric_stepped_punch();
     udp_blade_sym_rx_sliding_and_own_rate();
+    public_v4_no_nat_fast_probe_and_direct_retry_reset();
     return 0;
 }
