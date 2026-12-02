@@ -109,6 +109,13 @@ int op_addr_routable(const op_addr *a);
 /* 1 for loopback or a site-local range (RFC 1918, fe80::/10, fc00::/7): a peer
  * holding one of these is reachable without punching through a NAT. */
 int op_addr_private(const op_addr *a);
+#define OP_LOCAL_IPV4_MAX 16
+typedef struct {
+    uint32_t addr; /* host byte order */
+    uint32_t mask; /* host byte order */
+} op_ipv4_if;
+/* Enumerates active non-loopback RFC 1918 IPv4 interfaces on this host. */
+unsigned op_local_private_ipv4s(op_ipv4_if *out, unsigned max);
 /* Local and remote endpoints of a socket, normalized. These replace the old
  * habit of reading the family-independent port alone: a socket that connected
  * over IPv6 reports its IPv6 source, which the text field must be able to hold. */

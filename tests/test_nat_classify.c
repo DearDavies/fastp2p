@@ -5838,21 +5838,368 @@ static void live_blade_subpool_dual_queue_and_compact_pba_opener_dialer(void) {
                t->spray_local_ports[1] != 0 && t->spray_local_ports[1] != t->local_port &&
                t->spray_local_ports[2] != 0 && t->spray_local_ports[2] != t->local_port);
 
-        /* Pass 1 (10 seconds later): pinned targets STILL hit 24953..25000 & 9467..9514
+        /* Pass 1 (10 seconds later): pinned targets STILL hit the exact same T=0 ports
+         * (drift-calibrated by launch_s ~0.45s * 68/s = +31, back 16, slot 4 -> tip + 19)
          * and ALL 3 shards allocate fresh ephemeral local ports != t->local_port. */
+        op_addr p_a0 = {0}, p_b0 = {0};
+        assert(tcp_pinned_pool_target(t, 8u, &p_a0) == 0);
+        assert(tcp_pinned_pool_target(t, 9u, &p_b0) == 0);
+        assert(op_addr_port(&p_a0) >= 24974u && op_addr_port(&p_a0) <= 24978u);
+        assert(op_addr_port(&p_b0) >= 9488u && op_addr_port(&p_b0) <= 9492u);
         t->peer_pool_learned_at = mono() - 10 * NS;
         tcp_punch_spray(hc, ti);
         while (t->spray_plan_cursor < t->spray_plan_total)
             tcp_spray_inject_batch(hc, t, mono());
         assert(t->spray_local_ports[0] != 0 && t->spray_local_ports[0] != t->local_port);
         op_addr p_a = {0}, p_b = {0};
-        assert(tcp_pinned_pool_target(t, 8u, &p_a) == 0);  /* slot 4 on span 0 -> tip 24957 */
-        assert(tcp_pinned_pool_target(t, 9u, &p_b) == 0);  /* slot 4 on span 1 -> tip 9471 */
-        assert(op_addr_port(&p_a) == 24957u && op_addr_port(&p_b) == 9471u);
+        assert(tcp_pinned_pool_target(t, 8u, &p_a) == 0);
+        assert(tcp_pinned_pool_target(t, 9u, &p_b) == 0);
+        assert(op_addr_port(&p_a) == op_addr_port(&p_a0) &&
+               op_addr_port(&p_b) == op_addr_port(&p_b0));
 
         close_tunnel(hc, ti, NULL);
         op_buffer_clear(&hc->ws_tx);
         free(hc);
+    }
+
+    /* 5. 2-engine [1024..32767] CGNAT (58.220.188.10) with drifted witness batches or
+     *    32767->1024 wraparound never false-positives tcp_catalog_per_dest_hashed,
+     *    remembers its 2nd queue across single-queue rounds, skips wasted anchor_prefix
+     *    against per-dest-hashed peers, and reconciles RFC 6056 Alg 4 UDP Easy-Sym
+     *    gateway artifacts to NAT_HARD_SYM (symSplit=1) with 2D dual-hard punching. */
+    {
+        fp_tcp_family dq_drifted = {0};
+        dq_drifted.type = FP_NAT_DEPENDENT;
+        dq_drifted.samples = 8;
+        dq_drifted.destinations = 7;
+        static const uint16_t drifted_ports[8] = {2334, 2348, 3610, 3625, 19192, 19202, 20510, 20525};
+        for (unsigned i = 0; i < 8; ++i)
+            assert(!op_addr_from_text(&dq_drifted.mapped[i], "58.220.188.10", drifted_ports[i]));
+        assert(tcp_catalog_per_dest_hashed(&dq_drifted) == 0);
+
+        fp_tcp_family dq_wrap = {0};
+        dq_wrap.type = FP_NAT_DEPENDENT;
+        dq_wrap.samples = 8;
+        dq_wrap.destinations = 7;
+        static const uint16_t wrap_ports[8] = {1040, 1052, 17865, 17876, 32690, 32710, 17890, 1065};
+        for (unsigned i = 0; i < 8; ++i)
+            assert(!op_addr_from_text(&dq_wrap.mapped[i], "58.220.188.10", wrap_ports[i]));
+        assert(tcp_catalog_per_dest_hashed(&dq_wrap) == 0);
+
+        /* Cross-round dual-queue memory: Round 1 sees 4440 + 21337; Round 2 (+43s) sees only 24555. */
+        fastp2p_client *dqc = calloc(1, sizeof(*dqc));
+        assert(dqc);
+        strcpy(dqc->local_ip[OP_FAM_V4], "0.0.0.0");
+        uint64_t t0_ns = 100 * NS;
+        int ti1 = new_tunnel(dqc, "xiaomi14umao", 996u, FASTP2P_TRANSPORT_TCP, 0);
+        assert(ti1 >= 0);
+        tunnel *tr1 = &dqc->tunnels[ti1];
+        strcpy(tr1->mapped_ip, "58.220.188.10");
+        assert(!op_addr_from_text(&tr1->pool_addrs[0], "58.220.188.10", 0));
+        tr1->pool_addr_count = 1;
+        tr1->pool_span_count = 2;
+        tr1->pool_lo[0] = 21327 - TCP_DUAL_QUEUE_BACK_PAD;
+        tr1->pool_hi[0] = 21337 + TCP_DUAL_QUEUE_FWD_PAD;
+        tr1->pool_lo[1] = 4440 - TCP_DUAL_QUEUE_BACK_PAD;
+        tr1->pool_hi[1] = 4440 + TCP_DUAL_QUEUE_FWD_PAD;
+        tr1->pool_dir = 1;
+        tr1->tcp_rate = 68;
+        tcp_dq_remember_and_fill(dqc, tr1, t0_ns);
+        close_tunnel(dqc, ti1, NULL);
+
+        int ti2 = new_tunnel(dqc, "xiaomi14umao", 997u, FASTP2P_TRANSPORT_TCP, 0);
+        assert(ti2 >= 0);
+        tunnel *tr2 = &dqc->tunnels[ti2];
+        strcpy(tr2->mode, "tcppunch");
+        tr2->tcp_v2 = 1;
+        tr2->family = OP_FAM_V4;
+        strcpy(tr2->mapped_ip, "58.220.188.10");
+        assert(!op_addr_from_text(&tr2->pool_addrs[0], "58.220.188.10", 0));
+        tr2->pool_addr_count = 1;
+        tr2->pool_span_count = 1;
+        tr2->pool_lo[0] = 24531 - TCP_DUAL_QUEUE_BACK_PAD;
+        tr2->pool_hi[0] = 24555 + TCP_DUAL_QUEUE_FWD_PAD;
+        tr2->pool_dir = 1;
+        tr2->tcp_step = 6;
+        tr2->tcp_mapping = FP_TCP_MAP_INCREMENT;
+        tcp_dq_remember_and_fill(dqc, tr2, t0_ns + 43 * NS);
+        assert(tr2->pool_span_count == 2u && tr2->tcp_step == 0);
+        /* Projected Queue A: 4440 + 43 * ~70 ~= 7450 */
+        assert(tr2->pool_lo[1] >= 7200u && tr2->pool_hi[1] <= 7750u);
+
+        /* Against per-dest hashed peer (no pool spans, no PBA), anchor_prefix is 0. */
+        tr2->punch_role = TCP_PUNCH_AUTO;
+        tr2->peer_tcp_dependent = 1;
+        tr2->peer_tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+        tr2->peer_tcp_last_port = 51908;
+        tr2->remote_ports[OP_FAM_V4] = 63842;
+        assert(!op_addr_from_text(&tr2->peer_addr, "203.0.113.111", 63842));
+        op_socket lp2 = socket_bound(0, "0.0.0.0", 0, 1);
+        assert(lp2 >= 0);
+        tr2->local_port = socket_port(lp2);
+        op_close(lp2);
+        tcp_punch_spray(dqc, ti2);
+        assert(tr2->spray_plan_anchor_prefix == 0u && tr2->spray_plan_total > 0u);
+        close_tunnel(dqc, ti2, NULL);
+        op_buffer_clear(&dqc->ws_tx);
+        free(dqc);
+
+        /* UDP second-IP reconciliation when gateway Phase 1+3 collided in one hash bucket. */
+        fastp2p_client uc = {0};
+        snprintf(uc.local_ip[OP_FAM_V4], OP_ADDR_TEXT, "%s", "127.0.0.1");
+        assert(!op_addr_from_text(&uc.gateway_addr[OP_FAM_V4], "127.0.0.1", 27180));
+        probe_fds_closed(&uc);
+        uc.udp_listener[OP_FAM_V4] = -1;
+        snprintf(uc.stun_host[0], sizeof(uc.stun_host[0]), "%s", "127.0.0.2");
+        uc.stun_port[0] = 3478;
+        uc.stun_count = 1;
+        assert(nat_discovery_open(&uc, OP_FAM_V4) == 1);
+        feed_mapping_answer(&uc, 27180, 12724, 1 * NS);
+        feed_mapping_answer(&uc, 27181, 41890, 2 * NS);
+        assert(uc.nat[OP_FAM_V4].phase == 3 && uc.nat[OP_FAM_V4].dep_phase == 1);
+        feed_mapping_answer(&uc, 27180, 12725, 3 * NS); /* +1 on gateway bucket */
+        assert(uc.nat[OP_FAM_V4].type == NAT_EASY_SYM_INC);
+        answer_second_address(&uc, 48912, 4 * NS);      /* 36,188 ports away on 2nd IP! */
+        assert(uc.nat[OP_FAM_V4].type == NAT_HARD_SYM && uc.nat[OP_FAM_V4].addr_dep == 0);
+
+        /* Dual-Hard-Sym UDP 2D hybrid: sender opens 64 candidates, receiver sprays random ports. */
+        fastp2p_client *u_tx = calloc(1, sizeof(*u_tx));
+        fastp2p_client *u_rx = calloc(1, sizeof(*u_rx));
+        assert(u_tx && u_rx);
+        strcpy(u_tx->local_ip[OP_FAM_V4], "0.0.0.0");
+        strcpy(u_rx->local_ip[OP_FAM_V4], "0.0.0.0");
+        for (unsigned i = 0; i < 10; ++i)
+            assert(!op_addr_from_text(&u_tx->tcp_nat.family[OP_FAM_V4].mapped[i],
+                                      "111.55.209.206",
+                                      (uint16_t)(9361u + i * 5800u)));
+        u_tx->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        u_tx->tcp_nat.family[OP_FAM_V4].samples = 10;
+        u_tx->tcp_nat.family[OP_FAM_V4].destinations = 9;
+        u_tx->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        int uti = new_tunnel(u_tx, "0cadhjae-vmxWgc", 998u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(uti >= 0);
+        tunnel *ut = &u_tx->tunnels[uti];
+        strcpy(ut->mode, "udppunch");
+        ut->family = OP_FAM_V4;
+        ut->mapped_port = 12727;
+        json_object *uj = json_object_new_object();
+        assert(announce_sym_window(u_tx, ut, uj, OP_FAM_V4) == 2);
+        assert(op_integer(uj, "symSplit") == 1 && op_integer(uj, "symEscalated") == 0);
+        json_object_put(uj);
+
+        ut->fd = socket_bound(1, "0.0.0.0", 0, 0);
+        assert(ut->fd >= 0);
+        assert(!op_addr_from_text(&ut->peer_addr, "203.0.113.58", 20005));
+        ut->state = T_PUNCH;
+        ut->udp_punch_role = UDP_PUNCH_SEND;
+        ut->udp_punch_kind = 2;
+        ut->udp_peer_kind = 2;
+        ut->sym_split = 1;
+        ut->sym_up = 1;
+        ut->sym_base = 20005;
+        ut->sym_count = 128;
+        ut->udp_punch_ready = 1;
+        ut->punch_started = mono();
+        tick_udp_punch(u_tx, uti, mono());
+        assert(ut->udp_candidate_count == UDP_DUAL_HARD_TX_ARRAY);
+
+        int uri = new_tunnel(u_rx, "xiaomi14umao", 998u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(uri >= 0);
+        tunnel *ur = &u_rx->tunnels[uri];
+        strcpy(ur->mode, "udppunch");
+        ur->family = OP_FAM_V4;
+        ur->fd = socket_bound(1, "0.0.0.0", 0, 0);
+        assert(ur->fd >= 0);
+        assert(!op_addr_from_text(&ur->peer_addr, "203.0.113.111", 12727));
+        ur->state = T_PUNCH;
+        ur->udp_punch_role = UDP_PUNCH_RECEIVE;
+        ur->udp_punch_kind = 2;
+        ur->udp_peer_kind = 2;
+        ur->sym_split = 1;
+        ur->sym_base = 12727;
+        ur->sym_count = 128;
+        ur->punch_started = mono();
+        tick_udp_punch(u_rx, uri, mono());
+        assert(ur->udp_candidate_count == UDP_BIRTHDAY_ARRAY && ur->sym_sprayed == 1);
+
+        close_tunnel(u_tx, uti, NULL);
+        close_tunnel(u_rx, uri, NULL);
+        op_buffer_clear(&u_tx->ws_tx);
+        op_buffer_clear(&u_rx->ws_tx);
+        free(u_tx);
+        free(u_rx);
+    }
+}
+
+static void same_public_ip_multi_nic_and_cross_subnet_lan_direct(void) {
+    /* 1. OS interface enumerator returns valid RFC 1918 addresses and normalized masks. */
+    {
+        op_ipv4_if os_ifs[OP_LOCAL_IPV4_MAX];
+        unsigned os_n = op_local_private_ipv4s(os_ifs, OP_LOCAL_IPV4_MAX);
+        assert(os_n <= OP_LOCAL_IPV4_MAX);
+        for (unsigned i = 0; i < os_n; ++i) {
+            op_addr chk = {0};
+            chk.u.in.sin_family = AF_INET;
+            chk.u.in.sin_addr.s_addr = htonl(os_ifs[i].addr);
+            chk.len = (op_socklen)sizeof(chk.u.in);
+            assert(op_addr_private(&chk));
+            assert((os_ifs[i].mask & 0xFF000000u) == 0xFF000000u &&
+                   os_ifs[i].mask != 0xFFFFFFFFu);
+        }
+    }
+
+    /* 2. PC (192.168.100.13) <-> Router (WAN 192.168.1.3, br-lan 192.168.100.1/24)
+     *    sharing public IP 58.220.188.10:
+     *    - Round 1 queries 7/0 BEFORE opening a public tunnel,
+     *    - PC detects LAN_CROSS_SUBNET against Router's WAN 192.168.1.3,
+     *    - Router matches PC's 192.168.100.13 against br-lan 192.168.100.1/24 and
+     *      answers with fromIPLan=192.168.100.1 + fromIPLanList,
+     *    - PC locks onto 192.168.100.1 (upgrading to same-subnet LAN direct!). */
+    {
+        fastp2p_client *pc = calloc(1, sizeof(*pc));
+        fastp2p_client *router = calloc(1, sizeof(*router));
+        assert(pc && router);
+
+        strcpy(pc->node, "desktop-pc01");
+        pc->node_id = op_node_id(pc->node);
+        pc->state = FASTP2P_ONLINE;
+        pc->ws = (CURL *)pc;
+        pc->ws_connected = 1;
+        pc->running = 0; /* deterministic synthetic NIC set */
+        pc->families_wanted = pc->gateway_families = FAM_V4;
+        strcpy(pc->ip[OP_FAM_V4], "58.220.188.10");
+        strcpy(pc->local_ip[OP_FAM_V4], "192.168.100.13");
+        pc->listener[OP_FAM_V4] = pc->udp_listener[OP_FAM_V4] = -1;
+
+        strcpy(router->node, "openwrt-rtr1");
+        router->node_id = op_node_id(router->node);
+        router->state = FASTP2P_ONLINE;
+        router->ws = (CURL *)router;
+        router->ws_connected = 1;
+        router->running = 0;
+        router->families_wanted = router->gateway_families = FAM_V4;
+        strcpy(router->ip[OP_FAM_V4], "58.220.188.10");
+        strcpy(router->local_ip[OP_FAM_V4], "192.168.1.3"); /* WAN port IP */
+        router->extra_lan_v4[0].addr = 0xC0A86401u;         /* br-lan 192.168.100.1 */
+        router->extra_lan_v4[0].mask = 0xFFFFFF00u;
+        router->extra_lan_v4_count = 1;
+        router->listener[OP_FAM_V4] = router->udp_listener[OP_FAM_V4] = -1;
+
+        /* Reverse check: Router initiating to PC matches br-lan 192.168.100.1/24 directly. */
+        {
+            app ra = {0};
+            ra.used = ra.local = 1;
+            strcpy(ra.peer, pc->node);
+            strcpy(ra.peer_lan, "192.168.100.13");
+            op_addr pub;
+            assert(!op_addr_from_text(&pub, "58.220.188.10", 0));
+            ra.peer_observed_ipv4 = observed_ipv4(&pub);
+            assert(lan_punch_possible(router, &ra) == LAN_SAME_SUBNET);
+
+            /* PPPoE router (public IP on WAN, RFC 1918 on br-lan) reports br-lan as lanIP. */
+            strcpy(router->local_ip[OP_FAM_V4], "58.220.188.10");
+            char lbuf[OP_ADDR_TEXT] = "";
+            assert(!strcmp(primary_lan_ipv4(router, lbuf), "192.168.100.1"));
+            assert(lan_punch_possible(router, &ra) == LAN_SAME_SUBNET);
+            strcpy(router->local_ip[OP_FAM_V4], "192.168.1.3");
+        }
+
+        app *a = &pc->apps[0];
+        a->used = a->local = 1;
+        a->fd = a->tunnel_index = -1;
+        a->transport = FASTP2P_TRANSPORT_TCP;
+        strcpy(a->peer, router->node);
+
+        /* First tick sends 7/0 peer lookup instead of burning Round 1 on public punch. */
+        pc->running = 1;
+        router->running = 1;
+        /* Override pc/router local_ip cleanly; even with OS NICs, 192.168.203.x won't collide
+         * if we use a dedicated RFC 1918 test subnet 10.219.x.x! Wait: keep pc->running=0 for
+         * pure synthetic isolation and only set running=1 around ws_frame! */
+        tick_apps(pc, mono());
+        assert(a->tunnel_index < 0 && a->attempts == 0 && a->peer_lookup_state == 1);
+        {
+            uint16_t main_id = 0, sub_id = 0;
+            uint8_t *body = NULL;
+            size_t blen = 0;
+            assert(op_frame_take(&pc->ws_tx, &main_id, &sub_id, &body, &blen) == 1);
+            assert(main_id == 7 && sub_id == 0);
+            free(body);
+        }
+
+        /* Gateway answers 7/1 with Router's WAN lanIP (192.168.1.3) and same public IP. */
+        pc->running = 0;
+        router->running = 0;
+        const char rtr_lookup[] =
+            "{\"peerNode\":\"openwrt-rtr1\",\"IPv4\":\"58.220.188.10\",\"lanIP\":\"192.168.1.3\"}";
+        control_message(pc, 7, 1, (const uint8_t *)rtr_lookup, sizeof(rtr_lookup) - 1);
+        assert(a->peer_lookup_state == 2);
+        assert(lan_punch_possible(pc, a) == LAN_CROSS_SUBNET);
+
+        /* Different public IP or carrier 100.64/10 cross-subnet must still be rejected. */
+        {
+            strcpy(pc->ip[OP_FAM_V4], "58.220.188.11");
+            assert(lan_punch_possible(pc, a) == LAN_NONE);
+            strcpy(pc->ip[OP_FAM_V4], "100.64.8.9");
+            const char cgn_lookup[] =
+                "{\"peerNode\":\"openwrt-rtr1\",\"IPv4\":\"100.64.8.9\",\"lanIP\":\"192.168.1.3\"}";
+            control_message(pc, 7, 1, (const uint8_t *)cgn_lookup, sizeof(cgn_lookup) - 1);
+            assert(lan_punch_possible(pc, a) == LAN_NONE);
+            strcpy(pc->ip[OP_FAM_V4], "58.220.188.10");
+            control_message(pc, 7, 1, (const uint8_t *)rtr_lookup, sizeof(rtr_lookup) - 1);
+            assert(lan_punch_possible(pc, a) == LAN_CROSS_SUBNET);
+        }
+
+        /* Next tick launches LAN direct (lan=1, lan_cross_subnet=1) with attempts == 0. */
+        pc->running = 1;
+        router->running = 1;
+        strcpy(pc->local_ip[OP_FAM_V4], "10.219.100.13");
+        strcpy(router->local_ip[OP_FAM_V4], "10.219.1.3");
+        router->extra_lan_v4[0].addr = 0x0ADB6401u; /* 10.219.100.1/24 */
+        router->extra_lan_v4[0].mask = 0xFFFFFF00u;
+        const char rtr_lookup2[] =
+            "{\"peerNode\":\"openwrt-rtr1\",\"IPv4\":\"58.220.188.10\",\"lanIP\":\"10.219.1.3\"}";
+        control_message(pc, 7, 1, (const uint8_t *)rtr_lookup2, sizeof(rtr_lookup2) - 1);
+        assert(lan_punch_possible(pc, a) == LAN_CROSS_SUBNET);
+
+        a->retry = 0;
+        tick_apps(pc, mono());
+        int out_ti = a->tunnel_index;
+        assert(out_ti >= 0 && a->lan_tried == 1 && a->attempts == 0);
+        tunnel *out = &pc->tunnels[out_ti];
+        assert(out->lan == 1 && out->lan_cross_subnet == 1);
+
+        deliver_control(pc, router);
+        int in_ti = tunnel_by_id(router, out->id);
+        assert(in_ti >= 0);
+        tunnel *in = &router->tunnels[in_ti];
+        assert(in->lan == 1 && in->lan_cross_subnet == 0);
+        assert(!strcmp(in->lan_local_ip, "10.219.100.1"));
+        assert(!strcmp(in->ip, "10.219.100.13"));
+
+        deliver_control(router, pc);
+        assert(out->lan == 1 && out->lan_cross_subnet == 0);
+        assert(!strcmp(out->ip, "10.219.100.1"));
+        assert(!strcmp(out->peer_text[OP_FAM_V4], "10.219.100.1"));
+        assert(out->remote_port == in->local_port);
+
+        /* Routed private source addresses are accepted on t->lan tunnels. */
+        op_addr routed_priv;
+        assert(!op_addr_from_text(&routed_priv, "10.219.1.3", 45000));
+        assert(tcp_peer_addr_matches(out, &routed_priv));
+        assert(udp_peer_addr_matches(out, &routed_priv, &out->peer_addr));
+
+        /* If an unreachable LAN probe fails, it triggers 0ms retry with fail_rounds == 0. */
+        uint64_t before_close = mono();
+        close_tunnel(pc, out_ti, "test LAN unreachable");
+        assert(a->fail_rounds == 0 && a->attempts == 0);
+        assert(a->retry <= mono() && a->retry >= before_close);
+
+        close_tunnel(router, in_ti, NULL);
+        op_buffer_clear(&pc->ws_tx);
+        op_buffer_clear(&router->ws_tx);
+        free(pc);
+        free(router);
     }
 }
 
@@ -6129,5 +6476,6 @@ int main(void) {
     tcp_generalized_step_cross_and_spray_low_ttl();
     theil_sen_rate_sample_age_affinity_and_glare_yield();
     live_blade_subpool_dual_queue_and_compact_pba_opener_dialer();
+    same_public_ip_multi_nic_and_cross_subnet_lan_direct();
     return 0;
 }

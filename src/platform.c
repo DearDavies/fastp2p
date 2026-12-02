@@ -8,7 +8,11 @@
 #endif
 #ifndef _WIN32
 #include <fcntl.h>
+#include <net/if.h>
 #include <unistd.h>
+#if !defined(__ANDROID__) || __ANDROID_API__ >= 24
+#include <ifaddrs.h>
+#endif
 #endif
 #ifdef _WIN32
 static int socket_error(void) {
@@ -467,6 +471,78 @@ int op_addr_private(const op_addr *a) {
         return (b[0] & 0xFE) == 0xFC /* fc00::/7 ULA */ || b[0] == 0xFE && (b[1] & 0xC0) == 0x80;
     }
     return 0;
+}
+static int ipv4_is_rfc1918(uint32_t v) {
+    return (v & 0xFF000000u) == 0x0A000000u || (v & 0xFFF00000u) == 0xAC100000u ||
+           (v & 0xFFFF0000u) == 0xC0A80000u;
+}
+static uint32_t ipv4_normalize_mask(uint32_t mask) {
+    if (mask == 0 || mask == 0xFFFFFFFFu)
+        return 0xFFFFFF00u;
+    if ((mask & 0xFF000000u) != 0xFF000000u)
+        return 0xFF000000u;
+    return mask;
+}
+static void ipv4_if_append(op_ipv4_if *out, unsigned *count, unsigned max, uint32_t addr,
+                           uint32_t mask) {
+    if (!ipv4_is_rfc1918(addr))
+        return;
+    mask = ipv4_normalize_mask(mask);
+    for (unsigned i = 0; i < *count; ++i)
+        if (out[i].addr == addr)
+            return;
+    if (*count < max) {
+        out[*count].addr = addr;
+        out[*count].mask = mask;
+        ++(*count);
+    }
+}
+unsigned op_local_private_ipv4s(op_ipv4_if *out, unsigned max) {
+    op_ipv4_if scratch[OP_LOCAL_IPV4_MAX];
+    op_ipv4_if *buf = (out && max) ? out : scratch;
+    unsigned cap = (out && max) ? max : OP_LOCAL_IPV4_MAX;
+    unsigned count = 0;
+#ifdef _WIN32
+    if (op_platform_init() == 0) {
+        op_socket fd = op_socket_open(AF_INET, SOCK_DGRAM, 0);
+        if (fd != OP_INVALID_SOCKET) {
+            INTERFACE_INFO info[64];
+            DWORD bytes = 0;
+            if (WSAIoctl((SOCKET)fd, SIO_GET_INTERFACE_LIST, NULL, 0, info, sizeof(info),
+                         &bytes, NULL, NULL) == 0) {
+                DWORD n = bytes / (DWORD)sizeof(info[0]);
+                for (DWORD i = 0; i < n; ++i) {
+                    if (!(info[i].iiFlags & IFF_UP) || (info[i].iiFlags & IFF_LOOPBACK) ||
+                        info[i].iiAddress.AddressIn.sin_family != AF_INET)
+                        continue;
+                    uint32_t addr = ntohl(info[i].iiAddress.AddressIn.sin_addr.s_addr);
+                    uint32_t mask = info[i].iiNetmask.AddressIn.sin_family == AF_INET
+                                        ? ntohl(info[i].iiNetmask.AddressIn.sin_addr.s_addr)
+                                        : 0xFFFFFF00u;
+                    ipv4_if_append(buf, &count, cap, addr, mask);
+                }
+            }
+            op_close(fd);
+        }
+    }
+#elif !defined(__ANDROID__) || __ANDROID_API__ >= 24
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) == 0 && list) {
+        for (const struct ifaddrs *ifa = list; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET ||
+                !(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
+                continue;
+            uint32_t addr = ntohl(((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+            uint32_t mask =
+                (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET)
+                    ? ntohl(((const struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr)
+                    : 0xFFFFFF00u;
+            ipv4_if_append(buf, &count, cap, addr, mask);
+        }
+        freeifaddrs(list);
+    }
+#endif
+    return count;
 }
 static int op_addr_socket(op_socket fd, int peer, op_addr *out) {
     if (!out)
