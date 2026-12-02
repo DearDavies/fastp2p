@@ -5774,6 +5774,86 @@ static void live_blade_subpool_dual_queue_and_compact_pba_opener_dialer(void) {
         free(pba_c);
         free(dq_c);
     }
+
+    /* 4. Per-destination hashed CGNAT (111.55.209.206: 10 dispersed ports across 9 IPs)
+     *    is distinguished from 2-queue CGNAT (58.220.188.10) and PBA-128 (183.39.98.36),
+     *    and symmetric spray against 58.220.188.10 keeps multi-source T=0 pinned grid across passes. */
+    {
+        fp_tcp_family hashed = {0};
+        hashed.type = FP_NAT_DEPENDENT;
+        hashed.samples = 10;
+        hashed.destinations = 9;
+        static const uint16_t h_ports[10] = {63340, 45475, 21870, 65297, 20390,
+                                             57949, 9361, 27215, 18903, 36121};
+        for (unsigned i = 0; i < 10; ++i)
+            assert(!op_addr_from_text(&hashed.mapped[i], "111.55.209.206", h_ports[i]));
+        assert(tcp_catalog_per_dest_hashed(&hashed) == 1);
+        assert(tcp_catalog_inferred_step(&hashed) == 0);
+
+        fp_tcp_family dq = {0};
+        dq.type = FP_NAT_DEPENDENT;
+        dq.samples = 8;
+        dq.destinations = 7;
+        static const uint16_t dq_ports[8] = {7210, 24940, 7214, 24945, 7219, 24951, 7224, 24957};
+        for (unsigned i = 0; i < 8; ++i)
+            assert(!op_addr_from_text(&dq.mapped[i], "58.220.188.10", dq_ports[i]));
+        assert(tcp_catalog_per_dest_hashed(&dq) == 0);
+
+        fastp2p_client *hc = calloc(1, sizeof(*hc));
+        assert(hc);
+        strcpy(hc->local_ip[OP_FAM_V4], "0.0.0.0");
+        hc->tcp_nat.family[OP_FAM_V4] = hashed;
+        int ti = new_tunnel(hc, "0cadhjae-vmxWgc", 995u, FASTP2P_TRANSPORT_TCP, 1);
+        assert(ti >= 0);
+        tunnel *t = &hc->tunnels[ti];
+        strcpy(t->mode, "tcppunch");
+        t->tcp_v2 = 1;
+        t->family = OP_FAM_V4;
+        t->punch_role = TCP_PUNCH_AUTO;
+        t->peer_tcp_dependent = 1;
+        t->peer_tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+        assert(!op_addr_from_text(&t->peer_addr, "203.0.113.58", 9471));
+        assert(!op_addr_from_text(&t->peer_pool_addrs[0], "203.0.113.58", 0));
+        t->peer_pool_addr_count = 1;
+        t->peer_pool_span_count = 2;
+        t->peer_pool_lo[0] = 24949;
+        t->peer_pool_hi[0] = 24957 + TCP_DUAL_QUEUE_FWD_PAD;
+        t->peer_pool_lo[1] = 9463;
+        t->peer_pool_hi[1] = 9471 + TCP_DUAL_QUEUE_FWD_PAD;
+        t->peer_pool_dir = 1;
+        t->peer_tcp_rate = 68;
+        t->peer_pool_learned_at = mono() - 450 * MS;
+        op_socket lp = socket_bound(0, "0.0.0.0", 0, 1);
+        assert(lp >= 0);
+        t->local_port = socket_port(lp);
+        op_close(lp);
+
+        /* Pass 0: 288 pinned (3 shards x 96 T=0 targets) + 96 sliding + 128 birthday = 512. */
+        tcp_punch_spray(hc, ti);
+        assert(t->spray_plan_pinned_prefix == 288u && t->spray_plan_pinned_shards == 3u &&
+               t->spray_plan_pinned_targets == 96u && t->spray_plan_pool_prefix == 96u);
+        while (t->spray_plan_cursor < t->spray_plan_total)
+            tcp_spray_inject_batch(hc, t, mono());
+        assert(t->spray_local_ports[0] == t->local_port &&
+               t->spray_local_ports[1] != 0 && t->spray_local_ports[1] != t->local_port &&
+               t->spray_local_ports[2] != 0 && t->spray_local_ports[2] != t->local_port);
+
+        /* Pass 1 (10 seconds later): pinned targets STILL hit 24953..25000 & 9467..9514
+         * and ALL 3 shards allocate fresh ephemeral local ports != t->local_port. */
+        t->peer_pool_learned_at = mono() - 10 * NS;
+        tcp_punch_spray(hc, ti);
+        while (t->spray_plan_cursor < t->spray_plan_total)
+            tcp_spray_inject_batch(hc, t, mono());
+        assert(t->spray_local_ports[0] != 0 && t->spray_local_ports[0] != t->local_port);
+        op_addr p_a = {0}, p_b = {0};
+        assert(tcp_pinned_pool_target(t, 8u, &p_a) == 0);  /* slot 4 on span 0 -> tip 24957 */
+        assert(tcp_pinned_pool_target(t, 9u, &p_b) == 0);  /* slot 4 on span 1 -> tip 9471 */
+        assert(op_addr_port(&p_a) == 24957u && op_addr_port(&p_b) == 9471u);
+
+        close_tunnel(hc, ti, NULL);
+        op_buffer_clear(&hc->ws_tx);
+        free(hc);
+    }
 }
 
 int main(void) {
