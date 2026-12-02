@@ -5623,6 +5623,159 @@ static void theil_sen_rate_sample_age_affinity_and_glare_yield(void) {
     }
 }
 
+static void live_blade_subpool_dual_queue_and_compact_pba_opener_dialer(void) {
+    /* 1. Multi-subpool blade IP (223.104.72.209: 18678 -> 44914 in 32s) resets rate to 0
+     *    instead of hallucinating 813/s, while real intra-subpool advance (44914 -> 46604 in 79s)
+     *    tracks 21/s accurately; symmetric blade comb uses tight stride 2. */
+    {
+        tcp_blade tracker[TCP_POOL_ADDR_MAX] = {0};
+        unsigned count = 0;
+        op_addr s0, s1, s2;
+        assert(!op_addr_from_text(&s0, "223.104.72.209", 18678));
+        assert(!op_addr_from_text(&s1, "223.104.72.209", 44914));
+        assert(!op_addr_from_text(&s2, "223.104.72.209", 46604));
+        uint64_t t0 = 100 * NS;
+        tcp_blades_update(tracker, &count, &s0, 1, t0);
+        assert(count == 1 && tracker[0].port == 18678 && tracker[0].rate == 0);
+        tcp_blades_update(tracker, &count, &s1, 1, t0 + 32 * NS);
+        assert(count == 1 && tracker[0].port == 44914 && tracker[0].rate == 0);
+        tcp_blades_update(tracker, &count, &s2, 1, t0 + 111 * NS);
+        assert(count == 1 && tracker[0].port == 46604 && tracker[0].rate >= 20 && tracker[0].rate <= 23);
+
+        tunnel sym = {0};
+        sym.punch_role = TCP_PUNCH_AUTO;
+        sym.peer_tcp_dependent = 1;
+        sym.peer_blade_count = 1;
+        sym.peer_blades[0] = tracker[0];
+        sym.spray_affinity_blade = -1;
+        sym.spray_plan_per_blade = 64;
+        sym.spray_plan_elapsed_s = 0.5;
+        op_addr out0 = {0}, out1 = {0};
+        tcp_spray_blade_target(&sym, 0, &out0);
+        tcp_spray_blade_target(&sym, 1, &out1);
+        assert((unsigned)(op_addr_port(&out1) - op_addr_port(&out0)) == TCP_SYM_BLADE_STRIDE);
+    }
+
+    /* 2. Dual-queue 32768 half-wrap alternation + missing 2nd span synthesis from remote_ports[V4]. */
+    {
+        tunnel hw = {0};
+        assert(!op_addr_from_text(&hw.peer_pool_addrs[0], "58.220.188.10", 0));
+        hw.peer_pool_addr_count = 1;
+        hw.peer_pool_span_count = 1;
+        hw.peer_pool_lo[0] = 32600;
+        hw.peer_pool_hi[0] = 32700 + TCP_DUAL_QUEUE_FWD_PAD; /* tip 32700 */
+        hw.peer_pool_dir = 1;
+        hw.peer_tcp_rate = 100;
+        int saw_above_32768 = 0, saw_half_wrapped_1024 = 0;
+        for (unsigned i = 0; i < 192u; ++i) {
+            op_addr out = {0};
+            assert(tcp_birthday_pool_target(&hw, 0, 1.0, i, 192u, &out) == 0);
+            uint16_t p = op_addr_port(&out);
+            if (p >= 32768u && p < 33200u)
+                saw_above_32768 = 1;
+            if (p >= 1024u && p < 1400u)
+                saw_half_wrapped_1024 = 1;
+        }
+        assert(saw_above_32768 && saw_half_wrapped_1024);
+    }
+
+    /* 3. 128-port PBA [22144..22271] (183.39.98.36) publishes tcpPbaLo/Hi even when step=+1,
+     *    caps own spray budget to 40 sockets (3600 ms hold), DIALER infers/sweeps PBA with
+     *    forward-band focus even when peer_tcp_step=+1, and OPENER defers 150ms into strided
+     *    dual-anchor tcp_punch_predict without wasting 675ms on single-port timeouts. */
+    {
+        fastp2p_client *pba_c = calloc(1, sizeof(*pba_c));
+        fastp2p_client *dq_c = calloc(1, sizeof(*dq_c));
+        assert(pba_c && dq_c);
+        strcpy(pba_c->local_ip[OP_FAM_V4], "0.0.0.0");
+        strcpy(dq_c->local_ip[OP_FAM_V4], "0.0.0.0");
+        pba_c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        dq_c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        pba_c->tcp_cached_pba_lo = 22144;
+        pba_c->tcp_cached_pba_hi = 22271;
+        strcpy(pba_c->tcp_cached_pba_ip, "183.39.98.36");
+
+        int ti_o = new_tunnel(pba_c, "0cadhjae-vmxWgc", 991u, FASTP2P_TRANSPORT_TCP, 1);
+        assert(ti_o >= 0);
+        tunnel *to = &pba_c->tunnels[ti_o];
+        strcpy(to->mode, "tcppunch");
+        to->tcp_v2 = 1;
+        to->family = OP_FAM_V4;
+        strcpy(to->mapped_ip, "183.39.98.36");
+        to->mapped_port = 22153;
+        to->tcp_mapping = FP_TCP_MAP_INCREMENT;
+        to->tcp_step = 1;
+        to->tcp_step_strict = 1;
+        to->tcp_last_port = 22157;
+
+        json_object *offer = json_object_new_object();
+        assert(offer);
+        publish_tcp_mapping(pba_c, to, offer);
+        assert(op_integer(offer, "tcpPbaLo") == 22144);
+        assert(op_integer(offer, "tcpPbaHi") == 22271);
+        assert(tcp_tunnel_spray_cap(pba_c, to) == 40u);
+        assert(tcp_tunnel_spray_hold_ms(pba_c, to) == TCP_COMPACT_PBA_HOLD_MS);
+
+        /* Legacy fallback: even without tcpPbaLo/Hi on wire, peerPbaSize=128 infers [22144..22271]. */
+        json_object *legacy_offer = json_object_new_object();
+        op_ju(legacy_offer, "tcpPunchMap", FP_TCP_MAP_INCREMENT);
+        op_ju(legacy_offer, "tcpPunchLastPort", 22157);
+        op_ju(legacy_offer, "tcpPunchStep", 1);
+        op_ju(legacy_offer, "peerPbaSize", 128);
+        op_ju(legacy_offer, "punchRole", TCP_PUNCH_DIALER);
+        int ti_d = new_tunnel(dq_c, "pba128-mobile", 991u, FASTP2P_TRANSPORT_TCP, 0);
+        assert(ti_d >= 0);
+        tunnel *td = &dq_c->tunnels[ti_d];
+        strcpy(td->mode, "tcppunch");
+        td->tcp_v2 = 1;
+        td->family = OP_FAM_V4;
+        learn_punch_plan(td, legacy_offer);
+        learn_tcp_mapping_client(dq_c, td, legacy_offer);
+        assert(td->peer_tcp_pba_lo == 22144 && td->peer_tcp_pba_hi == 22271);
+        json_object_put(legacy_offer);
+        json_object_put(offer);
+
+        /* OPENER against dual-queue peer (last_port=16549, mapped=29734, step=+7) defers 150ms
+         * straight into strided dual-anchor tcp_punch_predict capped to 40 PBA-safe sockets. */
+        to->punch_role = TCP_PUNCH_OPENER;
+        to->peer_tcp_dependent = 1;
+        to->peer_tcp_mapping = FP_TCP_MAP_INCREMENT;
+        to->peer_tcp_step = 7;
+        to->peer_tcp_last_port = 16549;
+        to->remote_ports[OP_FAM_V4] = 29734;
+        assert(!op_addr_from_text(&to->peer_addr, "203.0.113.58", 29734));
+        op_socket lp = socket_bound(0, "0.0.0.0", 0, 1);
+        assert(lp >= 0);
+        to->local_port = socket_port(lp);
+        op_close(lp);
+
+        start_underlay(pba_c, ti_o);
+        assert(to->spray_deferred == 1 && to->fd < 0 && to->tcp_attempts == 0);
+        tick_tunnel(pba_c, ti_o, to->tcp_retry_at + MS);
+        assert(to->spray_deferred == 0 && to->spray_passes == 1);
+        assert(to->spray_count == 40u);
+
+        uint16_t pred_ports[64];
+        unsigned np = tcp_predict_build_ports(to, pred_ports, 40u);
+        assert(np == 40u);
+        int hit_qa = 0, hit_qb = 0;
+        for (unsigned i = 0; i < np; ++i) {
+            if (pred_ports[i] > 16549u && pred_ports[i] <= 16720u)
+                ++hit_qa;
+            if (pred_ports[i] > 29734u && pred_ports[i] <= 29905u)
+                ++hit_qb;
+        }
+        assert(hit_qa == 20 && hit_qb == 20);
+
+        close_tunnel(pba_c, ti_o, NULL);
+        close_tunnel(dq_c, ti_d, NULL);
+        op_buffer_clear(&pba_c->ws_tx);
+        op_buffer_clear(&dq_c->ws_tx);
+        free(pba_c);
+        free(dq_c);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -5895,5 +6048,6 @@ int main(void) {
     udp_cross_stepped_multipass_and_wraparound();
     tcp_generalized_step_cross_and_spray_low_ttl();
     theil_sen_rate_sample_age_affinity_and_glare_yield();
+    live_blade_subpool_dual_queue_and_compact_pba_opener_dialer();
     return 0;
 }
