@@ -7511,6 +7511,248 @@ static void unaligned_128_pba_dual_tip_and_subpool_dir_lockstep(void) {
     free(win);
 }
 
+static void compact_udp_pba_multiseq_crossing_and_false_pba_guard(void) {
+    fastp2p_client *phone = calloc(1, sizeof(*phone));
+    fastp2p_client *srv = calloc(1, sizeof(*srv));
+    assert(phone && srv);
+    probe_fds_closed(phone);
+    probe_fds_closed(srv);
+    strcpy(phone->local_ip[OP_FAM_V4], "0.0.0.0");
+    strcpy(srv->local_ip[OP_FAM_V4], "0.0.0.0");
+    strcpy(phone->node, "xiaomi14umao");
+    strcpy(srv->node, "ecouldpc");
+    phone->node_id = op_node_id(phone->node);
+    srv->node_id = op_node_id(srv->node);
+
+    uint64_t t0 = mono();
+    phone->started_mono = t0 - 180 * NS;
+    srv->started_mono = t0 - 1200 * NS;
+
+    /* 1. Multi-queue sequential server (58.220.188.10) across 7486..58384 must NEVER
+     * hallucinate a UDP PBA block even when mapped_port wraps near startup ports,
+     * and must preserve udp_dq_half == 2 when observing ports >= 33000. */
+    srv->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+    srv->nat[OP_FAM_V4].port = 16435;
+    srv->nat[OP_FAM_V4].second = 16436;
+    srv->nat[OP_FAM_V4].port2 = 16437;
+    srv->udp_multi_pool_seq = 1;
+    srv->udp_dq_half = 2;
+    strcpy(srv->udp_dq_ip, "58.220.188.10");
+    static const uint16_t srv_qs[4] = {7487, 32033, 33838, 58384};
+    for (unsigned q = 0; q < 4u; ++q) {
+        srv->udp_dq_port[q] = srv_qs[q];
+        srv->udp_dq_at[q] = t0;
+    }
+    srv->udp_dq_rate = 18u;
+    for (unsigned w = 0; w < 8u; ++w) {
+        uint16_t wp = (uint16_t)(srv_qs[w & 3u] - (w / 4u));
+        assert(!op_addr_from_text(&srv->udp_pool_witness_mapped[w], "58.220.188.10", wp));
+    }
+    srv->udp_pool_witness_count = 8u;
+
+    /* 2. Phone (14.150.3.35) has a 256-port PBA [35584..35839] with 2 half-block pointers
+     * (35585..35588 and 35714..35718) and prior fail streak = 2: must detect [35584..35839],
+     * publish both udpPbaTip1/Tip2, and NOT escalate to udpDestHashed! */
+    phone->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+    phone->udp_easy_fail_streak = 2u;
+    static const uint16_t ph_wports[10] = {
+        35585, 35714, 35586, 35715, 35587, 35716, 35588, 35717, 35584, 35718
+    };
+    for (unsigned w = 0; w < 10u; ++w)
+        assert(!op_addr_from_text(&phone->udp_pool_witness_mapped[w], "14.150.3.35", ph_wports[w]));
+    phone->udp_pool_witness_count = 10u;
+
+    int tp_i = new_tunnel(phone, "ecouldpc", 9101u, FASTP2P_TRANSPORT_QUIC, 1);
+    int ts_i = new_tunnel(srv, "xiaomi14umao", 9101u, FASTP2P_TRANSPORT_QUIC, 0);
+    assert(tp_i >= 0 && ts_i >= 0);
+    tunnel *tp = &phone->tunnels[tp_i];
+    tunnel *ts = &srv->tunnels[ts_i];
+    strcpy(tp->mode, "udppunch");
+    strcpy(ts->mode, "udppunch");
+    tp->family = ts->family = OP_FAM_V4;
+    tp->fd = socket_bound(1, "0.0.0.0", 0, 0);
+    ts->fd = socket_bound(1, "0.0.0.0", 0, 0);
+    assert(tp->fd >= 0 && ts->fd >= 0);
+
+    tp->mapped_port = tp->mapped_ports[OP_FAM_V4] = 35589;
+    strcpy(tp->mapped_ip, "14.150.3.35");
+    strcpy(tp->mapped_text[OP_FAM_V4], "14.150.3.35");
+    tp->probes[OP_FAM_V4].udp_ports[0] = 35589;
+    tp->probes[OP_FAM_V4].udp_ports[1] = 35590;
+    tp->probes[OP_FAM_V4].last_rx = t0;
+
+    ts->mapped_port = ts->mapped_ports[OP_FAM_V4] = 33840;
+    strcpy(ts->mapped_ip, "58.220.188.10");
+    strcpy(ts->mapped_text[OP_FAM_V4], "58.220.188.10");
+    ts->probes[OP_FAM_V4].udp_ports[0] = 33840;
+    ts->probes[OP_FAM_V4].udp_ports[1] = 33841;
+    ts->probes[OP_FAM_V4].udp_ports[2] = 58385;
+    ts->probes[OP_FAM_V4].udp_ports[3] = 58386;
+    ts->probes[OP_FAM_V4].last_rx = t0;
+
+    json_object *j_ph = json_object_new_object();
+    json_object *j_sv = json_object_new_object();
+    op_ju(j_ph, "coneNatPort", tp->mapped_port);
+    op_ju(j_sv, "coneNatPort", ts->mapped_port);
+    tp->udp_punch_kind = announce_sym_window(phone, tp, j_ph, OP_FAM_V4);
+    ts->udp_punch_kind = announce_sym_window(srv, ts, j_sv, OP_FAM_V4);
+
+    assert(srv->udp_dq_half == 2);
+    assert(ts->own_sym_dual_seq == 1);
+    assert(ts->udp_own_pba_lo == 0 && ts->udp_own_pba_hi == 0);
+    assert(op_integer(j_sv, "udpPbaLo") == 0);
+    assert(op_integer(j_sv, "symDualSeq") == 1);
+
+    assert(tp->udp_own_pba_lo == 35584 && tp->udp_own_pba_hi == 35839);
+    assert(tp->udp_own_pba_tip1 == 35590 && tp->udp_own_pba_tip2 == 35718);
+    assert(tp->own_sym_dual_seq == 0);
+    assert(op_integer(j_ph, "udpDestHashed") == 0);
+    assert(op_integer(j_ph, "udpPbaTip1") == 35590 && op_integer(j_ph, "udpPbaTip2") == 35718);
+
+    assert(!tunnel_learn_peer(tp, "58.220.188.10", ts->mapped_port));
+    assert(!tunnel_learn_peer(ts, "14.150.3.35", tp->mapped_port));
+    /* Point actual socket sendto at local discard port so tick_udp_punch exercises real send path. */
+    assert(!op_addr_from_text(&tp->peer_addr, "203.0.113.58", ts->mapped_port));
+    assert(!op_addr_from_text(&ts->peer_addr, "203.0.113.14", tp->mapped_port));
+    tp->udp_punch_order = ts->udp_punch_order = 1;
+    learn_sym_window_client(phone, tp, j_sv);
+    learn_sym_window_client(srv, ts, j_ph);
+    assert(ts->peer_udp_pba_lo == 35584 && ts->peer_udp_pba_hi == 35839);
+    assert(ts->peer_udp_pba_tip1 == 35590 && ts->peer_udp_pba_tip2 == 35718);
+    assert(!udp_both_pba_birthday(tp) && !udp_both_pba_birthday(ts));
+
+    tp->udp_punch_role = ordered_udp_role(phone, tp);
+    ts->udp_punch_role = ordered_udp_role(srv, ts);
+    assert(tp->udp_punch_role == UDP_PUNCH_RECEIVE);
+    assert(ts->udp_punch_role == UDP_PUNCH_SEND);
+
+    /* 3. Verify 0 candidate sockets on PBA phone, <= 40 PBA ports in Rotation 0,
+     * and 0 additional PBA ports on keepalive sub-passes 1..4! */
+    tp->state = ts->state = T_PUNCH;
+    tp->punch_started = ts->punch_started = t0;
+    phone->udp_prev_self_pkts = 0;
+    for (unsigned sub = 0; sub < UDP_PBA_MULTISEQ_SUBPASSES; ++sub) {
+        uint64_t step_t = t0 + sub * UDP_PBA_MULTISEQ_SUB_GAP;
+        tp->punch_next = sub == 0 ? 0 : step_t;
+        tp->sym_spray_at = step_t;
+        tick_udp_punch(phone, tp_i, step_t);
+        assert(tp->udp_candidate_count == 0u);
+        assert(phone->udp_prev_self_pkts == 40u);
+    }
+    /* Sender starts immediately without waiting for udp_punch_ready! */
+    ts->udp_punch_ready = 0;
+    tick_udp_punch(srv, ts_i, t0);
+    assert(ts->sym_sprayed == 1);
+    assert(ts->udp_candidate_count >= 60u && ts->udp_candidate_count <= 130u);
+
+    /* 4. Exhaustive 5-tuple (m, w) collision check across BOTH PBA half-block tips
+     * (tip1=35590 and tip2=35718), BOTH server cards (Card 0 < 32768 and Card 1 >= 32768),
+     * and ALL 7 drift phases (-9 .. +9 ports around predicted rshift)! */
+    uint16_t sorted_qs[4];
+    unsigned qn = udp_collect_sorted_seq_queues(tp->peer_udp_seq_q, tp->peer_udp_seq_q_count,
+                                                tp->sym_base, tp->sym_seq_alt, sorted_qs);
+    assert(qn == 4u);
+    unsigned slots_per_q = 0, band_stride = 0, steps_per_q = 0;
+    udp_pba_multiseq_plan(qn, 256u, 0, &slots_per_q, &band_stride, &steps_per_q);
+    assert(slots_per_q == 10u && band_stride == 72u && steps_per_q == 304u);
+    unsigned eff_card_q = udp_seq_active_card_queues(sorted_qs, qn);
+    assert(eff_card_q == 2u);
+    unsigned tx_pkts = steps_per_q * eff_card_q;
+    unsigned socks_per_q = (steps_per_q + 4u) / 5u;
+    unsigned sim_socks = socks_per_q * eff_card_q;
+
+    /* Verify all packets per socket on multiseq_pba_tx have strictly distinct (sock, dst_p) 5-tuples! */
+    uint16_t sock_seen[128][5] = {{0}};
+    unsigned sock_cnt[128] = {0};
+    for (unsigned k = 0; k < tx_pkts; ++k) {
+        unsigned q_lane = k % eff_card_q;
+        unsigned q_step = k / eff_card_q;
+        unsigned s_idx = q_lane * socks_per_q + (q_step / 5u);
+        assert(s_idx < sim_socks && s_idx < 128u);
+        unsigned band_qi = q_step < 80u ? 0u : (1u + (q_step - 80u) / 72u);
+        if (band_qi >= qn) band_qi = qn - 1u;
+        int use_tip2 = (band_qi & 1u) != 0u;
+        uint16_t btip = use_tip2 ? 35718u : 35590u;
+        unsigned saw = (q_step * 5u) % 7u;
+        uint16_t dp = udp_pba_tip_advance(35584u, 35839u, btip, 1,
+                                          band_qi * slots_per_q + 2u + saw);
+        assert(dp >= 35584u && dp <= 35839u);
+        for (unsigned z = 0; z < sock_cnt[s_idx]; ++z)
+            assert(sock_seen[s_idx][z] != dp);
+        assert(sock_cnt[s_idx] < 5u);
+        sock_seen[s_idx][sock_cnt[s_idx]++] = dp;
+    }
+
+    for (int active_card = 0; active_card < 2; ++active_card) {
+        for (int which_pba_tip = 0; which_pba_tip < 2; ++which_pba_tip) {
+            uint16_t rx_tip = which_pba_tip ? 35718u : 35590u;
+            for (int drift_err = -20; drift_err <= 20; ++drift_err) {
+                uint16_t rx_w[40], rx_m[40];
+                unsigned rn = 0;
+                for (unsigned qi = 0; qi < qn; ++qi) {
+                    for (unsigned s = 0; s < slots_per_q; ++s) {
+                        rx_w[rn] = tcp_dq_project_port(sorted_qs[qi], (int32_t)(qi * band_stride + 34u + s), 2);
+                        rx_m[rn] = udp_pba_tip_advance(35584u, 35839u, rx_tip, 1, 1u + rn);
+                        ++rn;
+                    }
+                }
+                uint16_t card_q0 = sorted_qs[active_card * 2];
+                uint16_t card_q1 = sorted_qs[active_card * 2 + 1];
+                int hit_5tuple = 0;
+                for (unsigned k = 0; k < tx_pkts; ++k) {
+                    unsigned q_step = k / 2u;
+                    unsigned band_qi = q_step < 80u ? 0u : (1u + (q_step - 80u) / 72u);
+                    if (band_qi >= qn) band_qi = qn - 1u;
+                    int use_tip2 = (band_qi & 1u) != 0u;
+                    uint16_t btip = use_tip2 ? 35718u : 35590u;
+                    unsigned saw = (q_step * 5u) % 7u;
+                    uint16_t tx_dst = udp_pba_tip_advance(35584u, 35839u, btip, 1,
+                                                          band_qi * slots_per_q + 2u + saw);
+                    uint16_t tx_src = tcp_dq_project_port((k & 1u) ? card_q1 : card_q0,
+                                                          drift_err + 1 + (int32_t)q_step, 2);
+                    for (unsigned r = 0; r < rn; ++r) {
+                        if (rx_w[r] == tx_src && rx_m[r] == tx_dst)
+                            hit_5tuple = 1;
+                    }
+                }
+                assert(hit_5tuple == 1);
+            }
+        }
+    }
+
+    /* 5. Compact PBA fallback against non-MultiSeq pure Hard-Sym caps sockets <= 31 (never 255). */
+    int tf_i = new_tunnel(phone, "hard-sym-peer", 9102u, FASTP2P_TRANSPORT_QUIC, 0);
+    assert(tf_i >= 0);
+    tunnel *tf = &phone->tunnels[tf_i];
+    strcpy(tf->mode, "udppunch");
+    tf->family = OP_FAM_V4;
+    tf->fd = socket_bound(1, "127.0.0.1", 0, 0);
+    assert(tf->fd >= 0);
+    assert(!op_addr_from_text(&tf->peer_addr, "203.0.113.99", 41000));
+    tf->state = T_PUNCH;
+    tf->udp_punch_role = UDP_PUNCH_RECEIVE;
+    tf->udp_punch_kind = 2;
+    tf->udp_peer_kind = 2;
+    tf->sym_split = 1;
+    tf->sym_base = 41000;
+    tf->sym_count = 128;
+    tf->udp_own_pba_lo = 35584;
+    tf->udp_own_pba_hi = 35839;
+    tf->punch_started = t0;
+    tick_udp_punch(phone, tf_i, t0);
+    assert(tf->udp_candidate_count == 31u);
+
+    json_object_put(j_ph);
+    json_object_put(j_sv);
+    close_tunnel(phone, tp_i, NULL);
+    close_tunnel(phone, tf_i, NULL);
+    close_tunnel(srv, ts_i, NULL);
+    op_buffer_clear(&phone->ws_tx);
+    op_buffer_clear(&srv->ws_tx);
+    free(phone);
+    free(srv);
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -7791,5 +8033,6 @@ int main(void) {
     half_range_multiseq_vs_dest_hashed_and_tcp_isolation();
     full_range_4subpool_multiseq_and_decimal_pba_lockstep();
     unaligned_128_pba_dual_tip_and_subpool_dir_lockstep();
+    compact_udp_pba_multiseq_crossing_and_false_pba_guard();
     return 0;
 }
