@@ -6673,6 +6673,195 @@ static void cone_role_sync_4engine_adm_and_ipv6_fast_skip(void) {
     }
 }
 
+static void dest_hashed_udp_pool_and_dyadic_comb(void) {
+    /* 1. Multi-STUN single-IP destination-hashed CGNAT detection (live 111.55.209.206 profile:
+     * 4 disjoint PBA port pools from 1 UDP socket: 24142, 27235..27237, 45934..45937, 58703..58709). */
+    {
+        fastp2p_client *phone = calloc(1, sizeof(*phone));
+        fastp2p_client *srv = calloc(1, sizeof(*srv));
+        assert(phone && srv);
+        probe_fds_closed(phone);
+        probe_fds_closed(srv);
+        phone->callback = capture_event;
+        phone->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        assert(!op_addr_from_text(&phone->nat[OP_FAM_V4].observed, "111.55.209.206", 14703));
+        srv->nat[OP_FAM_V4].type = NAT_CONE;
+
+        static const uint16_t witness_ports[10] = {
+            24142, 27235, 27236, 27237, 45934, 45935, 45936, 58703, 58704, 58705
+        };
+        phone->udp_pool_probe_fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(phone->udp_pool_probe_fd >= 0);
+        phone->udp_pool_probe_active = 1;
+        phone->udp_pool_probe_count = 10;
+        phone->udp_pool_probe_deadline = mono();
+        for (unsigned i = 0; i < 10; ++i) {
+            char wip[32];
+            snprintf(wip, sizeof(wip), "52.24.174.%u", 10u + i);
+            assert(!op_addr_from_text(&phone->udp_pool_probe_targets[i], wip, 3478));
+            assert(!op_addr_from_text(&phone->udp_pool_probe_mapped[i], "111.55.209.206", witness_ports[i]));
+            phone->udp_pool_probe_done[i] = 1;
+        }
+        captured[0] = 0;
+        udp_pool_probe_tick(phone, mono());
+        assert(phone->udp_dest_hashed == 1 && phone->udp_easy_escalated == 1);
+        assert(phone->udp_dq_port[0] == 0);
+        assert(strstr(captured, "destination-hashed across 4 port pools") != NULL);
+
+        int tp = new_tunnel(phone, "nettestserver", 3101u, FASTP2P_TRANSPORT_QUIC, 1);
+        int ts = new_tunnel(srv, "xiaomi14umao", 3101u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(tp >= 0 && ts >= 0);
+        tunnel *t_p = &phone->tunnels[tp];
+        tunnel *t_s = &srv->tunnels[ts];
+        strcpy(t_p->mode, "udppunch");
+        strcpy(t_s->mode, "udppunch");
+        t_p->family = t_s->family = OP_FAM_V4;
+        t_p->mapped_port = t_p->mapped_ports[OP_FAM_V4] = 14703;
+        strcpy(t_p->mapped_ip, "111.55.209.206");
+        strcpy(t_p->mapped_text[OP_FAM_V4], "111.55.209.206");
+        t_p->probes[OP_FAM_V4].udp_ports[0] = 14703;
+        t_p->probes[OP_FAM_V4].udp_ports[1] = 18967;
+        t_p->probes[OP_FAM_V4].udp_ports[2] = 14704;
+        t_p->probes[OP_FAM_V4].udp_ports[3] = 18968;
+        t_s->mapped_port = t_s->mapped_ports[OP_FAM_V4] = 56214;
+        strcpy(t_s->mapped_ip, "113.220.112.171");
+        strcpy(t_s->mapped_text[OP_FAM_V4], "113.220.112.171");
+
+        json_object *req = json_object_new_object();
+        op_ju(req, "coneNatPort", 14703);
+        t_p->udp_punch_kind = announce_sym_window(phone, t_p, req, OP_FAM_V4);
+        assert(t_p->udp_punch_kind == 2);
+        assert(t_p->own_sym_alt_base == 0 && t_p->own_sym_dual_seq == 0);
+        assert(op_integer(req, "udpDestHashed") == 1);
+        assert(op_integer(req, "symAltBase") == 0 && op_integer(req, "symDualSeq") == 0);
+        assert(op_integer(req, "udpPbaLo") == 0);
+
+        t_p->udp_punch_order = 1;
+        t_p->udp_peer_cone = 1;
+        assert(!tunnel_learn_peer(t_p, "113.220.112.171", 56214));
+
+        t_s->udp_punch_order = 1;
+        assert(!tunnel_learn_peer(t_s, "111.55.209.206", 14703));
+        learn_sym_window_client(srv, t_s, req);
+        assert(t_s->peer_udp_dest_hashed == 1 && t_s->udp_peer_kind == 2);
+        assert(ordered_udp_role(phone, t_p) == UDP_PUNCH_RECEIVE);
+        assert(ordered_udp_role(srv, t_s) == UDP_PUNCH_SEND);
+        json_object_put(req);
+
+        nat_remeasure(phone);
+        assert(phone->udp_dest_hashed == 0);
+        close_tunnel(phone, tp, NULL);
+        close_tunnel(srv, ts, NULL);
+        op_buffer_clear(&phone->ws_tx);
+        op_buffer_clear(&srv->ws_tx);
+        free(phone);
+        free(srv);
+    }
+
+    /* 2. Fallback escalation bug regression: Hard-Sym with own_sym_alt_base/own_sym_dual_seq
+     * (kind == 2) timing out in T_PUNCH must increment udp_easy_fail_streak and escalate Round 2. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        probe_fds_closed(c);
+        c->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        int ti = new_tunnel(c, "cone-peer", 3102u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        strcpy(t->mode, "udppunch");
+        t->family = OP_FAM_V4;
+        t->state = T_PUNCH;
+        t->udp_punch_kind = 2;
+        t->own_sym_alt_base = 18967;
+        t->own_sym_dual_seq = 1;
+        close_tunnel(c, ti, "tunnel establishment timed out");
+        assert(c->udp_easy_fail_streak == 1u);
+        assert(udp_easy_should_escalate(c) == 1);
+
+        int ti2 = new_tunnel(c, "cone-peer", 3103u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(ti2 >= 0);
+        tunnel *t2 = &c->tunnels[ti2];
+        strcpy(t2->mode, "udppunch");
+        t2->family = OP_FAM_V4;
+        t2->mapped_port = t2->mapped_ports[OP_FAM_V4] = 14711;
+        strcpy(t2->mapped_ip, "111.55.209.206");
+        strcpy(t2->mapped_text[OP_FAM_V4], "111.55.209.206");
+        t2->probes[OP_FAM_V4].udp_ports[0] = 14711;
+        t2->probes[OP_FAM_V4].udp_ports[1] = 18969;
+        json_object *j2 = json_object_new_object();
+        assert(announce_sym_window(c, t2, j2, OP_FAM_V4) == 2);
+        assert(t2->own_sym_alt_base == 0 && t2->own_sym_dual_seq == 0);
+        assert(op_integer(j2, "udpDestHashed") == 1);
+        t2->udp_punch_kind = 2;
+        t2->udp_peer_cone = 1;
+        assert(!tunnel_learn_peer(t2, "113.220.112.171", 56214));
+        assert(ordered_udp_role(c, t2) == UDP_PUNCH_RECEIVE);
+        json_object_put(j2);
+        close_tunnel(c, ti2, NULL);
+        op_buffer_clear(&c->ws_tx);
+        free(c);
+    }
+
+    /* 3. Exhaustive mathematical & Pigeonhole verification of udp_dyadic_comb_port(). */
+    {
+        uint8_t *s504 = calloc(65536, 1);
+        uint8_t *s1008 = calloc(65536, 1);
+        uint8_t *s2016 = calloc(65536, 1);
+        uint8_t *s_two_rounds = calloc(65536, 1);
+        assert(s504 && s1008 && s2016 && s_two_rounds);
+
+        tunnel td = {0};
+        td.punch_seed = 0xa53c9e77u;
+        td.punch_round = 0;
+        for (unsigned idx = 0; idx < UDP_DYADIC_COMB_TOTAL; ++idx) {
+            uint16_t p = udp_dyadic_comb_port(&td, idx);
+            assert(p >= 1024u);
+            assert(!s2016[p]);
+            s2016[p] = 1;
+            s_two_rounds[p] = 1;
+            if (idx < 504u)
+                s504[p] = 1;
+            if (idx < 1008u)
+                s1008[p] = 1;
+        }
+        td.punch_round = 1;
+        for (unsigned idx = 0; idx < UDP_DYADIC_COMB_TOTAL; ++idx) {
+            uint16_t p = udp_dyadic_comb_port(&td, idx);
+            assert(p >= 1024u);
+            s_two_rounds[p] = 1;
+        }
+
+        for (unsigned b = 1024u; b + 127u <= 65535u; ++b) {
+            int hit = 0;
+            for (unsigned k = 0; k < 128u; ++k)
+                if (s504[b + k]) { hit = 1; break; }
+            assert(hit);
+        }
+        for (unsigned b = 1024u; b + 63u <= 65535u; ++b) {
+            int hit = 0;
+            for (unsigned k = 0; k < 64u; ++k)
+                if (s1008[b + k]) { hit = 1; break; }
+            assert(hit);
+        }
+        for (unsigned b = 1024u; b + 31u <= 65535u; ++b) {
+            int hit = 0;
+            for (unsigned k = 0; k < 32u; ++k)
+                if (s2016[b + k]) { hit = 1; break; }
+            assert(hit);
+        }
+        for (unsigned b = 1024u; b + 15u <= 65535u; ++b) {
+            int hit = 0;
+            for (unsigned k = 0; k < 16u; ++k)
+                if (s_two_rounds[b + k]) { hit = 1; break; }
+            assert(hit);
+        }
+        free(s504);
+        free(s1008);
+        free(s2016);
+        free(s_two_rounds);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -6949,5 +7138,6 @@ int main(void) {
     same_public_ip_multi_nic_and_cross_subnet_lan_direct();
     dual_queue_udp_cross_sweep_and_tcp_pinned_long_hold();
     cone_role_sync_4engine_adm_and_ipv6_fast_skip();
+    dest_hashed_udp_pool_and_dyadic_comb();
     return 0;
 }
