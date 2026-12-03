@@ -7753,6 +7753,297 @@ static void compact_udp_pba_multiseq_crossing_and_false_pba_guard(void) {
     free(srv);
 }
 
+static void split_eim_udp_multiseq_and_tcp_syn_recv_preservation(void) {
+    fastp2p_client *phone = calloc(1, sizeof(*phone));
+    fastp2p_client *srv = calloc(1, sizeof(*srv));
+    assert(phone && srv);
+    probe_fds_closed(phone);
+    probe_fds_closed(srv);
+    strcpy(phone->local_ip[OP_FAM_V4], "0.0.0.0");
+    strcpy(srv->local_ip[OP_FAM_V4], "0.0.0.0");
+    strcpy(phone->node, "xiaomi14umao");
+    strcpy(srv->node, "ecouldpc");
+    phone->node_id = op_node_id(phone->node);
+    srv->node_id = op_node_id(srv->node);
+
+    uint64_t t0 = mono();
+    phone->started_mono = t0 - 30 * NS;
+    srv->started_mono = t0 - 600 * NS;
+
+    /* 1. Early per-tunnel Split-EIM detection BEFORE udp_pool_probe_tick finishes:
+     * Gateway UDP probes [42445, 28432, 42445, 28432] with local_port == 42445 must
+     * classify as Split-EIM (NOT symDualSeq!), publishing exact static ports [42445, 28432]. */
+    phone->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+    assert(!op_addr_from_text(&phone->nat[OP_FAM_V4].observed, "223.104.85.18", 46519));
+    {
+        int te_i = new_tunnel(phone, "ecouldpc", 9200u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(te_i >= 0);
+        tunnel *te = &phone->tunnels[te_i];
+        strcpy(te->mode, "udppunch");
+        te->family = OP_FAM_V4;
+        te->mapped_port = te->mapped_ports[OP_FAM_V4] = 42445;
+        strcpy(te->mapped_ip, "223.104.85.18");
+        strcpy(te->mapped_text[OP_FAM_V4], "223.104.85.18");
+        te->probes[OP_FAM_V4].local_port = 42445;
+        te->probes[OP_FAM_V4].udp_ports[0] = 42445;
+        te->probes[OP_FAM_V4].udp_ports[1] = 28432;
+        te->probes[OP_FAM_V4].udp_ports[2] = 42445;
+        te->probes[OP_FAM_V4].udp_ports[3] = 28432;
+        for (int i = 0; i < 4; ++i)
+            te->probes[OP_FAM_V4].udp_ips[i] = 0xdf685512u;
+        te->probes[OP_FAM_V4].last_rx = t0;
+        assert(udp_probe_is_split_eim(phone, &te->probes[OP_FAM_V4]) == 1);
+
+        json_object *je = json_object_new_object();
+        assert(announce_sym_window(phone, te, je, OP_FAM_V4) == 2);
+        assert(te->own_udp_split_eim == 1);
+        assert(te->own_sym_dual_seq == 0);
+        assert(op_integer(je, "udpSplitEim") == 1);
+        assert(op_integer(je, "symAltBase") == 28432);
+        assert(op_integer(je, "symDualSeq") == 0);
+        assert(op_integer(je, "symRate") == 0);
+        assert(op_integer(je, "udpPbaLo") == 0);
+        json_object_put(je);
+        close_tunnel(phone, te_i, NULL);
+    }
+
+    /* 2. China Mobile 223.104.85.18 STUN witness pattern (10x 46519 + 5x 21383):
+     * udp_pool_probe_tick must set udp_split_eim == 1, udp_split_eim_pools == 2,
+     * and NEVER misclassify as udp_multi_pool_seq or udp_dest_hashed! */
+    phone->udp_pool_probe_fd = socket_bound(1, "127.0.0.1", 0, 0);
+    assert(phone->udp_pool_probe_fd >= 0);
+    phone->udp_pool_probe_active = 1;
+    phone->udp_pool_probe_count = 15u;
+    phone->udp_pool_probe_deadline = t0;
+    for (unsigned w = 0; w < 15u; ++w) {
+        char wip[32];
+        snprintf(wip, sizeof(wip), "198.51.100.%u", 10u + w);
+        uint16_t mp = (w < 10u) ? 46519u : 21383u;
+        assert(!op_addr_from_text(&phone->udp_pool_probe_targets[w], wip, 3478));
+        assert(!op_addr_from_text(&phone->udp_pool_probe_mapped[w], "223.104.85.18", mp));
+        phone->udp_pool_probe_done[w] = 1;
+    }
+    udp_pool_probe_tick(phone, t0 + 1);
+    assert(phone->udp_split_eim == 1);
+    assert(phone->udp_split_eim_pools == 2u);
+    assert(phone->udp_multi_pool_seq == 0);
+    assert(phone->udp_multi_pool_half_seq == 0);
+    assert(phone->udp_dest_hashed == 0);
+
+    /* Non-false-positive check: true 2-queue stepping CGNAT (step +1/+2 within clusters)
+     * must classify as udp_multi_pool_seq == 1 and udp_split_eim == 0! */
+    {
+        fastp2p_client *seq2 = calloc(1, sizeof(*seq2));
+        assert(seq2);
+        probe_fds_closed(seq2);
+        seq2->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        assert(!op_addr_from_text(&seq2->nat[OP_FAM_V4].observed, "58.220.188.10", 14200));
+        seq2->udp_pool_probe_fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(seq2->udp_pool_probe_fd >= 0);
+        seq2->udp_pool_probe_active = 1;
+        seq2->udp_pool_probe_count = 8u;
+        seq2->udp_pool_probe_deadline = t0;
+        static const uint16_t q2_ports[8] = {14201, 14202, 14204, 14206, 48300, 48301, 48303, 48305};
+        for (unsigned w = 0; w < 8u; ++w) {
+            char wip[32];
+            snprintf(wip, sizeof(wip), "198.51.100.%u", 40u + w);
+            assert(!op_addr_from_text(&seq2->udp_pool_probe_targets[w], wip, 3478));
+            assert(!op_addr_from_text(&seq2->udp_pool_probe_mapped[w], "58.220.188.10", q2_ports[w]));
+            seq2->udp_pool_probe_done[w] = 1;
+        }
+        udp_pool_probe_tick(seq2, t0 + 1);
+        assert(seq2->udp_split_eim == 0);
+        assert(seq2->udp_multi_pool_seq == 1);
+        op_buffer_clear(&seq2->ws_tx);
+        free(seq2);
+    }
+
+    /* 3. Live Split-EIM (223.104.85.18) <-> 4-queue sequential CGNAT (58.220.188.10, rate=270/s):
+     * Verify role split (SEND on Split-EIM, RECEIVE on ecouldpc), 0 dual_cross_seq hijack,
+     * 32 candidate sockets on ecouldpc sending to BOTH static ports (66 5-tuples, self_pkts=66
+     * invariant across passes 0..5), and 100% 4-tuple collision under 3-tuple & 5-tuple ECMP! */
+    srv->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+    srv->udp_multi_pool_seq = 1;
+    srv->udp_dq_half = 2;
+    strcpy(srv->udp_dq_ip, "58.220.188.10");
+    static const uint16_t eqs[4] = {14200, 29400, 38100, 52700};
+    for (unsigned q = 0; q < 4u; ++q) {
+        srv->udp_dq_port[q] = eqs[q];
+        srv->udp_dq_at[q] = t0 - 200 * MS;
+    }
+    srv->udp_dq_rate = 270u;
+
+    int tp_i = new_tunnel(phone, "ecouldpc", 9201u, FASTP2P_TRANSPORT_QUIC, 1);
+    int ts_i = new_tunnel(srv, "xiaomi14umao", 9201u, FASTP2P_TRANSPORT_QUIC, 0);
+    assert(tp_i >= 0 && ts_i >= 0);
+    tunnel *tp = &phone->tunnels[tp_i];
+    tunnel *ts = &srv->tunnels[ts_i];
+    strcpy(tp->mode, "udppunch");
+    strcpy(ts->mode, "udppunch");
+    tp->family = ts->family = OP_FAM_V4;
+    tp->fd = socket_bound(1, "0.0.0.0", 0, 0);
+    ts->fd = socket_bound(1, "0.0.0.0", 0, 0);
+    assert(tp->fd >= 0 && ts->fd >= 0);
+
+    tp->mapped_port = tp->mapped_ports[OP_FAM_V4] = 42445;
+    strcpy(tp->mapped_ip, "223.104.85.18");
+    strcpy(tp->mapped_text[OP_FAM_V4], "223.104.85.18");
+    tp->probes[OP_FAM_V4].local_port = 42445;
+    tp->probes[OP_FAM_V4].udp_ports[0] = 42445;
+    tp->probes[OP_FAM_V4].udp_ports[1] = 28432;
+    tp->probes[OP_FAM_V4].udp_ports[2] = 42445;
+    tp->probes[OP_FAM_V4].udp_ports[3] = 28432;
+    tp->probes[OP_FAM_V4].last_rx = t0;
+
+    ts->mapped_port = ts->mapped_ports[OP_FAM_V4] = 14255;
+    strcpy(ts->mapped_ip, "58.220.188.10");
+    strcpy(ts->mapped_text[OP_FAM_V4], "58.220.188.10");
+    ts->probes[OP_FAM_V4].udp_ports[0] = 14255;
+    ts->probes[OP_FAM_V4].udp_ports[1] = 14256;
+    ts->probes[OP_FAM_V4].udp_ports[2] = 38155;
+    ts->probes[OP_FAM_V4].udp_ports[3] = 38156;
+    ts->probes[OP_FAM_V4].last_rx = t0;
+
+    json_object *j_ph = json_object_new_object();
+    json_object *j_sv = json_object_new_object();
+    op_ju(j_ph, "coneNatPort", tp->mapped_port);
+    op_ju(j_sv, "coneNatPort", ts->mapped_port);
+    tp->udp_punch_kind = announce_sym_window(phone, tp, j_ph, OP_FAM_V4);
+    ts->udp_punch_kind = announce_sym_window(srv, ts, j_sv, OP_FAM_V4);
+
+    assert(!tunnel_learn_peer(tp, "58.220.188.10", ts->mapped_port));
+    assert(!tunnel_learn_peer(ts, "223.104.85.18", tp->mapped_port));
+    uint16_t sink_p = socket_port(ts->fd), sink_s = socket_port(tp->fd);
+    assert(!op_addr_from_text(&tp->peer_addr, "127.0.0.1", sink_p));
+    assert(!op_addr_from_text(&ts->peer_addr, "127.0.0.1", sink_s));
+    /* Keep non-local peer IP during tick_udp_punch so !peer_is_local(&peer) exercises public path: */
+    assert(!op_addr_from_text(&tp->peer_addr, "203.0.113.58", ts->mapped_port));
+    assert(!op_addr_from_text(&ts->peer_addr, "203.0.113.22", tp->mapped_port));
+    tp->udp_punch_order = ts->udp_punch_order = 1;
+    learn_sym_window_client(phone, tp, j_sv);
+    learn_sym_window_client(srv, ts, j_ph);
+
+    assert(ts->peer_udp_split_eim == 1);
+    assert(ts->peer_udp_split_eim_count == 2u);
+    assert(ts->peer_udp_split_eim_ports[0] == 42445u && ts->peer_udp_split_eim_ports[1] == 28432u);
+    assert(udp_dual_seq_eligible(phone, tp) == 0);
+    assert(udp_dual_seq_eligible(srv, ts) == 0);
+
+    tp->udp_punch_role = ordered_udp_role(phone, tp);
+    ts->udp_punch_role = ordered_udp_role(srv, ts);
+    assert(tp->udp_punch_role == UDP_PUNCH_SEND);
+    assert(ts->udp_punch_role == UDP_PUNCH_RECEIVE);
+
+    tp->state = ts->state = T_PUNCH;
+    tp->punch_started = ts->punch_started = t0 + 120 * MS;
+    tp->udp_punch_ready = 1;
+    srv->udp_prev_self_pkts = 0;
+    phone->udp_prev_self_pkts = 0;
+
+    for (unsigned p = 0; p < 6u; ++p) {
+        uint64_t step_t = ts->punch_started + p * (350 * MS);
+        ts->punch_next = p == 0u ? 0 : step_t;
+        ts->sym_spray_at = step_t;
+        tick_udp_punch(srv, ts_i, step_t);
+        assert(ts->udp_candidate_count == 32u);
+        assert(srv->udp_prev_self_pkts == 66u);
+    }
+    for (unsigned p = 0; p < 6u; ++p) {
+        uint64_t step_t = tp->punch_started + p * (250 * MS);
+        tp->punch_next = p == 0u ? 0 : step_t;
+        tp->sym_spray_at = step_t;
+        tick_udp_punch(phone, tp_i, step_t);
+        assert(tp->udp_candidate_count == 0u);
+        assert(phone->udp_prev_self_pkts == 0u);
+    }
+    assert(tp->sym_sprayed == 6);
+
+    /* Verify 100% 4-tuple collision across drift offsets -180..+320 under BOTH 3-tuple and 5-tuple ECMP! */
+    uint16_t sqs[4];
+    unsigned sqn = udp_collect_sorted_seq_queues(tp->peer_udp_seq_q, tp->peer_udp_seq_q_count,
+                                                 tp->sym_base, tp->sym_seq_alt, sqs);
+    assert(sqn == 4u);
+    unsigned per_q = 384u / sqn;
+    static const int32_t bands[6] = {-24, 72, -120, 168, -216, 264};
+    for (int ecmp_mode = 0; ecmp_mode < 3; ++ecmp_mode) {
+        /* ecmp_mode 0 = 3-tuple Card 0, 1 = 3-tuple Card 1, 2 = 5-tuple hashed */
+        for (int drift_err = -180; drift_err <= 320; drift_err += 10) {
+            uint16_t rx_port[66];
+            unsigned rx_card[66];
+            for (unsigned k = 0; k < 66u; ++k) {
+                unsigned q_idx = k & 3u;
+                int32_t q_step = drift_err + (int32_t)(k / 4u);
+                rx_port[k] = tcp_dq_project_port(sqs[q_idx], q_step, 2);
+                rx_card[k] = k & 1u; /* even -> p0 (42445), odd -> p1 (28432) */
+            }
+            int matched = 0;
+            for (unsigned pass = 0; pass < 6u && !matched; ++pass) {
+                for (unsigned s = 0; s < per_q && !matched; ++s) {
+                    for (unsigned qi = 0; qi < sqn; ++qi) {
+                        uint16_t dst_p = tcp_dq_project_port(sqs[qi], bands[pass] + (int32_t)s, 2);
+                        unsigned tx_card = ecmp_mode == 0 ? 0u
+                                         : ecmp_mode == 1 ? 1u
+                                                          : ((((uint32_t)dst_p * 2654435761u) >> 16) & 1u);
+                        for (unsigned k = 0; k < 66u; ++k) {
+                            if (rx_port[k] == dst_p && rx_card[k] == tx_card) {
+                                matched = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            assert(matched == 1);
+        }
+    }
+
+    /* 4. TCP SYN_RECV preservation across pass rotations (even when spray_cap is full!): */
+    {
+        int tt_i = new_tunnel(phone, "ecouldpc", 9202u, FASTP2P_TRANSPORT_TCP, 1);
+        assert(tt_i >= 0);
+        tunnel *tt = &phone->tunnels[tt_i];
+        strcpy(tt->mode, "tcppunch");
+        tt->family = OP_FAM_V4;
+        tt->tcp_v2 = 1;
+        tt->punch_role = TCP_PUNCH_OPENER;
+        unsigned cap = tcp_tunnel_spray_cap(phone, tt);
+        assert(cap >= 8u);
+        tt->spray = calloc(cap, sizeof(*tt->spray));
+        assert(tt->spray);
+        tt->spray_cap = cap;
+        for (unsigned i = 0; i < cap; ++i) {
+            tt->spray[i].fd = socket_bound(0, "127.0.0.1", 0, 1);
+            assert(tt->spray[i].fd >= 0);
+            tt->spray[i].born_ns = t0;
+            ++tt->spray_count;
+            ++tt->spray_slots;
+            ++phone->tcp_array_used;
+        }
+        unsigned self_syns_before = phone->tcp_prev_self_syns;
+        op_socket syn_recv_fd = socket_bound(0, "127.0.0.1", 0, 1);
+        assert(syn_recv_fd >= 0);
+        op_socket saved[1] = {syn_recv_fd};
+        tcp_spray_reinsert_syn_recv(phone, tt, saved, 1u, t0 + 1800 * MS);
+        assert(phone->tcp_prev_self_syns == self_syns_before);
+        int found_saved = 0;
+        for (unsigned i = 0; i < tt->spray_count; ++i)
+            if (tt->spray[i].fd == syn_recv_fd && tt->spray[i].syn_recv_ext == 1)
+                found_saved = 1;
+        assert(found_saved == 1);
+        assert(tt->spray_until >= t0 + 2600 * MS);
+        close_tunnel(phone, tt_i, NULL);
+    }
+
+    json_object_put(j_ph);
+    json_object_put(j_sv);
+    close_tunnel(phone, tp_i, NULL);
+    close_tunnel(srv, ts_i, NULL);
+    op_buffer_clear(&phone->ws_tx);
+    op_buffer_clear(&srv->ws_tx);
+    free(phone);
+    free(srv);
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -8034,5 +8325,6 @@ int main(void) {
     full_range_4subpool_multiseq_and_decimal_pba_lockstep();
     unaligned_128_pba_dual_tip_and_subpool_dir_lockstep();
     compact_udp_pba_multiseq_crossing_and_false_pba_guard();
+    split_eim_udp_multiseq_and_tcp_syn_recv_preservation();
     return 0;
 }
