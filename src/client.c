@@ -336,6 +336,11 @@ enum { TCP_PUNCH_AUTO, TCP_PUNCH_OPENER, TCP_PUNCH_DIALER };
 #define UDP_DYADIC_COMB_PASSES 32u
 #define UDP_DYADIC_COMB_TOTAL 2016u
 #define UDP_DYADIC_COMB_GAP (120 * MS)
+#define UDP_HASHED_MULTISEQ_RX_ARRAY 35u
+#define UDP_HASHED_MULTISEQ_RX_ROUNDS 4u
+#define UDP_HASHED_MULTISEQ_TX_PASSES 64u
+#define UDP_HASHED_MULTISEQ_TX_TOTAL 4032u
+#define UDP_HASHED_MULTISEQ_TX_GAP (100 * MS)
 #define WIRE_VERSION FASTP2P_VERSION
 #define WIRE_PROTOCOL "fastp2p2"
 /* A datagram larger than its buffer must be recognised as truncated instead of
@@ -924,6 +929,7 @@ struct fastp2p_client {
     unsigned udp_bg_rate;
     int udp_easy_escalated;
     int udp_dest_hashed;
+    int udp_multi_pool_half_seq;
     unsigned udp_easy_fail_streak;
     int tcp_cached_step;
     uint64_t tcp_cached_step_at;
@@ -4065,13 +4071,14 @@ static uint16_t udp_dq_remember_and_alt(fastp2p_client *c, tunnel *t, int rate_u
     int probe_is_seq = 0;
     if (n_obs >= 3u)
         probe_is_seq = (has_seq_pair && n_cl <= DQ_QUEUE_MAX) ||
+                       (has_adm_repeat && prior_dq && n_cl <= DQ_QUEUE_MAX) ||
                        (c->nat[OP_FAM_V4].udp_addr_only == 1 && (has_adm_repeat || prior_dq));
     else if (n_obs > 0u)
-        probe_is_seq = (c->nat[OP_FAM_V4].udp_addr_only == 1 && prior_dq);
+        probe_is_seq = ((c->nat[OP_FAM_V4].udp_addr_only == 1 || c->udp_multi_pool_half_seq) && prior_dq);
     else if (n_obs == 0u)
         probe_is_seq = (c->nat[OP_FAM_V4].type == NAT_EASY_SYM_INC ||
                         c->nat[OP_FAM_V4].type == NAT_EASY_SYM_DEC ||
-                        (c->nat[OP_FAM_V4].udp_addr_only == 1 && prior_dq));
+                        ((c->nat[OP_FAM_V4].udp_addr_only == 1 || c->udp_multi_pool_half_seq) && prior_dq));
     if (!probe_is_seq)
         return 0;
     if (!c->udp_dq_port[0] && !c->udp_dq_port[1] &&
@@ -4208,8 +4215,8 @@ static unsigned tcp_spray_budget_cap_max(unsigned max_cap) {
         }
     }
 #else
-    if (cap > 512u)
-        cap = 512u;
+    if (cap > TCP_PINNED_SPRAY_MAX)
+        cap = TCP_PINNED_SPRAY_MAX;
 #endif
     return cap;
 }
@@ -5017,6 +5024,24 @@ static int announce_sym_window(fastp2p_client *c, tunnel *t, json_object *j, int
     uint16_t seq_alt = 0;
     int own_dual_seq = 0;
     int dq_had_prior = (c->udp_dq_at[0] != 0 || c->udp_dq_at[1] != 0);
+    if (index == OP_FAM_V4 && c->udp_multi_pool_half_seq && !c->udp_dest_hashed) {
+        int hi_port = t->mapped_port >= 33000u;
+        for (int i = 0; !hi_port && i < UDP_MAPPING_SAMPLES; ++i)
+            if (t->probes[index].udp_ports[i] >= 33000u)
+                hi_port = 1;
+        for (int k = 0; !hi_port && k < UDP_AUX_PROBES; ++k)
+            if (t->probes[index].udp_aux_ports[k] >= 33000u)
+                hi_port = 1;
+        if (hi_port) {
+            c->udp_dest_hashed = 1;
+            c->udp_multi_pool_half_seq = 0;
+            c->udp_easy_escalated = 1;
+            memset(c->udp_dq_port, 0, sizeof(c->udp_dq_port));
+            memset(c->udp_dq_at, 0, sizeof(c->udp_dq_at));
+            c->udp_dq_rate = 0;
+            dq_had_prior = 0;
+        }
+    }
     if (index == OP_FAM_V4 && t->udp_pool_blade_count == 0 && t->mapped_port) {
         uint64_t now = mono();
         unsigned saved_self_pkts = c->udp_prev_self_pkts;
@@ -5053,15 +5078,18 @@ static int announce_sym_window(fastp2p_client *c, tunnel *t, json_object *j, int
         c->udp_prev_self_pkts = 0;
     }
     int fast_escalate = index == OP_FAM_V4 && udp_easy_should_escalate(c);
-    if (fast_escalate || c->udp_dest_hashed) {
+    int keep_half_multiseq = own_dual_seq && c->udp_dq_half && !c->udp_dest_hashed &&
+                             (dq_had_prior || c->udp_multi_pool_half_seq);
+    if ((fast_escalate && !keep_half_multiseq) || c->udp_dest_hashed) {
         own_dual_seq = 0;
         seq_alt = 0;
         t->own_udp_seq_q_count = 0;
     }
     t->own_sym_dual_seq = own_dual_seq;
     t->own_udp_escalated = fast_escalate;
+    int allow_alt = !fast_escalate || keep_half_multiseq;
     uint16_t alternate = index == OP_FAM_V4 ? udp_alternate_mapping(&t->probes[index]) : 0;
-    if (!alternate && own_dual_seq && seq_alt && !fast_escalate)
+    if (!alternate && own_dual_seq && seq_alt && allow_alt)
         alternate = seq_alt;
     if (!alternate && index == OP_FAM_V4 &&
         c->nat[index].type == NAT_HARD_SYM && c->udp_alt_port && c->udp_alt_at &&
@@ -5069,11 +5097,11 @@ static int announce_sym_window(fastp2p_client *c, tunnel *t, json_object *j, int
         abs((int)c->udp_alt_port - (int)t->mapped_port) >= 2 * SYM_WINDOW_HARD)
         alternate = c->udp_alt_port;
     int native_split = (c->nat[index].type == NAT_HARD_SYM) ||
-                       (alternate && !fast_escalate);
+                       (alternate && allow_alt);
     /* udp_alternate_mapping() decides the dual-base shape; fast-drifting,
      * multi-queue, or previously failed Easy-Sym mappings escalate to
      * birthday-paradox kind 2 while keeping directional symSplit=0 via symEscalated=1. */
-    if (alternate && !fast_escalate) {
+    if (alternate && allow_alt) {
         kind = 2;
         t->own_sym_alt_base = alternate;
         op_ju(j, "symAltBase", alternate);
@@ -5128,7 +5156,7 @@ static int announce_sym_window(fastp2p_client *c, tunnel *t, json_object *j, int
             t->udp_own_addr_only = 1;
             op_ju(j, "udpAddrOnly", 1);
         }
-        if (c->udp_dest_hashed || c->udp_easy_fail_streak > 0)
+        if (c->udp_dest_hashed || (c->udp_easy_fail_streak > 0 && !keep_half_multiseq))
             op_ju(j, "udpDestHashed", 1);
         uint16_t pba_lo = 0, pba_hi = 0;
         if (!c->udp_dest_hashed && detect_udp_pba_block(c, t, &pba_lo, &pba_hi)) {
@@ -6170,7 +6198,7 @@ static int peer_heavy_spray_active(const fastp2p_client *c, int skip_index) {
             continue;
         const tunnel *o = &c->tunnels[i];
         int same_peer = (pid && o->peer_id == pid) || (pname[0] && !strcmp(o->peer, pname));
-        if (!same_peer)
+        if (!same_peer || o->transport != c->tunnels[skip_index].transport)
             continue;
         if (o->udp_candidate_count > UDP_PUNCH_ARRAY || o->spray_count > 0 || o->array_count > 0)
             return 1;
@@ -6270,9 +6298,9 @@ static void tcp_punch_spray(fastp2p_client *c, int index) {
              * SYN_SENT across every span's T=0 window so the peer's step=5 coprime comb
              * crosses our contiguous [H..H+5] block with 100% Pigeonhole coverage. */
             unsigned spans = t->peer_pool_span_count;
-            unsigned per_span = spans <= 2u ? 64u : (spans <= 4u ? 40u : 32u);
+            unsigned per_span = spans == 1u ? 64u : (spans == 2u ? 48u : (spans <= 4u ? 40u : 32u));
             pinned_targets = spans * per_span;
-            unsigned max_pin_budget = spans <= 2u ? ((budget * 7u) / 8u) : ((budget * 15u) / 16u);
+            unsigned max_pin_budget = spans == 1u ? ((budget * 7u) / 8u) : ((budget * 15u) / 16u);
             pinned_shards = max_pin_budget / pinned_targets;
             if (pinned_shards > 14u)
                 pinned_shards = 14u;
@@ -10383,11 +10411,11 @@ static uint16_t udp_dyadic_comb_port(tunnel *t, unsigned idx) {
     unsigned base_r0 = seed_raw & 15u;
     unsigned base_r = base_r0 + ((t->punch_round & 1u) ? 16u : 0u);
     unsigned seed_b = ((seed_raw >> 4) + t->punch_round * 73u) % 504u;
-    /* 64,512 == 504 * 128 == 1,008 * 64 == 2,016 * 32, and gcd(197, 504) == 1.
-     * Sub-stages 0..3 refine [1024..65535] at strides 128 -> 64 -> 32 with zero duplicates. */
-    unsigned sub = (idx / 504u) & 3u;
+    /* 64,512 == 504 * 128 == 1,008 * 64 == 2,016 * 32 == 4,032 * 16, and gcd(197, 504) == 1.
+     * Sub-stages 0..7 refine [1024..65535] at strides 128 -> 64 -> 32 -> 16 with zero duplicates. */
+    unsigned sub = (idx / 504u) & 7u;
     unsigned b_idx = idx % 504u;
-    static const unsigned sub_off[4] = {0u, 64u, 32u, 96u};
+    static const unsigned sub_off[8] = {0u, 64u, 32u, 96u, 16u, 80u, 48u, 112u};
     unsigned bucket = (seed_b + b_idx * 197u) % 504u;
     unsigned within = (base_r + sub_off[sub]) & 127u;
     return (uint16_t)(1024u + bucket * 128u + within);
@@ -11038,7 +11066,14 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                                   !t->udp_punch_kind && t->udp_peer_kind == 2 &&
                                   t->peer_udp_dest_hashed &&
                                   !t->lan && !peer_is_local(&peer);
+        int multiseq_hashed_tx = !blade_comb && !cone_multiseq_tx && !cone_dyadic_comb_tx &&
+                                 t->udp_punch_role == UDP_PUNCH_SEND &&
+                                 t->udp_punch_kind == 2 && t->own_sym_dual_seq &&
+                                 t->udp_peer_kind == 2 && t->peer_udp_dest_hashed &&
+                                 t->udp_pool_blade_count == 0 &&
+                                 !t->lan && !peer_is_local(&peer);
         int birthday_tx = !blade_comb && !cone_multiseq_tx && !cone_dyadic_comb_tx &&
+                          !multiseq_hashed_tx &&
                           t->udp_punch_role == UDP_PUNCH_SEND &&
                           t->udp_peer_kind == 2 && !t->lan && !peer_is_local(&peer);
         int birthday_dual_tx = birthday_tx && t->udp_punch_kind == 2 && t->sym_split &&
@@ -11046,20 +11081,26 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
         int birthday_rx = t->udp_punch_role == UDP_PUNCH_RECEIVE &&
                           t->udp_punch_kind == 2 && t->udp_pool_blade_count == 0 &&
                           !t->lan && !peer_is_local(&peer);
-        int birthday_sym_rx = birthday_rx && t->sym_count > 0 && !t->sym_split;
-        int birthday_dual_rx = birthday_rx && t->sym_count > 0 && t->sym_split &&
+        int hashed_multiseq_rx = birthday_rx &&
+                                 (c->udp_dest_hashed || t->own_udp_escalated) &&
+                                 !t->own_sym_dual_seq && t->sym_dual_seq &&
+                                 t->sym_base >= 1024u && t->peer_udp_blade_count == 0;
+        int birthday_sym_rx = birthday_rx && !hashed_multiseq_rx && t->sym_count > 0 && !t->sym_split;
+        int birthday_dual_rx = birthday_rx && !hashed_multiseq_rx && t->sym_count > 0 && t->sym_split &&
                                t->udp_peer_kind == 2 && t->peer_udp_blade_count == 0;
         int blade_sym_rx = t->udp_punch_role == UDP_PUNCH_RECEIVE && t->udp_pool_blade_count > 0 &&
                            t->sym_count > 0 && !t->lan && !peer_is_local(&peer);
-        unsigned sym_rounds = birthday_sym_rx  ? udp_birthday_sym_bands(t->sym_count)
-                            : birthday_dual_rx ? UDP_BIRTHDAY_SPRAY_ROUNDS
-                            : blade_sym_rx     ? (t->udp_pool_degraded ? UDP_BLADE_SYM_DEGRADED_ROUNDS
-                                                                       : UDP_BLADE_SYM_SPRAY_ROUNDS)
-                                               : SYM_SPRAY_ROUNDS;
+        unsigned sym_rounds = birthday_sym_rx    ? udp_birthday_sym_bands(t->sym_count)
+                            : hashed_multiseq_rx ? UDP_HASHED_MULTISEQ_RX_ROUNDS
+                            : birthday_dual_rx   ? UDP_BIRTHDAY_SPRAY_ROUNDS
+                            : blade_sym_rx       ? (t->udp_pool_degraded ? UDP_BLADE_SYM_DEGRADED_ROUNDS
+                                                                         : UDP_BLADE_SYM_SPRAY_ROUNDS)
+                                                 : SYM_SPRAY_ROUNDS;
         unsigned blade_rounds = blade_sym_tx ? UDP_BLADE_SYM_SPRAY_ROUNDS : UDP_BLADE_SPRAY_ROUNDS;
         unsigned birthday_rounds = t->udp_punch_kind ? UDP_BIRTHDAY_SYM_SPRAY_ROUNDS
                                                      : UDP_BIRTHDAY_SPRAY_ROUNDS;
-        int burst = !blade_comb && !cone_multiseq_tx && !cone_dyadic_comb_tx && !birthday_tx &&
+        int burst = !blade_comb && !cone_multiseq_tx && !cone_dyadic_comb_tx &&
+                    !multiseq_hashed_tx && !birthday_tx &&
                     t->sym_count && (unsigned)t->sym_sprayed < sym_rounds && now >= t->sym_spray_at;
         int cone_multiseq_burst = cone_multiseq_tx &&
                                   (unsigned)t->sym_sprayed < UDP_CONE_MULTISEQ_PASSES &&
@@ -11067,6 +11108,9 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
         int cone_dyadic_burst = cone_dyadic_comb_tx &&
                                 (unsigned)t->sym_sprayed < UDP_DYADIC_COMB_PASSES &&
                                 now >= t->sym_spray_at;
+        int multiseq_hashed_burst = multiseq_hashed_tx &&
+                                    (unsigned)t->sym_sprayed < UDP_HASHED_MULTISEQ_TX_PASSES &&
+                                    now >= t->sym_spray_at;
         int blade_burst = blade_comb && (unsigned)t->sym_sprayed < blade_rounds &&
                           now >= t->sym_spray_at;
         int birthday_burst = birthday_tx && (unsigned)t->sym_sprayed < birthday_rounds &&
@@ -11094,7 +11138,10 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                 open_udp_candidates_capped(c, t, width, UDP_BLADE_CLIENT_ARRAY);
             } else if (t->udp_pool_blade_count > 0)
                 open_udp_blade_candidates(c, t);
-            else if (birthday_sym_rx) {
+            else if (hashed_multiseq_rx) {
+                open_udp_candidates_capped(c, t, busy ? UDP_PUNCH_ARRAY : UDP_HASHED_MULTISEQ_RX_ARRAY,
+                                           UDP_BIRTHDAY_CLIENT_ARRAY);
+            } else if (birthday_sym_rx) {
                 int pba_mode = (t->udp_own_pba_hi > t->udp_own_pba_lo) ||
                                !c->tcp_nat.family[OP_FAM_V4].collected;
                 unsigned sym_width = busy ? UDP_PUNCH_ARRAY
@@ -11142,6 +11189,58 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                              t->sym_up ? '+' : '-', end);
                     emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, bnote);
                 }
+            } else if (hashed_multiseq_rx) {
+                t->sym_spray_at = now + (pass == 2u ? (2000 * MS) : UDP_BIRTHDAY_SPRAY_GAP);
+                int dir = t->sym_up ? 1 : -1;
+                double launch_s = (t->peer_udp_learned_at && t->punch_started > t->peer_udp_learned_at)
+                                      ? (double)(t->punch_started - t->peer_udp_learned_at) / (double)NS
+                                      : 0.0;
+                if (launch_s > 4.0)
+                    launch_s = 4.0;
+                int32_t rshift = (int32_t)((double)t->peer_udp_rate * (launch_s + 0.15) + 0.5);
+                uint16_t qs[DQ_QUEUE_MAX];
+                unsigned qn = 0;
+                for (unsigned i = 0; i < t->peer_udp_seq_q_count && qn < DQ_QUEUE_MAX; ++i)
+                    if (t->peer_udp_seq_q[i] >= 1024u)
+                        qs[qn++] = t->peer_udp_seq_q[i];
+                if (!qn)
+                    qs[qn++] = t->sym_base;
+                int half_wrap = 1;
+                for (unsigned i = 0; i < qn; ++i)
+                    if (qs[i] >= 32768u)
+                        half_wrap = 0;
+                unsigned per_q = qn <= 2u ? 24u : 16u;
+                unsigned total_socks = t->udp_candidate_count + 1u;
+                unsigned sent = 0;
+                for (unsigned s = 0; s < per_q; ++s) {
+                    int32_t off;
+                    if (pass == 0u)
+                        off = -8 + (int32_t)s;
+                    else if (pass == 1u)
+                        off = -8 + (int32_t)per_q + (int32_t)s;
+                    else if (pass == 2u)
+                        off = (s < per_q / 2u) ? (-8 - 1 - (int32_t)s)
+                                               : (-8 + (int32_t)(2u * per_q) + (int32_t)(s - per_q / 2u));
+                    else
+                        off = -6 + (int32_t)s;
+                    for (unsigned qi = 0; qi < qn; ++qi) {
+                        uint16_t bport = tcp_dq_project_port(qs[qi], dir * (rshift + off), half_wrap);
+                        op_addr dst = peer;
+                        op_addr_set_port(&dst, bport);
+                        for (unsigned c_idx = 0; c_idx < total_socks; ++c_idx) {
+                            op_socket sfd = c_idx == 0u ? t->fd : t->udp_candidates[c_idx - 1u];
+                            if (!udp_packet(sfd, &dst, 4, 0, message))
+                                ++sent;
+                        }
+                    }
+                }
+                if (t->udp_pool_blade_count == 0)
+                    c->udp_prev_self_pkts += sent;
+                char bnote[208];
+                snprintf(bnote, sizeof(bnote),
+                         "UDP punch hashed-PBA rx wall pass %u/%u: %u sockets x %u/%u queue targets (rate %u/s)",
+                         pass + 1u, sym_rounds, total_socks, per_q, qn, t->peer_udp_rate);
+                emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, bnote);
             } else if (birthday_dual_rx) {
                 if (pass == 0) {
                     if (t->sym_base)
@@ -11252,6 +11351,36 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                     snprintf(bnote, sizeof(bnote),
                              "UDP punch dyadic stride comb: %u ports (stride %u, pass %u/%u) to %s",
                              sent, stride, pass + 1u, UDP_DYADIC_COMB_PASSES, who);
+                    emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, bnote);
+                }
+            } else if (multiseq_hashed_burst) {
+                unsigned pass = (unsigned)t->sym_sprayed++;
+                t->sym_spray_at = now + UDP_HASHED_MULTISEQ_TX_GAP;
+                unsigned base_idx = pass * UDP_DYADIC_COMB_SLOTS;
+                unsigned slots = UDP_DYADIC_COMB_SLOTS;
+                if (base_idx >= UDP_HASHED_MULTISEQ_TX_TOTAL)
+                    slots = 0u;
+                else if (base_idx + slots > UDP_HASHED_MULTISEQ_TX_TOTAL)
+                    slots = UDP_HASHED_MULTISEQ_TX_TOTAL - base_idx;
+                unsigned sent = 0;
+                for (unsigned s = 0; s < slots; ++s) {
+                    uint16_t port = udp_dyadic_comb_port(t, base_idx + s);
+                    op_addr dst = peer;
+                    op_addr_set_port(&dst, port);
+                    if (!udp_packet(t->fd, &dst, 4, 0, message))
+                        ++sent;
+                    uint16_t p_odd = port < 65535u ? (uint16_t)(port + 1u) : 1024u;
+                    op_addr_set_port(&dst, p_odd);
+                    if (!udp_packet(t->fd, &dst, 4, 0, message))
+                        ++sent;
+                }
+                if (sent && (pass == 0u || pass == 7u || pass == 15u || pass == 31u || pass == 63u)) {
+                    unsigned stride = pass < 8u ? 128u : (pass < 16u ? 64u : (pass < 32u ? 32u : 16u));
+                    char who[OP_ADDR_TEXT], bnote[224];
+                    op_addr_text(&peer, who, sizeof(who));
+                    snprintf(bnote, sizeof(bnote),
+                             "UDP punch pinned-queue dyadic pair comb: %u packets (stride %u, pass %u/%u) to %s",
+                             sent, stride, pass + 1u, UDP_HASHED_MULTISEQ_TX_PASSES, who);
                     emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, bnote);
                 }
             } else if (cone_multiseq_burst) {
@@ -11418,7 +11547,7 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                     emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, bnote);
                 }
             }
-            int send_candidates = !birthday_dual_rx &&
+            int send_candidates = !birthday_dual_rx && !hashed_multiseq_rx &&
                                   (t->udp_candidate_count <= UDP_PUNCH_ARRAY ||
                                    !t->udp_candidates_tx_at || now >= t->udp_candidates_tx_at);
             if (send_candidates) {
@@ -14378,8 +14507,16 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
             if (!seen_cl && pool_n_cl < FP_TCP_PROBE_MAX)
                 pool_cl[pool_n_cl++] = mp;
         }
-        if (pool_n_cl >= 3u && max_mp > min_mp && (unsigned)(max_mp - min_mp) > 4096u) {
+        int full_range_or_cone = max_mp >= 33000u ||
+                                 c->nat[OP_FAM_V4].port >= 33000u ||
+                                 c->nat[OP_FAM_V4].second >= 33000u ||
+                                 c->nat[OP_FAM_V4].port2 >= 33000u ||
+                                 c->nat[OP_FAM_V4].dep_port >= 33000u ||
+                                 c->nat[OP_FAM_V4].type == NAT_CONE;
+        if (pool_n_cl >= 3u && max_mp > min_mp && (unsigned)(max_mp - min_mp) > 4096u &&
+            full_range_or_cone) {
             c->udp_dest_hashed = 1;
+            c->udp_multi_pool_half_seq = 0;
             c->udp_easy_escalated = 1;
             memset(c->udp_dq_port, 0, sizeof(c->udp_dq_port));
             memset(c->udp_dq_at, 0, sizeof(c->udp_dq_at));
@@ -14397,7 +14534,18 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
                 if (c->ws_connected && c->login_ok)
                     report_nat(c);
             }
-        } else if (c->nat[OP_FAM_V4].udp_addr_only == 1 || c->nat[OP_FAM_V4].type == NAT_HARD_SYM) {
+        } else if (c->nat[OP_FAM_V4].udp_addr_only == 1 || c->nat[OP_FAM_V4].type == NAT_HARD_SYM ||
+                   (pool_n_cl >= 3u && max_mp < 33000u)) {
+            if (pool_n_cl >= 3u && max_mp > min_mp && (unsigned)(max_mp - min_mp) > 4096u &&
+                max_mp < 33000u) {
+                c->udp_multi_pool_half_seq = 1;
+                c->udp_dq_half = 1;
+                char hnote[192];
+                snprintf(hnote, sizeof(hnote),
+                         "UDP NAT mapping (IPv4): half-range multi-queue sequential across %u queues (span %u..%u)",
+                         pool_n_cl, (unsigned)min_mp, (unsigned)max_mp);
+                emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, hnote);
+            }
             char mip[OP_ADDR_TEXT] = "";
             op_addr_text(&ans_mapped[0], mip, sizeof(mip));
             if (mip[0] && strcmp(c->udp_dq_ip, mip)) {
@@ -14415,7 +14563,8 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
                     c->udp_dq_half = 0;
                 int found = 0;
                 for (unsigned q = 0; q < DQ_QUEUE_MAX; ++q) {
-                    if (c->udp_dq_port[q] && abs((int)mp - (int)c->udp_dq_port[q]) <= 1024) {
+                    if (c->udp_dq_port[q] &&
+                        tcp_dq_min_dist(mp, c->udp_dq_port[q], c->udp_dq_half) <= 512u) {
                         c->udp_dq_port[q] = mp;
                         c->udp_dq_at[q] = now;
                         found = 1;
@@ -14456,6 +14605,7 @@ static int nat_remeasure(fastp2p_client *c) {
     c->udp_bg_rate = 0;
     c->udp_easy_escalated = 0;
     c->udp_dest_hashed = 0;
+    c->udp_multi_pool_half_seq = 0;
     c->udp_easy_fail_streak = 0;
     memset(c->udp_dq_port, 0, sizeof(c->udp_dq_port));
     memset(c->udp_dq_at, 0, sizeof(c->udp_dq_at));
@@ -15690,6 +15840,7 @@ int fastp2p_client_start(fastp2p_client *c) {
     c->udp_bg_rate = 0;
     c->udp_easy_escalated = 0;
     c->udp_dest_hashed = 0;
+    c->udp_multi_pool_half_seq = 0;
     c->udp_easy_fail_streak = 0;
     memset(c->udp_dq_port, 0, sizeof(c->udp_dq_port));
     memset(c->udp_dq_at, 0, sizeof(c->udp_dq_at));
@@ -15983,6 +16134,7 @@ int fastp2p_client_stop(fastp2p_client *c) {
     c->udp_bg_rate = 0;
     c->udp_easy_escalated = 0;
     c->udp_dest_hashed = 0;
+    c->udp_multi_pool_half_seq = 0;
     c->udp_easy_fail_streak = 0;
     memset(c->udp_dq_port, 0, sizeof(c->udp_dq_port));
     memset(c->udp_dq_at, 0, sizeof(c->udp_dq_at));

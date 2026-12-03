@@ -5828,14 +5828,15 @@ static void live_blade_subpool_dual_queue_and_compact_pba_opener_dialer(void) {
         t->local_port = socket_port(lp);
         op_close(lp);
 
-        /* Pass 0: 64 targets/span (128 targets) x (7 shards on POSIX / 3 on Win32), held 12s. */
+        /* Pass 0: 48 targets/span (96 targets) x 10 shards (POSIX & Win32), guaranteeing >=5
+         * contiguous ports in at least one PBA block even across a 2-block carrier CGNAT. */
         assert(tcp_tunnel_spray_hold_ms(hc, t) == TCP_PINNED_HOLD_MS);
         tcp_punch_spray(hc, ti);
         unsigned exp_cap = tcp_tunnel_spray_cap(hc, t);
-        unsigned exp_shards = ((exp_cap * 7u) / 8u) / 128u;
-        assert(t->spray_plan_pinned_targets == 128u &&
+        unsigned exp_shards = ((exp_cap * 15u) / 16u) / 96u;
+        assert(t->spray_plan_pinned_targets == 96u &&
                t->spray_plan_pinned_shards == exp_shards &&
-               t->spray_plan_pinned_prefix == exp_shards * 128u);
+               t->spray_plan_pinned_prefix == exp_shards * 96u);
         while (t->spray_plan_cursor < t->spray_plan_total)
             tcp_spray_inject_batch(hc, t, mono());
         assert(t->spray_local_ports[0] == t->local_port &&
@@ -6862,6 +6863,232 @@ static void dest_hashed_udp_pool_and_dyadic_comb(void) {
     }
 }
 
+static void half_range_multiseq_vs_dest_hashed_and_tcp_isolation(void) {
+    /* 1. Half-range multi-queue sequential NAT (58.220.188.10: all ports < 32768 across 4 engines)
+     * must NOT be misclassified as udp_dest_hashed; it must keep symDualSeq + symSeqQueues even
+     * at 75 ports/s and pair deterministically (SEND vs RECEIVE) with a dest-hashed PBA peer. */
+    {
+        fastp2p_client *win = calloc(1, sizeof(*win));
+        fastp2p_client *phone = calloc(1, sizeof(*phone));
+        assert(win && phone);
+        probe_fds_closed(win);
+        probe_fds_closed(phone);
+        win->callback = capture_event;
+        win->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        win->nat[OP_FAM_V4].port = 4302;
+        win->nat[OP_FAM_V4].second = 12502;
+        win->nat[OP_FAM_V4].port2 = 4306;
+        assert(!op_addr_from_text(&win->nat[OP_FAM_V4].observed, "58.220.188.10", 4302));
+
+        phone->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        phone->udp_dest_hashed = 1;
+        phone->udp_easy_escalated = 1;
+        assert(!op_addr_from_text(&phone->nat[OP_FAM_V4].observed, "111.55.209.206", 21427));
+
+        static const uint16_t win_witness_ports[10] = {
+            4310, 4316, 12512, 12518, 19804, 19811, 28076, 28081, 4322, 28085
+        };
+        uint64_t t0 = mono();
+        win->udp_pool_probe_fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(win->udp_pool_probe_fd >= 0);
+        win->udp_pool_probe_active = 1;
+        win->udp_pool_probe_count = 10;
+        win->udp_pool_probe_deadline = t0;
+        for (unsigned i = 0; i < 10; ++i) {
+            char wip[32];
+            snprintf(wip, sizeof(wip), "52.24.175.%u", 10u + i);
+            assert(!op_addr_from_text(&win->udp_pool_probe_targets[i], wip, 3478));
+            assert(!op_addr_from_text(&win->udp_pool_probe_mapped[i], "58.220.188.10", win_witness_ports[i]));
+            win->udp_pool_probe_done[i] = 1;
+        }
+        captured[0] = 0;
+        udp_pool_probe_tick(win, t0);
+        assert(win->udp_dest_hashed == 0);
+        assert(win->udp_multi_pool_half_seq == 1 && win->udp_dq_half == 1);
+        assert(win->udp_dq_port[0] != 0 && win->udp_dq_port[1] != 0 &&
+               win->udp_dq_port[2] != 0 && win->udp_dq_port[3] != 0);
+        assert(strstr(captured, "half-range multi-queue sequential across 4 queues") != NULL);
+
+        /* Simulate 75 ports/s background drift + 1 prior fail streak: win must STILL publish
+         * symDualSeq=1 + symSeqQueues and udpDestHashed=0, with per-engine ADM repeat in T_PROBE. */
+        win->udp_bg_rate = 75u;
+        win->udp_dq_rate = 75u;
+        win->udp_easy_fail_streak = 1u;
+
+        int tp = new_tunnel(phone, "0cadhjae-vmxWgc", 3201u, FASTP2P_TRANSPORT_QUIC, 1);
+        int tw = new_tunnel(win, "xiaomi14umao", 3201u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(tp >= 0 && tw >= 0);
+        tunnel *t_p = &phone->tunnels[tp];
+        tunnel *t_w = &win->tunnels[tw];
+        strcpy(t_p->mode, "udppunch");
+        strcpy(t_w->mode, "udppunch");
+        t_p->family = t_w->family = OP_FAM_V4;
+
+        t_p->mapped_port = t_p->mapped_ports[OP_FAM_V4] = 21427;
+        strcpy(t_p->mapped_ip, "111.55.209.206");
+        strcpy(t_p->mapped_text[OP_FAM_V4], "111.55.209.206");
+        t_p->probes[OP_FAM_V4].udp_ports[0] = 21427;
+        t_p->probes[OP_FAM_V4].udp_ports[1] = 21427;
+        t_p->probes[OP_FAM_V4].udp_ports[2] = 21427;
+        t_p->probes[OP_FAM_V4].udp_ports[3] = 21427;
+        t_p->probes[OP_FAM_V4].udp_aux_ports[0] = 21428;
+
+        t_w->mapped_port = t_w->mapped_ports[OP_FAM_V4] = 28160;
+        strcpy(t_w->mapped_ip, "58.220.188.10");
+        strcpy(t_w->mapped_text[OP_FAM_V4], "58.220.188.10");
+        /* Per-engine ADM: all 4 primary samples repeat 28160; 3 aux sockets hit the other 3 engines! */
+        for (int i = 0; i < 4; ++i)
+            t_w->probes[OP_FAM_V4].udp_ports[i] = 28160;
+        t_w->probes[OP_FAM_V4].udp_aux_ports[0] = 4395;
+        t_w->probes[OP_FAM_V4].udp_aux_ports[1] = 12595;
+        t_w->probes[OP_FAM_V4].udp_aux_ports[2] = 19890;
+
+        json_object *j_p = json_object_new_object();
+        json_object *j_w = json_object_new_object();
+        op_ju(j_p, "coneNatPort", 21427);
+        op_ju(j_w, "coneNatPort", 28160);
+        t_p->udp_punch_kind = announce_sym_window(phone, t_p, j_p, OP_FAM_V4);
+        t_w->udp_punch_kind = announce_sym_window(win, t_w, j_w, OP_FAM_V4);
+
+        assert(t_p->udp_punch_kind == 2 && op_integer(j_p, "udpDestHashed") == 1);
+        assert(t_w->udp_punch_kind == 2 && t_w->own_sym_dual_seq == 1);
+        assert(op_integer(j_w, "symDualSeq") == 1 && op_integer(j_w, "udpDestHashed") == 0);
+        assert(t_w->own_udp_seq_q_count == 4u);
+
+        t_p->udp_punch_order = t_w->udp_punch_order = 1;
+        assert(!tunnel_learn_peer(t_p, "58.220.188.10", 28160));
+        assert(!tunnel_learn_peer(t_w, "111.55.209.206", 21427));
+        learn_sym_window_client(phone, t_p, j_w);
+        learn_sym_window_client(win, t_w, j_p);
+
+        assert(t_p->sym_dual_seq == 1 && t_p->peer_udp_seq_q_count == 4u);
+        assert(t_w->peer_udp_dest_hashed == 1);
+        assert(ordered_udp_role(phone, t_p) == UDP_PUNCH_RECEIVE);
+        assert(ordered_udp_role(win, t_w) == UDP_PUNCH_SEND);
+        /* Reverse initiator check: roles stay identical even if win initiates! */
+        t_p->initiator = 0;
+        t_w->initiator = 1;
+        assert(ordered_udp_role(phone, t_p) == UDP_PUNCH_RECEIVE);
+        assert(ordered_udp_role(win, t_w) == UDP_PUNCH_SEND);
+
+        json_object_put(j_p);
+        json_object_put(j_w);
+        close_tunnel(phone, tp, NULL);
+        close_tunnel(win, tw, NULL);
+        op_buffer_clear(&phone->ws_tx);
+        op_buffer_clear(&win->ws_tx);
+        free(phone);
+        free(win);
+    }
+
+    /* 2. Single-round 4,032-anchor dyadic comb (stride 16) + {port, port+1} parity pair:
+     * zero duplicates across all 8,064 packets and 100% Pigeonhole coverage of any >=17-port block. */
+    {
+        uint8_t *seen_anchor = calloc(65536, 1);
+        uint8_t *seen_pair = calloc(65536, 1);
+        assert(seen_anchor && seen_pair);
+        tunnel td = {0};
+        td.punch_seed = 0x71c42b19u;
+        td.punch_round = 0;
+        for (unsigned idx = 0; idx < UDP_HASHED_MULTISEQ_TX_TOTAL; ++idx) {
+            uint16_t p = udp_dyadic_comb_port(&td, idx);
+            uint16_t p2 = p < 65535u ? (uint16_t)(p + 1u) : 1024u;
+            assert(p >= 1024u && !seen_anchor[p]);
+            assert(!seen_pair[p] && !seen_pair[p2]);
+            seen_anchor[p] = 1;
+            seen_pair[p] = 1;
+            seen_pair[p2] = 1;
+        }
+        for (unsigned b = 1024u; b + 16u <= 65535u; ++b) {
+            int both_in = 0;
+            for (unsigned k = 0; k + 1u < 17u; ++k) {
+                if (seen_anchor[b + k] && seen_pair[b + k + 1u]) {
+                    both_in = 1;
+                    break;
+                }
+            }
+            assert(both_in);
+        }
+        free(seen_anchor);
+        free(seen_pair);
+    }
+
+    /* 3. TCP 2-span pinned pool (10 shards within 1024 budget -> >=5-port PBA block),
+     * step=5 50/50 parity preservation, and cross-transport peer_heavy_spray_active isolation. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        probe_fds_closed(c);
+        c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+
+        int t_tcp = new_tunnel(c, "0cadhjae-vmxWgc", 3202u, FASTP2P_TRANSPORT_TCP, 1);
+        int t_quic = new_tunnel(c, "0cadhjae-vmxWgc", 3202u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(t_tcp >= 0 && t_quic >= 0);
+        tunnel *tt = &c->tunnels[t_tcp];
+        strcpy(tt->mode, "tcppunch");
+        tt->family = OP_FAM_V4;
+        tt->state = T_TCP_CONNECT;
+        tt->punch_role = TCP_PUNCH_AUTO;
+        tt->peer_tcp_dependent = 1;
+        tt->peer_tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+        tt->peer_pool_addr_count = 1;
+        assert(!op_addr_from_text(&tt->peer_pool_addrs[0], "58.220.188.10", 0));
+        assert(!op_addr_from_text(&tt->peer_addr, "58.220.188.10", 32093));
+        tt->peer_pool_span_count = 2;
+        tt->peer_pool_dir = 1;
+        tt->peer_pool_lo[0] = 32081;
+        tt->peer_pool_hi[0] = 32185;
+        tt->peer_pool_lo[1] = 13349;
+        tt->peer_pool_hi[1] = 13453;
+        assert(tcp_pinned_pool_mode(c, tt) == 1);
+        assert(tcp_tunnel_spray_cap(c, tt) == TCP_PINNED_SPRAY_MAX);
+        strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+        op_socket lp = socket_bound(0, "127.0.0.1", 0, 1);
+        assert(lp >= 0);
+        tt->local_port = socket_port(lp);
+        op_close(lp);
+        tcp_punch_spray(c, t_tcp);
+        assert(tt->spray_plan_pinned_targets == 96u);
+        assert(tt->spray_plan_pinned_shards == 10u);
+        assert(tt->spray_plan_pinned_prefix == 960u);
+        tcp_spray_close(c, tt);
+
+        /* Simulate held spray on TCP tunnel: QUIC tunnel to the same peer must NOT be throttled! */
+        tt->spray_count = 512u;
+        assert(peer_heavy_spray_active(c, t_quic) == 0);
+        int t_tcp2 = new_tunnel(c, "0cadhjae-vmxWgc", 3202u, FASTP2P_TRANSPORT_TCP, 1);
+        assert(t_tcp2 >= 0);
+        assert(peer_heavy_spray_active(c, t_tcp2) == 1);
+        tt->spray_count = 0;
+
+        /* Verify step=5 birthday comb has exact 50/50 parity and 100% >=5-port block hit in 15x1024. */
+        uint8_t *tseen = calloc(65536, 1);
+        assert(tseen);
+        tunnel tb = {0};
+        tb.punch_seed = 0x55aa1234u;
+        tb.tcp_comb_step_small = 1;
+        unsigned even_cnt = 0, odd_cnt = 0;
+        for (unsigned i = 0; i < 15u * 1024u; ++i) {
+            uint16_t p = tcp_birthday_port(&tb, i);
+            assert(p >= 1024u);
+            tseen[p] = 1;
+            if (p & 1u) ++odd_cnt; else ++even_cnt;
+        }
+        assert(even_cnt == 7680u && odd_cnt == 7680u);
+        for (unsigned b = 1024u; b + 4u <= 65535u; ++b) {
+            int hit = 0;
+            for (unsigned k = 0; k < 5u; ++k)
+                if (tseen[b + k]) { hit = 1; break; }
+            assert(hit);
+        }
+        free(tseen);
+        close_tunnel(c, t_tcp2, NULL);
+        close_tunnel(c, t_quic, NULL);
+        close_tunnel(c, t_tcp, NULL);
+        free(c);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -7139,5 +7366,6 @@ int main(void) {
     dual_queue_udp_cross_sweep_and_tcp_pinned_long_hold();
     cone_role_sync_4engine_adm_and_ipv6_fast_skip();
     dest_hashed_udp_pool_and_dyadic_comb();
+    half_range_multiseq_vs_dest_hashed_and_tcp_isolation();
     return 0;
 }
