@@ -1009,7 +1009,8 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
         sort_i32(sorted, dn);
         int32_t med = sorted[dn / 2];
         int32_t abs_med = med < 0 ? -med : med;
-        if (abs_med <= FP_DRIFT_MAX_JUMP) {
+        int pba_dual_ptr_jump = (abs_med <= 2 && max_abs_diff >= 96);
+        if (abs_med <= FP_DRIFT_MAX_JUMP && !pba_dual_ptr_jump) {
             int16_t err = clamp_i16(max_abs_diff * 2 + 4, FP_DRIFT_ERR_MIN, FP_DRIFT_ERR_MAX);
             out->kind = FP_TCP_MAP_DRIFT;
             out->step = med != 0 ? med : (mono_inc ? 1 : -1);
@@ -1024,21 +1025,41 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
             return 0;
         }
     }
-    /* Stage 3: CGNAT aligned PBA block */
+    /* Stage 3: CGNAT aligned PBA block (binary power-of-2 or carrier decimal 1000-base) */
     uint32_t span = (uint32_t)max_p - (uint32_t)min_p;
     static const uint16_t pba_sizes[] = {64, 128, 256, 512, 1024, 2048, 4096};
     if (n >= 4) {
+        uint32_t base_1000 = ((uint32_t)min_p / 1000u) * 1000u;
         for (size_t k = 0; k < sizeof(pba_sizes) / sizeof(pba_sizes[0]); ++k) {
             uint16_t B = pba_sizes[k];
             uint32_t lo = (uint32_t)min_p & ~((uint32_t)B - 1u);
             uint32_t hi = lo + (uint32_t)B - 1u;
-            if (lo >= FP_EPHEMERAL_MIN && hi <= FP_EPHEMERAL_MAX && max_p <= hi) {
-                if (n < 6 && span < (uint32_t)(B / 3u) &&
+            int fit = (lo >= FP_EPHEMERAL_MIN && hi <= FP_EPHEMERAL_MAX && max_p <= hi);
+            int dec_aligned = 0;
+            if (B <= 512u && base_1000 >= FP_EPHEMERAL_MIN) {
+                uint32_t dlo = base_1000 + (((uint32_t)min_p - base_1000) / (uint32_t)B) * (uint32_t)B;
+                uint32_t dhi = dlo + (uint32_t)B - 1u;
+                if (dlo >= FP_EPHEMERAL_MIN && dhi <= FP_EPHEMERAL_MAX && max_p <= dhi &&
+                    (!fit || (dlo == base_1000 && lo < base_1000 && (uint32_t)min_p - dlo <= 16u))) {
+                    lo = dlo;
+                    hi = dhi;
+                    fit = 1;
+                    dec_aligned = 1;
+                }
+            }
+            if (fit) {
+                if (!dec_aligned && n < 6 && span < (uint32_t)(B / 3u) &&
                     k + 1 < sizeof(pba_sizes) / sizeof(pba_sizes[0])) {
                     uint16_t B2 = pba_sizes[k + 1];
                     uint32_t lo2 = (uint32_t)min_p & ~((uint32_t)B2 - 1u);
                     uint32_t hi2 = lo2 + (uint32_t)B2 - 1u;
-                    if (lo2 >= FP_EPHEMERAL_MIN && hi2 <= FP_EPHEMERAL_MAX) {
+                    if (base_1000 >= FP_EPHEMERAL_MIN && B2 == 256u &&
+                        min_p >= base_1000 && max_p <= base_1000 + 255u &&
+                        (max_p > hi2 || min_p - base_1000 < 64u)) {
+                        B = 256u;
+                        lo = base_1000;
+                        hi = base_1000 + 255u;
+                    } else if (lo2 >= FP_EPHEMERAL_MIN && hi2 <= FP_EPHEMERAL_MAX && max_p <= hi2) {
                         B = B2;
                         lo = lo2;
                         hi = hi2;
@@ -1170,6 +1191,147 @@ fp_tcp_family *fp_tcp_blade_sample_start(const fp_tcp_family *catalog, unsigned 
     }
     sample->fresh_source = 1;
     sample->slot_timeout_ns = 900 * UINT64_C(1000000);
+    memcpy(sample->targets, targets, count * sizeof(targets[0]));
+    sample->target_count = count;
+    sample->prepared = sample->phase = 1;
+    return sample;
+}
+
+fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const op_addr *gateway) {
+    if (!catalog || !gateway || !gateway->len || catalog->samples < 5 || catalog->destinations < 4)
+        return NULL;
+    struct {
+        uint16_t lo, hi;
+        op_addr dests[8];
+        unsigned dest_count;
+        int has_gw;
+        fp_tcp_probe_target stun_targets[2];
+        unsigned stun_count;
+    } cl[6];
+    memset(cl, 0, sizeof(cl));
+    unsigned ccount = 0;
+    op_addr first_ip = {0};
+    op_addr all_dests[FP_TCP_PROBE_MAX];
+    unsigned total_dests = 0;
+    uint16_t min_p = 65535u, max_p = 0u;
+    unsigned limit = catalog->samples < FP_TCP_PROBE_MAX ? catalog->samples : FP_TCP_PROBE_MAX;
+    for (unsigned i = 0; i < limit; ++i) {
+        const op_addr *mapped = &catalog->mapped[i];
+        const op_addr *dest = &catalog->target_used[i];
+        uint16_t p = op_addr_port(mapped);
+        uint16_t dport = op_addr_port(dest);
+        if (!mapped->len || p < 1024u || !dest->len || !dport)
+            continue;
+        if (!first_ip.len)
+            first_ip = *mapped;
+        else if (!op_addr_equal(mapped, &first_ip))
+            return NULL;
+        if (p < min_p)
+            min_p = p;
+        if (p > max_p)
+            max_p = p;
+        int seen_global = 0;
+        for (unsigned d = 0; d < total_dests; ++d) {
+            if (op_addr_equal(dest, &all_dests[d])) {
+                seen_global = 1;
+                break;
+            }
+        }
+        if (!seen_global && total_dests < FP_TCP_PROBE_MAX)
+            all_dests[total_dests++] = *dest;
+        int placed = -1;
+        for (unsigned c = 0; c < ccount; ++c) {
+            uint16_t nlo = p < cl[c].lo ? p : cl[c].lo;
+            uint16_t nhi = p > cl[c].hi ? p : cl[c].hi;
+            if ((unsigned)(nhi - nlo) <= 512u) {
+                cl[c].lo = nlo;
+                cl[c].hi = nhi;
+                placed = (int)c;
+                break;
+            }
+        }
+        if (placed < 0) {
+            if (ccount >= 5u)
+                return NULL;
+            placed = (int)ccount++;
+            cl[placed].lo = cl[placed].hi = p;
+        }
+        int seen_cl = 0;
+        for (unsigned d = 0; d < cl[placed].dest_count; ++d) {
+            if (op_addr_equal(dest, &cl[placed].dests[d])) {
+                seen_cl = 1;
+                break;
+            }
+        }
+        if (!seen_cl && cl[placed].dest_count < 8u)
+            cl[placed].dests[cl[placed].dest_count++] = *dest;
+        if (op_addr_equal(dest, gateway)) {
+            cl[placed].has_gw = 1;
+        } else if (cl[placed].stun_count < 2u) {
+            int is_stun = (dport != 27180u && dport != 27181u);
+            for (unsigned t = 0; t < catalog->target_count && t < FP_TCP_PROBE_MAX; ++t) {
+                if (op_addr_equal(dest, &catalog->targets[t].address) &&
+                    dport == op_addr_port(&catalog->targets[t].address)) {
+                    is_stun = catalog->targets[t].stun;
+                    break;
+                }
+            }
+            int dup_stun = 0;
+            for (unsigned s = 0; s < cl[placed].stun_count; ++s) {
+                if (op_addr_equal(dest, &cl[placed].stun_targets[s].address) &&
+                    dport == op_addr_port(&cl[placed].stun_targets[s].address)) {
+                    dup_stun = 1;
+                    break;
+                }
+            }
+            if (!dup_stun) {
+                unsigned si = cl[placed].stun_count++;
+                cl[placed].stun_targets[si].address = *dest;
+                cl[placed].stun_targets[si].stun = is_stun;
+            }
+        }
+    }
+    if (ccount < 2u || ccount > 5u || max_p <= min_p || (unsigned)(max_p - min_p) <= 1024u ||
+        total_dests < ccount + 2u)
+        return NULL;
+    unsigned multi_dest_clusters = 0;
+    for (unsigned c = 0; c < ccount; ++c) {
+        if (cl[c].dest_count >= 2u)
+            ++multi_dest_clusters;
+    }
+    if (!multi_dest_clusters)
+        return NULL;
+    fp_tcp_probe_target targets[FP_TCP_PROBE_SLOTS];
+    unsigned count = 0;
+    for (unsigned g = 0; g < 2u && count < FP_TCP_PROBE_SLOTS; ++g) {
+        targets[count].address = *gateway;
+        op_addr_set_port(&targets[count].address, 27180);
+        targets[count].stun = 0;
+        ++count;
+    }
+    for (unsigned c = 0; c < ccount && count < FP_TCP_PROBE_SLOTS; ++c) {
+        if (!cl[c].has_gw && cl[c].stun_count > 0u)
+            targets[count++] = cl[c].stun_targets[0];
+    }
+    for (unsigned c = 0; c < ccount && count < FP_TCP_PROBE_SLOTS; ++c) {
+        if (cl[c].stun_count > 1u)
+            targets[count++] = cl[c].stun_targets[1];
+    }
+    if (count <= 2u)
+        return NULL;
+    fp_tcp_family *sample = calloc(1, sizeof(*sample));
+    if (!sample)
+        return NULL;
+    sample->fd = -1;
+    for (unsigned i = 0; i < FP_TCP_PROBE_MAX; ++i)
+        sample->held[i] = -1;
+    for (unsigned i = 0; i < FP_TCP_PROBE_SLOTS; ++i) {
+        sample->slots[i].fd = -1;
+        sample->slots[i].target = -1;
+    }
+    sample->fresh_source = 1;
+    sample->started_at = op_monotonic_ns();
+    sample->slot_timeout_ns = 850 * UINT64_C(1000000);
     memcpy(sample->targets, targets, count * sizeof(targets[0]));
     sample->target_count = count;
     sample->prepared = sample->phase = 1;

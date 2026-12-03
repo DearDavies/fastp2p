@@ -7089,6 +7089,220 @@ static void half_range_multiseq_vs_dest_hashed_and_tcp_isolation(void) {
     }
 }
 
+static void full_range_4subpool_multiseq_and_decimal_pba_lockstep(void) {
+    /* 1. Full-range 4-subpool CGNAT (58.220.188.10: Card 0 <32768 + Card 1 >=32768)
+     * must classify as udp_multi_pool_seq=1 (NOT udp_dest_hashed!) and pair with
+     * destination-hashed 111.55.209.206 publishing udpHashedPools. */
+    {
+        fastp2p_client *win = calloc(1, sizeof(*win));
+        fastp2p_client *phone = calloc(1, sizeof(*phone));
+        assert(win && phone);
+        probe_fds_closed(win);
+        probe_fds_closed(phone);
+        win->callback = capture_event;
+        win->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        win->nat[OP_FAM_V4].port = 13508;
+        win->nat[OP_FAM_V4].second = 27438;
+        win->nat[OP_FAM_V4].port2 = 13510;
+        assert(!op_addr_from_text(&win->nat[OP_FAM_V4].observed, "58.220.188.10", 13508));
+
+        static const uint16_t win_full_ports[10] = {
+            27439, 63366, 63367, 40389, 40390, 63368, 27440, 40394, 63369, 27441
+        };
+        uint64_t t0 = mono();
+        win->udp_pool_probe_fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(win->udp_pool_probe_fd >= 0);
+        win->udp_pool_probe_active = 1;
+        win->udp_pool_probe_count = 10;
+        win->udp_pool_probe_deadline = t0;
+        for (unsigned i = 0; i < 10; ++i) {
+            char wip[32];
+            snprintf(wip, sizeof(wip), "52.26.251.%u", 20u + i);
+            assert(!op_addr_from_text(&win->udp_pool_probe_targets[i], wip, 3478));
+            assert(!op_addr_from_text(&win->udp_pool_probe_mapped[i], "58.220.188.10", win_full_ports[i]));
+            win->udp_pool_probe_done[i] = 1;
+        }
+        captured[0] = 0;
+        udp_pool_probe_tick(win, t0);
+        assert(win->udp_dest_hashed == 0);
+        assert(win->udp_multi_pool_seq == 1 && win->udp_dq_half == 2);
+        assert(strstr(captured, "multi-queue sequential across 3 queues") != NULL);
+
+        phone->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        phone->udp_dest_hashed = 1;
+        phone->udp_easy_escalated = 1;
+        assert(!op_addr_from_text(&phone->nat[OP_FAM_V4].observed, "111.55.209.206", 17672));
+
+        int tp = new_tunnel(phone, "0cadhjae-vmxWgc", 3301u, FASTP2P_TRANSPORT_QUIC, 1);
+        int tw = new_tunnel(win, "xiaomi14umao", 3301u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(tp >= 0 && tw >= 0);
+        tunnel *t_p = &phone->tunnels[tp];
+        tunnel *t_w = &win->tunnels[tw];
+        strcpy(t_p->mode, "udppunch");
+        strcpy(t_w->mode, "udppunch");
+        t_p->family = t_w->family = OP_FAM_V4;
+
+        t_p->mapped_port = t_p->mapped_ports[OP_FAM_V4] = 17672;
+        strcpy(t_p->mapped_ip, "111.55.209.206");
+        strcpy(t_p->mapped_text[OP_FAM_V4], "111.55.209.206");
+        t_p->probes[OP_FAM_V4].udp_ports[0] = 17672;
+        t_p->probes[OP_FAM_V4].udp_ports[1] = 21683;
+        t_p->probes[OP_FAM_V4].udp_ports[2] = 17673;
+        t_p->probes[OP_FAM_V4].udp_ports[3] = 21684;
+
+        t_w->mapped_port = t_w->mapped_ports[OP_FAM_V4] = 13512;
+        strcpy(t_w->mapped_ip, "58.220.188.10");
+        strcpy(t_w->mapped_text[OP_FAM_V4], "58.220.188.10");
+        t_w->probes[OP_FAM_V4].udp_ports[0] = 13513;
+        t_w->probes[OP_FAM_V4].udp_ports[1] = 27445;
+        t_w->probes[OP_FAM_V4].udp_ports[2] = 13514;
+        t_w->probes[OP_FAM_V4].udp_ports[3] = 27446;
+
+        json_object *j_p = json_object_new_object();
+        json_object *j_w = json_object_new_object();
+        op_ju(j_p, "coneNatPort", 17672);
+        op_ju(j_w, "coneNatPort", 13512);
+        t_p->udp_punch_kind = announce_sym_window(phone, t_p, j_p, OP_FAM_V4);
+        t_w->udp_punch_kind = announce_sym_window(win, t_w, j_w, OP_FAM_V4);
+
+        assert(op_integer(j_p, "udpDestHashed") == 1);
+        assert(t_p->own_udp_hashed_pool_count >= 2u);
+        assert(op_integer(j_w, "symDualSeq") == 1 && op_integer(j_w, "udpDestHashed") == 0);
+        assert(t_w->own_udp_seq_q_count == 4u);
+
+        t_p->udp_punch_order = t_w->udp_punch_order = 1;
+        assert(!tunnel_learn_peer(t_p, "58.220.188.10", 13512));
+        assert(!tunnel_learn_peer(t_w, "111.55.209.206", 17672));
+        learn_sym_window_client(phone, t_p, j_w);
+        learn_sym_window_client(win, t_w, j_p);
+        assert(t_p->sym_dual_seq == 1 && t_p->peer_udp_seq_q_count == 4u);
+        assert(t_w->peer_udp_dest_hashed == 1 && t_w->peer_udp_hashed_pool_count >= 2u);
+        assert(ordered_udp_role(phone, t_p) == UDP_PUNCH_RECEIVE);
+        assert(ordered_udp_role(win, t_w) == UDP_PUNCH_SEND);
+
+        json_object_put(j_p);
+        json_object_put(j_w);
+        close_tunnel(phone, tp, NULL);
+        close_tunnel(win, tw, NULL);
+        op_buffer_clear(&phone->ws_tx);
+        op_buffer_clear(&win->ws_tx);
+        free(phone);
+        free(win);
+    }
+
+    /* 2. Decimal-aligned 256-port PBA [30000..30255] (14.150.217.151) <-> 4-span pool (58.220.188.10)
+     * + card-half affinity (75%/25%) + hashed-vs-multiseq TCP lockstep mode. */
+    {
+        uint16_t ct_samples[5] = {30051, 30052, 30053, 30054, 30211};
+        fp_tcp_port_model ct_model;
+        assert(fp_tcp_classify_ports(ct_samples, 5, 0, &ct_model) == 0);
+        assert(ct_model.kind == FP_TCP_MAP_PBA_BLOCK);
+        uint16_t lo = 0, hi = 0;
+        assert(pba_anchor_bounds(&ct_model, 30051, &lo, &hi) == 1);
+        assert(lo == 30000u && hi == 30255u);
+
+        uint16_t ct_wrap[5] = {30198, 30199, 30005, 30006, 30007};
+        assert(fp_tcp_classify_ports(ct_wrap, 5, 0, &ct_model) == 0);
+        assert(ct_model.kind == FP_TCP_MAP_PBA_BLOCK);
+        assert(pba_anchor_bounds(&ct_model, 30198, &lo, &hi) == 1);
+        assert(lo == 30000u && hi == 30255u);
+
+        fastp2p_client *ct = calloc(1, sizeof(*ct));
+        fastp2p_client *win = calloc(1, sizeof(*win));
+        assert(ct && win);
+        probe_fds_closed(ct);
+        probe_fds_closed(win);
+        ct->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        win->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+
+        int t_ct = new_tunnel(ct, "0cadhjae-vmxWgc", 3302u, FASTP2P_TRANSPORT_TCP, 1);
+        int t_wn = new_tunnel(win, "xiaomi14umao", 3302u, FASTP2P_TRANSPORT_TCP, 0);
+        assert(t_ct >= 0 && t_wn >= 0);
+        tunnel *tc = &ct->tunnels[t_ct];
+        tunnel *tw = &win->tunnels[t_wn];
+        strcpy(tc->mode, "tcppunch");
+        strcpy(tw->mode, "tcppunch");
+        tc->family = tw->family = OP_FAM_V4;
+        tc->peer_id = op_node_id("0cadhjae-vmxWgc");
+        tw->peer_id = op_node_id("xiaomi14umao");
+
+        tc->mapped_port = 30051;
+        tc->tcp_own_pba_lo = 30000;
+        tc->tcp_own_pba_hi = 30255;
+        tc->peer_tcp_dependent = 1;
+        tc->peer_tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+        tc->peer_pool_addr_count = 1;
+        assert(!op_addr_from_text(&tc->peer_pool_addrs[0], "58.220.188.10", 0));
+        assert(!op_addr_from_text(&tc->peer_addr, "58.220.188.10", 14942));
+        tc->peer_pool_span_count = 4;
+        tc->peer_pool_dir = 1;
+        tc->peer_pool_lo[0] = 14947; tc->peer_pool_hi[0] = 15051;
+        tc->peer_pool_lo[1] = 20740; tc->peer_pool_hi[1] = 20844;
+        tc->peer_pool_lo[2] = 36115; tc->peer_pool_hi[2] = 36219;
+        tc->peer_pool_lo[3] = 58089; tc->peer_pool_hi[3] = 58193;
+
+        tw->mapped_port = 14942;
+        tw->peer_tcp_dependent = 1;
+        tw->peer_tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+        tw->peer_tcp_last_port = 30211;
+        tw->peer_tcp_pba_lo = 30000;
+        tw->peer_tcp_pba_hi = 30255;
+        assert(!op_addr_from_text(&tw->peer_addr, "14.150.217.151", 30051));
+
+        tc->punch_role = punch_role_decide(ct, tc);
+        tw->punch_role = punch_role_decide(win, tw);
+        assert(tc->punch_role == TCP_PUNCH_OPENER);
+        assert(tw->punch_role == TCP_PUNCH_DIALER);
+
+        /* Pool prefix must remain active on Pass 2+ even when peer has 4 spans! */
+        tc->spray_passes = 2u;
+        unsigned pref = tcp_birthday_pool_prefix(tc, 2u, 80u);
+        assert(pref == 60u);
+
+        /* Card-half affinity: note inbound from 58.220.188.10:40390 (Card 1 >= 32768)
+         * and verify 75% of AUTO pool prefix targets Card 1! */
+        op_addr seen_hi;
+        assert(!op_addr_from_text(&seen_hi, "58.220.188.10", 40390));
+        blade_affinity_note(ct, tc->peer_id, &seen_hi, mono());
+        tc->tcp_own_pba_lo = tc->tcp_own_pba_hi = 0;
+        static const uint16_t cm_hashed_tcp[8] = {
+            9360, 18902, 20389, 21869, 27213, 36120, 45474, 57948
+        };
+        ct->tcp_nat.family[OP_FAM_V4].collected = 8;
+        ct->tcp_nat.family[OP_FAM_V4].samples = 8;
+        ct->tcp_nat.family[OP_FAM_V4].destinations = 8;
+        for (unsigned i = 0; i < 8; ++i)
+            assert(!op_addr_from_text(&ct->tcp_nat.family[OP_FAM_V4].mapped[i],
+                                      "111.55.209.206", cm_hashed_tcp[i]));
+        tc->punch_role = TCP_PUNCH_AUTO;
+        tc->peer_tcp_multi_subpool = 1;
+        assert(tcp_hashed_vs_multiseq_mode(ct, tc) == 1);
+        assert(tcp_pinned_pool_mode(ct, tc) == 0);
+        tw->punch_role = TCP_PUNCH_AUTO;
+        tw->own_tcp_multi_subpool = 1;
+        tw->peer_tcp_dest_hashed = 1;
+        tw->peer_tcp_pba_lo = tw->peer_tcp_pba_hi = 0;
+        assert(tcp_multiseq_vs_hashed_mode(win, tw) == 1);
+        unsigned pref_auto = tcp_birthday_pool_prefix(tc, 0u, 1024u);
+        assert(pref_auto == 1024u);
+        unsigned hi_cnt = 0, lo_cnt = 0;
+        for (unsigned idx = 0; idx < pref_auto; ++idx) {
+            op_addr tgt = {0};
+            assert(tcp_birthday_pool_target_client(ct, tc, 0u, 0.5, idx, pref_auto, &tgt, NULL) == 0);
+            if (op_addr_port(&tgt) >= 32768u)
+                ++hi_cnt;
+            else
+                ++lo_cnt;
+        }
+        assert(hi_cnt >= (pref_auto * 70u) / 100u && lo_cnt > 0u);
+
+        close_tunnel(ct, t_ct, NULL);
+        close_tunnel(win, t_wn, NULL);
+        free(ct);
+        free(win);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -7367,5 +7581,6 @@ int main(void) {
     cone_role_sync_4engine_adm_and_ipv6_fast_skip();
     dest_hashed_udp_pool_and_dyadic_comb();
     half_range_multiseq_vs_dest_hashed_and_tcp_isolation();
+    full_range_4subpool_multiseq_and_decimal_pba_lockstep();
     return 0;
 }

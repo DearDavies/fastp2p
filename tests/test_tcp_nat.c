@@ -640,12 +640,73 @@ static void waterfall_port_model_and_blade_sampling(void) {
     }
 }
 
+static void decimal_pba_and_subpool_sampling(void) {
+    fp_tcp_port_model model;
+    /* Live 14.150.217.151 China Telecom 2-pointer decimal-aligned 256-port PBA [30000..30255]. */
+    uint16_t ct_pba1[] = {30051, 30052, 30053, 30054, 30211};
+    assert(fp_tcp_classify_ports(ct_pba1, 5, 0, &model) == 0);
+    assert(model.kind == FP_TCP_MAP_PBA_BLOCK);
+    assert(model.block_lo == 30000 && model.block_hi == 30255 && model.block_size == 256);
+
+    uint16_t ct_pba2[] = {30198, 30199, 30005, 30006, 30007};
+    assert(fp_tcp_classify_ports(ct_pba2, 5, 0, &model) == 0);
+    assert(model.kind == FP_TCP_MAP_PBA_BLOCK);
+    assert(model.block_lo == 30000 && model.block_hi == 30255 && model.block_size == 256);
+
+    /* Live 58.220.188.10 4-subpool catalog (9 samples across 8 destination IPs -> 4 clusters). */
+    fp_tcp_family win_cat = {0};
+    op_addr gw;
+    assert(!op_addr_from_text(&gw, "139.199.4.226", 27180));
+    static const char *win_dests[9] = {
+        "139.199.4.226", "139.199.4.226", "143.198.60.79",
+        "139.5.164.39",  "52.52.70.85",   "52.26.251.34",
+        "144.76.136.87", "88.99.67.241",  "94.130.130.49"
+    };
+    static const uint16_t win_dports[9] = {
+        27180, 27181, 3478, 3478, 3478, 3478, 3478, 3478, 3478
+    };
+    static const uint16_t win_mports[9] = {
+        22352, 22353, 16884, 58035, 36062, 36073, 36075, 36115, 58089
+    };
+    win_cat.samples = 9;
+    win_cat.destinations = 8;
+    win_cat.target_count = 9;
+    for (unsigned i = 0; i < 9; ++i) {
+        assert(!op_addr_from_text(&win_cat.targets[i].address, win_dests[i], win_dports[i]));
+        win_cat.targets[i].stun = win_dports[i] == 3478;
+        win_cat.target_used[i] = win_cat.targets[i].address;
+        assert(!op_addr_from_text(&win_cat.mapped[i], "58.220.188.10", win_mports[i]));
+    }
+    fp_tcp_family *sub = fp_tcp_subpool_sample_start(&win_cat, &gw);
+    assert(sub != NULL);
+    assert(sub->target_count == 6 && !sub->sequential);
+    assert(sub->targets[0].stun == 0 && sub->targets[1].stun == 0);
+    assert(sub->targets[2].stun == 1 && sub->targets[3].stun == 1 && sub->targets[4].stun == 1);
+    fp_tcp_punch_sample_free(sub);
+
+    /* 111.55.209.206 RFC 6056 hashed catalog (9 clusters) must NOT trigger subpool sampler. */
+    fp_tcp_family cm_cat = win_cat;
+    static const uint16_t cm_mports[9] = {
+        63339, 45474, 65296, 20389, 57948, 9360, 27213, 18902, 36120
+    };
+    for (unsigned i = 0; i < 9; ++i)
+        assert(!op_addr_from_text(&cm_cat.mapped[i], "111.55.209.206", cm_mports[i]));
+    assert(fp_tcp_subpool_sample_start(&cm_cat, &gw) == NULL);
+
+    /* 14.150.217.151 compact PBA catalog (span <= 256) must NOT trigger subpool sampler. */
+    fp_tcp_family pba_cat = win_cat;
+    for (unsigned i = 0; i < 9; ++i)
+        assert(!op_addr_from_text(&pba_cat.mapped[i], "14.150.217.151", (uint16_t)(30010 + i * 20)));
+    assert(fp_tcp_subpool_sample_start(&pba_cat, &gw) == NULL);
+}
+
 int main(void) {
     assert(!op_platform_init());parser();private_gateway_is_not_a_destination();config();real_echo(0,0);real_echo(1,0);real_echo(0,1);
     six_probes_at_once();samples_keep_target_order();one_failed_target_still_completes_the_batch();
     resolver_worker_starts_by_default();resolver_answers_keep_order_and_drop_duplicates();
     slow_resolver_does_not_block_the_step_loop();reconfigure_does_not_wait_for_a_lookup();
     step_stats_record_a_slow_step();waterfall_port_model_and_blade_sampling();
+    decimal_pba_and_subpool_sampling();
     witness_resolution_is_spread_over_the_step_loop();unresolvable_witness_is_skipped();
     witness_walk_keeps_order_and_drops_duplicates();
     puts("TCP STUN framing, transaction validation, configuration, fragmented echo, same-port sampling, "

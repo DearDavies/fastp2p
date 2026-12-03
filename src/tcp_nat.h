@@ -153,6 +153,8 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
                           fp_tcp_port_model *out);
 /* Fresh parallel probe across each distinct mapped public IP (blade) seen in catalog. */
 fp_tcp_family *fp_tcp_blade_sample_start(const fp_tcp_family *catalog, unsigned max_blades);
+/* Fresh parallel probe across gateway + distinct port sub-pools of a single-IP CGNAT. */
+fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const op_addr *gateway);
 /* 0 while running, 1 on completion. */
 int fp_tcp_blade_sample_step(fp_tcp_family *sample, uint64_t now);
 /* Harvest any partial responses and close all held sockets on an early deadline. */

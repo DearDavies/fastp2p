@@ -27,29 +27,46 @@ static int socket_error(void) {
     case WSAEINTR:
         errno = EINTR;
         break;
+    case WSAENETUNREACH:
+    case WSAENETDOWN:
+    case ERROR_NETWORK_UNREACHABLE:
+        errno = ENETUNREACH;
+        break;
+    case WSAEHOSTUNREACH:
+    case WSAEHOSTDOWN:
+    case ERROR_HOST_UNREACHABLE:
+        errno = EHOSTUNREACH;
+        break;
     case WSAECONNREFUSED:
+    case ERROR_PORT_UNREACHABLE:
+    case ERROR_CONNECTION_REFUSED:
         errno = ECONNREFUSED;
         break;
     case WSAECONNRESET:
+    case ERROR_NETNAME_DELETED:
         errno = ECONNRESET;
         break;
     case WSAECONNABORTED:
         errno = ECONNABORTED;
         break;
     case WSAETIMEDOUT:
+    case ERROR_SEM_TIMEOUT:
         errno = ETIMEDOUT;
         break;
     case WSAEADDRINUSE:
         errno = EADDRINUSE;
         break;
+    case WSAEADDRNOTAVAIL:
+        errno = EADDRNOTAVAIL;
+        break;
     case WSAEACCES:
         errno = EACCES;
         break;
-    case WSAENETUNREACH:
-        errno = ENETUNREACH;
+    case WSAENOBUFS:
+        errno = ENOBUFS;
         break;
-    case WSAEHOSTUNREACH:
-        errno = EHOSTUNREACH;
+    case WSAEMFILE:
+        errno = EMFILE;
         break;
     case WSAENOTCONN:
         errno = ENOTCONN;
