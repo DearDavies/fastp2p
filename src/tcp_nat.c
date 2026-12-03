@@ -1025,10 +1025,38 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
             return 0;
         }
     }
-    /* Stage 3: CGNAT aligned PBA block (binary power-of-2 or carrier decimal 1000-base) */
+    /* Stage 3: CGNAT aligned PBA block (binary power-of-2, carrier decimal 1000-base,
+     * or tight unaligned 128/256-port subscriber block crossing a binary boundary) */
     uint32_t span = (uint32_t)max_p - (uint32_t)min_p;
     static const uint16_t pba_sizes[] = {64, 128, 256, 512, 1024, 2048, 4096};
     if (n >= 4) {
+        uint16_t sorted_p[FP_TCP_PROBE_MAX + 1];
+        size_t un = 0;
+        for (size_t i = 0; i < n && un < FP_TCP_PROBE_MAX + 1; ++i) {
+            uint16_t p = ports[i];
+            size_t pos = un;
+            int dup = 0;
+            for (size_t j = 0; j < un; ++j) {
+                if (sorted_p[j] == p) {
+                    dup = 1;
+                    break;
+                }
+                if (p < sorted_p[j]) {
+                    pos = j;
+                    break;
+                }
+            }
+            if (!dup) {
+                for (size_t j = un; j > pos; --j)
+                    sorted_p[j] = sorted_p[j - 1];
+                sorted_p[pos] = p;
+                ++un;
+            }
+        }
+        unsigned seq_adj = 0;
+        for (size_t i = 1; i < un; ++i)
+            if ((uint32_t)sorted_p[i] - (uint32_t)sorted_p[i - 1] <= 2u)
+                ++seq_adj;
         uint32_t base_1000 = ((uint32_t)min_p / 1000u) * 1000u;
         for (size_t k = 0; k < sizeof(pba_sizes) / sizeof(pba_sizes[0]); ++k) {
             uint16_t B = pba_sizes[k];
@@ -1049,6 +1077,7 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
             }
             if (fit) {
                 if (!dec_aligned && n < 6 && span < (uint32_t)(B / 3u) &&
+                    !(B == 128u && seq_adj >= 2u && span >= 32u) &&
                     k + 1 < sizeof(pba_sizes) / sizeof(pba_sizes[0])) {
                     uint16_t B2 = pba_sizes[k + 1];
                     uint32_t lo2 = (uint32_t)min_p & ~((uint32_t)B2 - 1u);
@@ -1064,6 +1093,27 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
                         lo = lo2;
                         hi = hi2;
                     }
+                }
+                if (B > 128u && span <= 124u && (n >= 8 || (seq_adj >= 2u && span >= 48u))) {
+                    uint32_t pad = (127u - span) / 2u;
+                    uint32_t tlo = (uint32_t)min_p > FP_EPHEMERAL_MIN + pad
+                                       ? (uint32_t)min_p - pad
+                                       : FP_EPHEMERAL_MIN;
+                    if (tlo + 127u > FP_EPHEMERAL_MAX)
+                        tlo = FP_EPHEMERAL_MAX - 127u;
+                    B = 128u;
+                    lo = tlo;
+                    hi = tlo + 127u;
+                } else if (B > 256u && span > 124u && span <= 248u && (n >= 8 || seq_adj >= 2u)) {
+                    uint32_t pad = (255u - span) / 2u;
+                    uint32_t tlo = (uint32_t)min_p > FP_EPHEMERAL_MIN + pad
+                                       ? (uint32_t)min_p - pad
+                                       : FP_EPHEMERAL_MIN;
+                    if (tlo + 255u > FP_EPHEMERAL_MAX)
+                        tlo = FP_EPHEMERAL_MAX - 255u;
+                    B = 256u;
+                    lo = tlo;
+                    hi = tlo + 255u;
                 }
                 out->kind = FP_TCP_MAP_PBA_BLOCK;
                 out->block_lo = (uint16_t)lo;

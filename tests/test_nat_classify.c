@@ -7303,6 +7303,214 @@ static void full_range_4subpool_multiseq_and_decimal_pba_lockstep(void) {
     }
 }
 
+static void unaligned_128_pba_dual_tip_and_subpool_dir_lockstep(void) {
+    fastp2p_client *phone = calloc(1, sizeof(*phone));
+    fastp2p_client *win = calloc(1, sizeof(*win));
+    assert(phone && win);
+    probe_fds_closed(phone);
+    probe_fds_closed(win);
+    strcpy(phone->local_ip[OP_FAM_V4], "127.0.0.1");
+    strcpy(win->local_ip[OP_FAM_V4], "127.0.0.1");
+    phone->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+    win->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+
+    /* 1. Startup TCP + UDP catalog on 183.37.32.37 ([32148..32275] straddling 32256):
+     * cumulative envelope locks exact 128-port PBA across all rounds without shrinking
+     * to 64, inflating to 256, or splitting across 32256 into 512. */
+    static const uint16_t cat_tcp[10] = {
+        32180, 32263, 32181, 32182, 32184, 32183, 32265, 32264, 32186, 32267
+    };
+    phone->tcp_nat.family[OP_FAM_V4].samples = 10;
+    phone->tcp_nat.family[OP_FAM_V4].destinations = 9;
+    for (unsigned i = 0; i < 10; ++i) {
+        assert(!op_addr_from_text(&phone->tcp_nat.family[OP_FAM_V4].mapped[i],
+                                  "183.37.32.37", cat_tcp[i]));
+        tcp_pba_env_note(phone, "183.37.32.37", cat_tcp[i]);
+    }
+    static const uint16_t r3_ports[5] = {32149, 32150, 32255, 32256, 32151};
+    for (unsigned i = 0; i < 5; ++i)
+        tcp_pba_env_note(phone, "183.37.32.37", r3_ports[i]);
+    tcp_pba_env_note(phone, "183.37.32.37", 32273);
+
+    uint16_t env_lo = 0, env_hi = 0;
+    assert(tcp_pba_env_bounds(phone, "183.37.32.37", 32253, &env_lo, &env_hi) == 1);
+    assert((unsigned)(env_hi - env_lo + 1u) == 128u);
+    assert(env_lo <= 32149u && env_hi >= 32273u);
+
+    /* Full-range 58.220.188.10 must immediately mark tcp_pba_env_wide and reject PBA. */
+    static const uint16_t win_wide[4] = {16884, 22352, 36062, 58089};
+    for (unsigned i = 0; i < 4; ++i)
+        tcp_pba_env_note(win, "58.220.188.10", win_wide[i]);
+    assert(win->tcp_pba_env_wide == 1);
+    assert(tcp_pba_env_bounds(win, "58.220.188.10", 56015, &env_lo, &env_hi) == 0);
+
+    /* 2. Subpool sampler on 58.220.188.10 with 1 sample per subpool MUST set pool_dir=1
+     * and own_tcp_multi_subpool=1 even when all 4 queues are already covered! */
+    int tw_i = new_tunnel(win, "xiaomi14umao", 3401u, FASTP2P_TRANSPORT_TCP, 0);
+    int tp_i = new_tunnel(phone, "0cadhjae-vmxWgc", 3401u, FASTP2P_TRANSPORT_TCP, 1);
+    assert(tw_i >= 0 && tp_i >= 0);
+    tunnel *tw = &win->tunnels[tw_i];
+    tunnel *tp = &phone->tunnels[tp_i];
+    strcpy(tw->mode, "tcppunch");
+    strcpy(tp->mode, "tcppunch");
+    tw->tcp_v2 = tp->tcp_v2 = 1;
+    tw->family = tp->family = OP_FAM_V4;
+    tw->peer_id = op_node_id("xiaomi14umao");
+    tp->peer_id = op_node_id("0cadhjae-vmxWgc");
+
+    tw->state = T_TCP_SAMPLE;
+    tw->deadline = mono() + 10 * NS;
+    tw->tcp_sample_subpools = 1;
+    {
+        op_socket wlp = socket_bound(0, "127.0.0.1", 0, 1);
+        assert(wlp >= 0);
+        tw->local_port = socket_port(wlp);
+        op_close(wlp);
+    }
+    strcpy(tw->mapped_ip, "58.220.188.10");
+    strcpy(tw->mapped_text[OP_FAM_V4], "58.220.188.10");
+    tw->mapped_port = tw->mapped_ports[OP_FAM_V4] = 6724;
+    tw->tcp_sample = calloc(1, sizeof(*tw->tcp_sample));
+    assert(tw->tcp_sample);
+    tw->tcp_sample->fd = -1;
+    for (unsigned i = 0; i < FP_TCP_PROBE_MAX; ++i)
+        tw->tcp_sample->held[i] = -1;
+    for (unsigned i = 0; i < FP_TCP_PROBE_SLOTS; ++i) {
+        tw->tcp_sample->slots[i].fd = -1;
+        tw->tcp_sample->slots[i].target = -1;
+    }
+    tw->tcp_sample->prepared = 1;
+    tw->tcp_sample->phase = 1;
+    tw->tcp_sample->target_count = 4;
+    tw->tcp_sample->next_target = 4;
+    static const uint16_t sub_p[4] = {15900, 39888, 56015, 6732};
+    for (unsigned i = 0; i < 4; ++i) {
+        char dip[32];
+        snprintf(dip, sizeof(dip), "52.52.70.%u", 10u + i);
+        assert(!op_addr_from_text(&tw->tcp_sample->targets[i].address, dip, 3478));
+        assert(!op_addr_from_text(&tw->tcp_sample->cycle_mapped[i], "58.220.188.10", sub_p[i]));
+        tw->tcp_sample->cycle_ok[i] = 1;
+    }
+    tick_tunnel(win, tw_i, mono());
+    assert(tw->pool_span_count >= 3u);
+    assert(tw->pool_dir == 1);
+    assert(tw->own_tcp_multi_subpool == 1);
+
+    /* 3. Dual PBA pointer tips (Round 2: mapped=32198, samples={32242,32243,32244,32199}
+     * where both mapped_port and last_port landed on Pointer 1) publish BOTH tips! */
+    strcpy(tp->mapped_ip, "183.37.32.37");
+    tp->mapped_port = tp->mapped_ports[OP_FAM_V4] = 32198;
+    tp->tcp_last_port = 32199;
+    uint16_t r2_sports[5] = {32198, 32242, 32243, 32244, 32199};
+    assert(detect_tcp_pba_block(phone, tp, &tp->tcp_own_pba_lo, &tp->tcp_own_pba_hi) == 1);
+    assert((unsigned)(tp->tcp_own_pba_hi - tp->tcp_own_pba_lo + 1u) == 128u);
+    compute_pba_tips(r2_sports, 5, tp->tcp_own_pba_lo, tp->tcp_own_pba_hi,
+                     &tp->tcp_own_pba_tip1, &tp->tcp_own_pba_tip2);
+    assert(tp->tcp_own_pba_tip1 == 32199u && tp->tcp_own_pba_tip2 == 32244u);
+
+    json_object *j_phone = json_object_new_object();
+    json_object *j_win = json_object_new_object();
+    publish_tcp_mapping(phone, tp, j_phone);
+    publish_tcp_mapping(win, tw, j_win);
+    publish_tcp_pool(win, tw, j_win);
+    assert(op_integer(j_phone, "tcpPbaTip1") == 32199u);
+    assert(op_integer(j_phone, "tcpPbaTip2") == 32244u);
+    assert(op_integer(j_win, "tcpPoolDir") == 1u);
+    assert(op_integer(j_win, "tcpMultiSubpool") == 1u);
+
+    tp->peer_tcp_dependent = tw->peer_tcp_dependent = 1;
+    assert(!op_addr_from_text(&tp->peer_addr, "58.220.188.10", 6724));
+    assert(!op_addr_from_text(&tw->peer_addr, "183.37.32.37", 32198));
+    tw->remote_ports[OP_FAM_V4] = 32198;
+    tp->remote_ports[OP_FAM_V4] = 6724;
+    learn_tcp_mapping_client(phone, tp, j_win);
+    learn_tcp_mapping_client(win, tw, j_phone);
+    assert(tp->peer_pool_dir == 1 && tp->peer_tcp_multi_subpool == 1);
+    assert(tw->peer_tcp_pba_tip1 == 32199u && tw->peer_tcp_pba_tip2 == 32244u);
+    assert(punch_role_decide(phone, tp) == TCP_PUNCH_OPENER);
+    assert(punch_role_decide(win, tw) == TCP_PUNCH_DIALER);
+    tp->punch_role = TCP_PUNCH_OPENER;
+    tw->punch_role = TCP_PUNCH_DIALER;
+
+    /* Pass 2+ pool_prefix MUST stay 30 (never dropping to 0 like before)! */
+    assert(tcp_tunnel_spray_cap(phone, tp) == 40u);
+    assert(tcp_birthday_pool_prefix(tp, 0u, 40u) == 30u);
+    assert(tcp_birthday_pool_prefix(tp, 3u, 40u) == 30u);
+
+    /* 4. QUIC Card-1 affinity (43891 >= 32768) steers >=80% of OPENER pool SYNs to Card 1
+     * at dense stride=1 around +85, intersecting DIALER's prime-23 downward tip sweep! */
+    op_addr quic_peer;
+    assert(!op_addr_from_text(&quic_peer, "58.220.188.10", 43891));
+    blade_affinity_note(phone, tp->peer_id, &quic_peer, mono());
+    tp->spray_launch_elapsed_s = 0.5;
+    unsigned card1_cnt = 0;
+    uint16_t op_w[30], op_m[30];
+    for (unsigned idx = 0; idx < 30u; ++idx) {
+        op_addr out = {0};
+        assert(tcp_birthday_pool_target_client(phone, tp, 0u, 0.5, idx, 30u, &out, NULL) == 0);
+        op_w[idx] = op_addr_port(&out);
+        if (op_w[idx] >= 32768u)
+            ++card1_cnt;
+        /* Simulate 183.37.32.37 dual-pointer CGNAT +1 allocation from tip1=32199 / tip2=32244. */
+        op_m[idx] = (idx & 1u) ? (uint16_t)(32244u + (idx / 2u) + 1u)
+                               : (uint16_t)(32199u + (idx / 2u) + 1u);
+    }
+    assert(card1_cnt >= 24u);
+
+    /* Simulate 58.220.188.10 DIALER 512-socket rotation on Card 1 across ALL 7 possible
+     * background-drift phases (39888 + 20..26 & 56015 + 20..26) and verify 100% 5-tuple
+     * (m, w) collision for EVERY drift phase AND 100% in-PBA targets! */
+    unsigned pba_span = (unsigned)(tw->peer_tcp_pba_hi - tw->peer_tcp_pba_lo + 1u);
+    uint16_t pba_mid = (uint16_t)(tw->peer_tcp_pba_lo + pba_span / 2u);
+    for (unsigned phase_shift = 0; phase_shift < 7u; ++phase_shift) {
+        int hit_5tuple = 0;
+        uint16_t q0_tip = (uint16_t)(39888u + 20u + phase_shift);
+        uint16_t q1_tip = (uint16_t)(56015u + 20u + phase_shift);
+        for (unsigned i = 0; i < 512u; ++i) {
+            uint16_t dst_p;
+            if (i < 384u) {
+                uint16_t base = (i & 1u) ? tw->peer_tcp_pba_tip2 : tw->peer_tcp_pba_tip1;
+                unsigned step_k = i / 2u;
+                unsigned cyc = step_k / 7u;
+                unsigned off = 4u + ((step_k * 5u) % 7u);
+                if (cyc & 1u) {
+                    unsigned hspan = pba_span / 2u;
+                    uint16_t hlo = base < pba_mid ? tw->peer_tcp_pba_lo : pba_mid;
+                    dst_p = (uint16_t)(hlo + (((unsigned)(base - hlo) + off) % hspan));
+                } else {
+                    dst_p = (uint16_t)(tw->peer_tcp_pba_lo +
+                                       (((unsigned)(base - tw->peer_tcp_pba_lo) + off) % pba_span));
+                }
+            } else {
+                dst_p = tcp_birthday_port(tw, (tw->tcp_birthday_cursor++) % pba_span);
+            }
+            assert(dst_p >= tw->peer_tcp_pba_lo && dst_p <= tw->peer_tcp_pba_hi);
+            uint16_t w_i = (i & 1u) ? (uint16_t)(q1_tip + (i / 2u) + 1u)
+                                    : (uint16_t)(q0_tip + (i / 2u) + 1u);
+            for (unsigned k = 0; k < 25u; ++k) {
+                if (op_w[k] == w_i && op_m[k] == dst_p)
+                    hit_5tuple = 1;
+            }
+        }
+        assert(hit_5tuple == 1);
+    }
+
+    /* Even after 2048 cursor increments (16 rotations), in-PBA modulo stays 100% inside PBA! */
+    for (unsigned r = 0; r < 2048u; ++r) {
+        uint16_t dp = tcp_birthday_port(tw, (tw->tcp_birthday_cursor++) % pba_span);
+        assert(dp >= tw->peer_tcp_pba_lo && dp <= tw->peer_tcp_pba_hi);
+    }
+
+    json_object_put(j_phone);
+    json_object_put(j_win);
+    close_tunnel(phone, tp_i, NULL);
+    close_tunnel(win, tw_i, NULL);
+    op_buffer_clear(&phone->ws_tx);
+    op_buffer_clear(&win->ws_tx);
+    free(phone);
+    free(win);
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -7582,5 +7790,6 @@ int main(void) {
     dest_hashed_udp_pool_and_dyadic_comb();
     half_range_multiseq_vs_dest_hashed_and_tcp_isolation();
     full_range_4subpool_multiseq_and_decimal_pba_lockstep();
+    unaligned_128_pba_dual_tip_and_subpool_dir_lockstep();
     return 0;
 }

@@ -698,6 +698,29 @@ static void decimal_pba_and_subpool_sampling(void) {
     for (unsigned i = 0; i < 9; ++i)
         assert(!op_addr_from_text(&pba_cat.mapped[i], "14.150.217.151", (uint16_t)(30010 + i * 20)));
     assert(fp_tcp_subpool_sample_start(&pba_cat, &gw) == NULL);
+
+    /* Live 183.37.32.37 unaligned 128-port CGNAT PBA [32148..32275] straddling 32256 (0x7E00):
+     * must classify as tight block_size == 128 (never 256 or 512). */
+    uint16_t ct_unaligned_cat[10] = {
+        32180, 32263, 32181, 32182, 32184, 32183, 32265, 32264, 32186, 32267
+    };
+    assert(fp_tcp_classify_ports(ct_unaligned_cat, 10, 0, &model) == 0);
+    assert(model.kind == FP_TCP_MAP_PBA_BLOCK && model.block_size == 128);
+    assert(model.block_lo <= 32180 && model.block_hi >= 32267);
+
+    uint16_t ct_r3[5] = {32149, 32150, 32255, 32256, 32151};
+    assert(fp_tcp_classify_ports(ct_r3, 5, 0, &model) == 0);
+    assert(model.kind == FP_TCP_MAP_PBA_BLOCK && model.block_size == 128);
+    assert(model.block_lo <= 32149 && model.block_hi >= 32256);
+
+    uint16_t ct_r8[5] = {32187, 32226, 32227, 32228, 32188};
+    assert(fp_tcp_classify_ports(ct_r8, 5, 0, &model) == 0);
+    assert(model.kind == FP_TCP_MAP_PBA_BLOCK && model.block_size == 128);
+
+    uint16_t ct_r10[5] = {32206, 32207, 32271, 32208, 32209};
+    assert(fp_tcp_classify_ports(ct_r10, 5, 0, &model) == 0);
+    assert(model.kind == FP_TCP_MAP_PBA_BLOCK && model.block_size == 128);
+    assert(model.block_lo <= 32206 && model.block_hi >= 32271);
 }
 
 int main(void) {
