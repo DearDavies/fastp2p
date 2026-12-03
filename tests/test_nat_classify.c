@@ -6443,6 +6443,236 @@ static void dual_queue_udp_cross_sweep_and_tcp_pinned_long_hold(void) {
     }
 }
 
+static void cone_role_sync_4engine_adm_and_ipv6_fast_skip(void) {
+    /* 1. Regression for 09:23:01 / 09:42:34 nettestserver <-> xiaomi14umao role desync:
+     *    when a 2-queue NAT4 probe lands 4-and-0 on Queue A (udp_alternate_mapping == 0)
+     *    while cross-round memory supplies symAltBase from Queue B, BOTH sides must agree
+     *    on complementary roles (Sym = SEND, Cone = RECEIVE), never RECEIVE/RECEIVE. */
+    {
+        fastp2p_client *mob = calloc(1, sizeof(*mob));
+        fastp2p_client *cone = calloc(1, sizeof(*cone));
+        assert(mob && cone);
+        strcpy(mob->local_ip[OP_FAM_V4], "0.0.0.0");
+        strcpy(cone->local_ip[OP_FAM_V4], "0.0.0.0");
+        mob->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        cone->nat[OP_FAM_V4].type = NAT_CONE;
+
+        /* Seed Queue B (18475) in mob's multi-queue tracker from prior round. */
+        uint64_t now = mono();
+        strcpy(mob->udp_dq_ip, "111.55.209.206");
+        mob->udp_dq_half = 1;
+        mob->udp_dq_port[0] = 14200;
+        mob->udp_dq_at[0] = now;
+        mob->udp_dq_port[1] = 18475;
+        mob->udp_dq_at[1] = now;
+
+        int tm = new_tunnel(mob, "nettestserver", 2001u, FASTP2P_TRANSPORT_QUIC, 1);
+        int tc = new_tunnel(cone, "xiaomi14umao", 2001u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(tm >= 0 && tc >= 0);
+        tunnel *um = &mob->tunnels[tm], *uc = &cone->tunnels[tc];
+        strcpy(um->mode, "udppunch");
+        strcpy(uc->mode, "udppunch");
+        um->family = uc->family = OP_FAM_V4;
+        um->mapped_port = um->mapped_ports[OP_FAM_V4] = 14211;
+        strcpy(um->mapped_ip, "111.55.209.206");
+        strcpy(um->mapped_text[OP_FAM_V4], "111.55.209.206");
+        const uint16_t mob_4and0[4] = {14211, 14212, 14213, 14214};
+        for (int i = 0; i < 4; ++i) {
+            um->probes[OP_FAM_V4].udp_ports[i] = mob_4and0[i];
+            um->probes[OP_FAM_V4].udp_ips[i] = 0x6F37D1CEu;
+        }
+        assert(udp_alternate_mapping(&um->probes[OP_FAM_V4]) == 0);
+
+        uc->mapped_port = uc->mapped_ports[OP_FAM_V4] = 55886;
+        strcpy(uc->mapped_ip, "113.220.112.171");
+        strcpy(uc->mapped_text[OP_FAM_V4], "113.220.112.171");
+
+        json_object *offer = json_object_new_object();
+        op_ju(offer, "coneNatPort", 14211);
+        um->udp_punch_kind = announce_sym_window(mob, um, offer, OP_FAM_V4);
+        assert(op_integer(offer, "symAltBase") == 18475);
+        assert(op_integer(offer, "symDualSeq") == 1);
+
+        assert(!tunnel_learn_peer(uc, "111.55.209.206", 14211));
+        assert(!tunnel_learn_peer(um, "113.220.112.171", 55886));
+        um->udp_dual_punch = uc->udp_dual_punch = 1;
+        um->udp_punch_order = uc->udp_punch_order = 1;
+        um->udp_peer_cone = 1;
+        learn_sym_window_client(cone, uc, offer);
+        assert(ordered_udp_role(cone, uc) == UDP_PUNCH_RECEIVE);
+        assert(ordered_udp_role(mob, um) == UDP_PUNCH_SEND);
+
+        /* Also verify escalated mode (udp_dual_punch == 0): Cone = SEND, Mob = RECEIVE. */
+        um->udp_dual_punch = uc->udp_dual_punch = 0;
+        assert(ordered_udp_role(cone, uc) == UDP_PUNCH_SEND);
+        assert(ordered_udp_role(mob, um) == UDP_PUNCH_RECEIVE);
+
+        json_object_put(offer);
+        close_tunnel(mob, tm, NULL);
+        close_tunnel(cone, tc, NULL);
+        op_buffer_clear(&mob->ws_tx);
+        op_buffer_clear(&cone->ws_tx);
+        free(mob);
+        free(cone);
+    }
+
+    /* 2. 4-Engine 3-Tuple ADM (58.220.188.10) <-> 2-Queue Sequential (111.55.209.206) UDP:
+     *    aux_ports discover all 4 engines, publish symSeqQueues[4], and cross-sweep hits 100%. */
+    {
+        fastp2p_client *adm4 = calloc(1, sizeof(*adm4));
+        fastp2p_client *mob2 = calloc(1, sizeof(*mob2));
+        assert(adm4 && mob2);
+        strcpy(adm4->local_ip[OP_FAM_V4], "0.0.0.0");
+        strcpy(mob2->local_ip[OP_FAM_V4], "0.0.0.0");
+        adm4->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        adm4->nat[OP_FAM_V4].udp_addr_only = 1;
+        mob2->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+
+        int ta = new_tunnel(adm4, "xiaomi14umao", 2002u, FASTP2P_TRANSPORT_QUIC, 0);
+        int tb = new_tunnel(mob2, "0cadhjae-vmxWgc", 2002u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(ta >= 0 && tb >= 0);
+        tunnel *ua = &adm4->tunnels[ta], *ub = &mob2->tunnels[tb];
+        strcpy(ua->mode, "udppunch");
+        strcpy(ub->mode, "udppunch");
+        ua->family = ub->family = OP_FAM_V4;
+
+        ua->mapped_port = ua->mapped_ports[OP_FAM_V4] = 10668;
+        strcpy(ua->mapped_ip, "58.220.188.10");
+        strcpy(ua->mapped_text[OP_FAM_V4], "58.220.188.10");
+        for (int i = 0; i < 4; ++i) {
+            ua->probes[OP_FAM_V4].udp_ports[i] = 10668; /* 3-tuple ADM repeats same port! */
+            ua->probes[OP_FAM_V4].udp_ips[i] = 0x3ADCBC0Au;
+        }
+        const uint16_t aux3[3] = {2345, 15581, 26338};
+        for (int k = 0; k < 3; ++k) {
+            ua->probes[OP_FAM_V4].udp_aux_ports[k] = aux3[k];
+            ua->probes[OP_FAM_V4].udp_aux_ips[k] = 0x3ADCBC0Au;
+        }
+
+        ub->mapped_port = ub->mapped_ports[OP_FAM_V4] = 14469;
+        strcpy(ub->mapped_ip, "111.55.209.206");
+        strcpy(ub->mapped_text[OP_FAM_V4], "111.55.209.206");
+        const uint16_t mob_q[4] = {14469, 14470, 18945, 18946};
+        for (int i = 0; i < 4; ++i) {
+            ub->probes[OP_FAM_V4].udp_ports[i] = mob_q[i];
+            ub->probes[OP_FAM_V4].udp_ips[i] = 0x6F37D1CEu;
+        }
+
+        json_object *ja = json_object_new_object(), *jb = json_object_new_object();
+        op_ju(ja, "coneNatPort", 10668);
+        op_ju(jb, "coneNatPort", 14469);
+        ua->udp_punch_kind = announce_sym_window(adm4, ua, ja, OP_FAM_V4);
+        ub->udp_punch_kind = announce_sym_window(mob2, ub, jb, OP_FAM_V4);
+        assert(op_integer(ja, "symDualSeq") == 1 && op_integer(ja, "udpAddrOnly") == 1);
+        json_object *sq = json_object_object_get(ja, "symSeqQueues");
+        assert(sq && json_object_array_length(sq) == 4);
+
+        assert(!tunnel_learn_peer(ua, "111.55.209.206", 14469));
+        assert(!tunnel_learn_peer(ub, "58.220.188.10", 10668));
+        ua->udp_punch_order = ub->udp_punch_order = 1;
+        learn_sym_window_client(adm4, ua, jb);
+        learn_sym_window_client(mob2, ub, ja);
+        assert(ub->peer_udp_seq_q_count == 4u && ub->peer_udp_addr_only == 1);
+        assert(udp_dual_seq_eligible(adm4, ua) == 1);
+        assert(udp_dual_seq_eligible(mob2, ub) == 1);
+
+        /* Verify pass 0..1 from mob2 hits ALL 4 ADM engines within +0..+68 drift! */
+        uint64_t t_now = ub->peer_udp_learned_at + 500 * MS;
+        uint16_t sweep_ports[384];
+        uint8_t covered[65536] = {0};
+        for (unsigned pass = 0; pass < 2u; ++pass) {
+            unsigned np = udp_dual_seq_build_pass(ub, pass, t_now, sweep_ports, 384u);
+            assert(np == 384u);
+            for (unsigned i = 0; i < np; ++i)
+                covered[sweep_ports[i]] = 1;
+        }
+        const uint16_t engines[4] = {10668, 2345, 15581, 26338};
+        for (unsigned e = 0; e < 4u; ++e) {
+            for (int d = -20; d <= 90; ++d)
+                assert(covered[(uint16_t)(engines[e] + d)]);
+        }
+
+        json_object_put(ja);
+        json_object_put(jb);
+        close_tunnel(adm4, ta, NULL);
+        close_tunnel(mob2, tb, NULL);
+        op_buffer_clear(&adm4->ws_tx);
+        op_buffer_clear(&mob2->ws_tx);
+        free(adm4);
+        free(mob2);
+    }
+
+    /* 3. 4-Span TCP Pinned Pool + step=5 Coprime Comb covers 100% of 6-port blocks in 12,903 SYNs. */
+    {
+        tunnel bt = {0};
+        bt.initiator = 1;
+        bt.punch_seed = 0xCAFEBABEu;
+        bt.punch_round = 0;
+        bt.tcp_comb_step_small = 1;
+        uint8_t *covered = calloc(65536, 1);
+        assert(covered);
+        for (unsigned idx = 0; idx < 12903u; ++idx) {
+            uint16_t p = tcp_birthday_port(&bt, idx);
+            assert(p >= 1024u && !covered[p]);
+            covered[p] = 1;
+        }
+        assert(bt.tcp_birthday_step == 5u);
+        /* Every 5-port contiguous block [h..h+4] in [1024..65531] must have >= 1 hit! */
+        for (unsigned h = 1024u; h + 4u <= 65535u; ++h) {
+            int hit = covered[h] || covered[h + 1] || covered[h + 2] ||
+                      covered[h + 3] || covered[h + 4];
+            assert(hit);
+        }
+        free(covered);
+    }
+
+    /* 4. IPv6 fast-skip: responder ignores v6 probe for IPv4-only offers, and dead v6 is cached. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        probe_fds_closed(c);
+        c->families_wanted = FAM_V4 | FAM_V6;
+        c->gateway_families = FAM_V4 | FAM_V6;
+        strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+        strcpy(c->local_ip[OP_FAM_V6], "::1");
+        assert(!op_addr_from_text(&c->gateway_addr[OP_FAM_V4], "127.0.0.1", 27180));
+        assert(!op_addr_from_text(&c->gateway_addr[OP_FAM_V6], "::1", 27180));
+
+        int tr = new_tunnel(c, "ipv4-only-peer", 2003u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(tr >= 0);
+        tunnel *t = &c->tunnels[tr];
+        strcpy(t->mode, "udppunch");
+        assert(!tunnel_learn_peer(t, "111.55.209.206", 14469));
+        assert(t->peer_ready[OP_FAM_V4] == 1 && t->peer_ready[OP_FAM_V6] == 0);
+        assert(start_probe(c, tr) == 0);
+        assert(t->probes[OP_FAM_V4].fd >= 0);
+        assert(t->probes[OP_FAM_V6].fd < 0); /* Skipped 2.0s v6 timeout immediately! */
+        close_tunnel(c, tr, NULL);
+
+        /* Simulate dead v6 timeout while v4 succeeded -> caches gw_v6_probe_dead_until. */
+        uint64_t now = mono();
+        int ti = new_tunnel(c, "dual-peer", 2004u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(ti >= 0);
+        tunnel *t2 = &c->tunnels[ti];
+        strcpy(t2->mode, "udppunch");
+        t2->state = T_PROBE;
+        t2->deadline = now + 5 * NS;
+        t2->probes[OP_FAM_V4].state = PROBE_DONE;
+        t2->probes[OP_FAM_V4].mapped_port = 58003;
+        strcpy(t2->probes[OP_FAM_V4].mapped_ip, "113.220.112.171");
+        t2->probes[OP_FAM_V6].fd = socket_bound(1, "127.0.0.1", 0, 0);
+        if (t2->probes[OP_FAM_V6].fd >= 0) {
+            t2->probes[OP_FAM_V6].state = PROBE_UDP;
+            t2->probes[OP_FAM_V6].deadline = now - 1;
+            (void)probe_round(c, ti, now);
+            assert(c->gw_v6_probe_dead_until > now);
+        }
+        close_tunnel(c, ti, NULL);
+        op_buffer_clear(&c->ws_tx);
+        free(c);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -6718,5 +6948,6 @@ int main(void) {
     live_blade_subpool_dual_queue_and_compact_pba_opener_dialer();
     same_public_ip_multi_nic_and_cross_subnet_lan_direct();
     dual_queue_udp_cross_sweep_and_tcp_pinned_long_hold();
+    cone_role_sync_4engine_adm_and_ipv6_fast_skip();
     return 0;
 }
