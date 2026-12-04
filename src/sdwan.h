@@ -27,6 +27,8 @@ typedef struct {
 #ifdef _WIN32
     struct fp_sdwan_windows *windows;
 #endif
+    void (*wakeup)(void *user);
+    void *wakeup_user;
     char error[160];
     char nat_warning[160];
     char ifname[32];
@@ -57,6 +59,7 @@ typedef struct {
 int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_len);
 int fp_sdwan_owner(const fp_sdwan *state, uint32_t address);
 int fp_sdwan_ipv4(const uint8_t *packet, size_t length, uint32_t *source, uint32_t *destination);
+void fp_sdwan_clamp_tcp_mss(uint8_t *packet, size_t length, uint16_t max_mss);
 /* Pure helpers exposed for cross-platform unit tests. */
 int fp_sdwan_is_permanent_route_error(const char *detail);
 size_t fp_sdwan_format_pf_rules(const fp_sdwan *state, const char *const *ext_ifs,

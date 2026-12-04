@@ -616,8 +616,188 @@ static void expired_pending_keys_are_reclaimed(void) {
     dispose(c);
 }
 
+static uint16_t full_tcp_ipv4_checksum(const uint8_t *pkt, size_t len) {
+    size_t ihl = (size_t)(pkt[0] & 0x0fu) * 4u;
+    size_t tcp_len = len - ihl;
+    uint32_t sum = 0;
+    /* Pseudo-header: src IP (4B), dst IP (4B), zero+proto (6), tcp_len. */
+    for (size_t i = 12; i < 20; i += 2)
+        sum += ((uint32_t)pkt[i] << 8) | pkt[i + 1];
+    sum += 6u + (uint32_t)tcp_len;
+    const uint8_t *tcp = pkt + ihl;
+    for (size_t i = 0; i + 1 < tcp_len; i += 2)
+        sum += ((uint32_t)tcp[i] << 8) | tcp[i + 1];
+    if (tcp_len & 1u)
+        sum += (uint32_t)tcp[tcp_len - 1] << 8;
+    while (sum >> 16)
+        sum = (sum & 0xffffu) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+static void stamp_tcp_checksum(uint8_t *pkt, size_t len) {
+    size_t ihl = (size_t)(pkt[0] & 0x0fu) * 4u;
+    pkt[ihl + 16] = pkt[ihl + 17] = 0;
+    uint16_t cs = full_tcp_ipv4_checksum(pkt, len);
+    pkt[ihl + 16] = (uint8_t)(cs >> 8);
+    pkt[ihl + 17] = (uint8_t)cs;
+}
+
+static void sdwan_tcp_mss_clamping_and_zero_bubble_hub_flush(void) {
+    /* 1. Even-aligned TCP SYN MSS option (pos=20, MSS at offset 22..23): 1460 -> 1240. */
+    uint8_t syn_even[44] = {
+        0x45, 0x00, 0x00, 44, 0x12, 0x34, 0x40, 0x00, 64, 6, 0, 0,
+        192, 168, 50, 3, 192, 168, 15, 3,
+        0xc0, 0x01, 0x00, 0x50, 0, 0, 0, 1, 0, 0, 0, 0,
+        0x60, 0x02, 0xff, 0xff, 0, 0, 0, 0,
+        2, 4, 0x05, 0xb4 /* MSS = 1460 */
+    };
+    stamp_tcp_checksum(syn_even, sizeof(syn_even));
+    assert(full_tcp_ipv4_checksum(syn_even, sizeof(syn_even)) == 0u);
+    fp_sdwan_clamp_tcp_mss(syn_even, sizeof(syn_even), FP_SDWAN_MTU - 40);
+    assert((((uint16_t)syn_even[42] << 8) | syn_even[43]) == (FP_SDWAN_MTU - 40));
+    assert(full_tcp_ipv4_checksum(syn_even, sizeof(syn_even)) == 0u);
+
+    /* 2. Odd-aligned TCP SYN+ACK MSS option preceded by 1-byte NOP (01 02 04 05 b4 01 01 01). */
+    uint8_t syn_odd[48] = {
+        0x45, 0x00, 0x00, 48, 0x56, 0x78, 0x40, 0x00, 64, 6, 0, 0,
+        192, 168, 15, 3, 192, 168, 50, 3,
+        0x00, 0x50, 0xc0, 0x01, 0, 0, 0, 2, 0, 0, 0, 2,
+        0x70, 0x12, 0x80, 0x00, 0, 0, 0, 0,
+        1, 2, 4, 0x05, 0xb4, 1, 1, 0 /* NOP + MSS=1460 + NOP + NOP + EOL */
+    };
+    stamp_tcp_checksum(syn_odd, sizeof(syn_odd));
+    assert(full_tcp_ipv4_checksum(syn_odd, sizeof(syn_odd)) == 0u);
+    fp_sdwan_clamp_tcp_mss(syn_odd, sizeof(syn_odd), FP_SDWAN_MTU - 40);
+    assert((((uint16_t)syn_odd[43] << 8) | syn_odd[44]) == (FP_SDWAN_MTU - 40));
+    assert(full_tcp_ipv4_checksum(syn_odd, sizeof(syn_odd)) == 0u);
+
+    /* 3. Smaller MSS (1100) and non-SYN ACK must remain untouched bit-for-bit. */
+    uint8_t small_mss[44];
+    memcpy(small_mss, syn_even, sizeof(small_mss));
+    small_mss[42] = (uint8_t)(1100u >> 8);
+    small_mss[43] = (uint8_t)(1100u & 0xffu);
+    stamp_tcp_checksum(small_mss, sizeof(small_mss));
+    uint8_t orig[44];
+    memcpy(orig, small_mss, sizeof(orig));
+    fp_sdwan_clamp_tcp_mss(small_mss, sizeof(small_mss), FP_SDWAN_MTU - 40);
+    assert(!memcmp(small_mss, orig, sizeof(orig)));
+
+    /* 4. Zero-bubble Central Hub forwarding across lower-index tunnel (ti=1 -> ti=0)
+     *    and single-step sub-millisecond QUIC DATAGRAM round-trip! */
+    op_socket hub_fd0 = socket_bound(1, "127.0.0.1", 0, BIND_DEFAULT);
+    op_socket hub_fd1 = socket_bound(1, "127.0.0.1", 0, BIND_DEFAULT);
+    op_socket br0_fd = socket_bound(1, "127.0.0.1", 0, BIND_DEFAULT);
+    op_socket br1_fd = socket_bound(1, "127.0.0.1", 0, BIND_DEFAULT);
+    assert(hub_fd0 >= 0 && hub_fd1 >= 0 && br0_fd >= 0 && br1_fd >= 0);
+
+    op_addr hub_a0, hub_a1, br0_a, br1_a;
+    assert(!op_addr_socketname(hub_fd0, &hub_a0) && !op_addr_socketname(hub_fd1, &hub_a1));
+    assert(!op_addr_socketname(br0_fd, &br0_a) && !op_addr_socketname(br1_fd, &br1_a));
+
+    opq *q_br0 = opq_new(br0_fd, &hub_a0.u.sa, hub_a0.len, 0, "hub.test");
+    opq *q_hub0 = opq_new(hub_fd0, &br0_a.u.sa, br0_a.len, 1, NULL);
+    opq *q_br1 = opq_new(br1_fd, &hub_a1.u.sa, hub_a1.len, 0, "hub.test");
+    opq *q_hub1 = opq_new(hub_fd1, &br1_a.u.sa, br1_a.len, 1, NULL);
+    assert(q_br0 && q_hub0 && q_br1 && q_hub1);
+
+    uint64_t dl = mono() + 5 * NS;
+    while ((!opq_ready(q_br0) || !opq_ready(q_hub0) || !opq_ready(q_br1) || !opq_ready(q_hub1)) &&
+           mono() < dl) {
+        assert(!opq_step(q_br0) && !opq_step(q_hub0) && !opq_step(q_br1) && !opq_step(q_hub1));
+        op_sleep_ms(1);
+    }
+    assert(opq_ready(q_br0) && opq_ready(q_hub0) && opq_ready(q_br1) && opq_ready(q_hub1));
+
+    fastp2p_client *hub = fixture();
+    strcpy(hub->node, "hub-node");
+    hub->node_id = op_node_id(hub->node);
+    /* Deliberately put branch-0 in tunnel slot 0 and branch-1 in tunnel slot 1 so
+     * traffic arriving from branch-1 (ti=1) forwards to branch-0 (ti=0 < ti=1)! */
+    int t0 = new_tunnel(hub, "branch-zero", 1001, FASTP2P_TRANSPORT_QUIC, 0);
+    int t1 = new_tunnel(hub, "branch-one", 1002, FASTP2P_TRANSPORT_QUIC, 0);
+    assert(t0 == 0 && t1 == 1);
+    uint8_t sec0[FP_SESSION_SECRET] = {7}, sec1[FP_SESSION_SECRET] = {8};
+    assert(!fp_crypto_init(&hub->tunnels[t0].crypto, sec0, 501, hub->node_id,
+                           hub->tunnels[t0].peer_id, 0));
+    assert(!fp_crypto_init(&hub->tunnels[t1].crypto, sec1, 502, hub->node_id,
+                           hub->tunnels[t1].peer_id, 0));
+    for (int k = 0; k < 2; ++k) {
+        tunnel *tk = &hub->tunnels[k];
+        tk->state = T_ACTIVE;
+        tk->keyed = tk->key_acked = tk->cert_checked = 1;
+        tk->last_rx = tk->last_hb = mono();
+    }
+    hub->tunnels[0].fd = hub_fd0;
+    hub->tunnels[0].quic = q_hub0;
+    hub->tunnels[1].fd = hub_fd1;
+    hub->tunnels[1].quic = q_hub1;
+
+    hub->apps[0] = (app){.used = 1, .local = 1, .sdwan = 1, .synced = 1, .fd = -1,
+                         .tunnel_index = 0, .transport = FASTP2P_TRANSPORT_QUIC};
+    strcpy(hub->apps[0].peer, "branch-zero");
+    hub->apps[1] = (app){.used = 1, .local = 1, .sdwan = 1, .synced = 1, .fd = -1,
+                         .tunnel_index = 1, .transport = FASTP2P_TRANSPORT_QUIC};
+    strcpy(hub->apps[1].peer, "branch-one");
+
+    fp_sdwan hub_sdwan = {
+        .fd = -1,
+        .central = 1,
+        .center_index = FP_SDWAN_LOCAL,
+        .peer_count = 2,
+        .peers = {{.node = "branch-zero", .app_index = 0},
+                  {.node = "branch-one", .app_index = 1}},
+        .route_count = 3,
+        .routes = {{.network = 0x0a030201u, .bits = 32, .owner = 0},
+                   {.network = 0x0a030202u, .bits = 32, .owner = 1},
+                   {.network = 0x0a0302feU, .bits = 32, .owner = FP_SDWAN_LOCAL}}
+    };
+#ifdef _WIN32
+    hub_sdwan.windows = (struct fp_sdwan_windows *)(void *)&hub_sdwan;
+#else
+    hub_sdwan.fd = 0;
+#endif
+    hub->sdwan = &hub_sdwan;
+
+    /* Branch-1 sends an IPv4 packet (10.3.2.2 -> 10.3.2.1, TTL=64) via QUIC DATAGRAM to Hub. */
+    uint8_t dg_pkt[4 + 28] = {
+        4, 0, TUN_SDWAN_IPV4, 0,
+        0x45, 0, 0, 28, 0, 0, 0, 0, 64, 1, 0, 0, 10, 3, 2, 2, 10, 3, 2, 1,
+        8, 0, 0xf7, 0xff, 0, 1, 0, 1
+    };
+    uint64_t t_start = mono();
+    assert(!opq_write_datagram(q_br1, dg_pkt, sizeof(dg_pkt)));
+    assert(!opq_flush_tx(q_br1));
+
+    /* Run ONE single pass of Hub's tunnel loop + flush_dirty_tunnels(hub):
+     * even though ti=0 already ran BEFORE ti=1 received the packet, flush_dirty_tunnels
+     * must push the forwarded packet out of hub_fd0 to br0_fd in the SAME step! */
+    uint64_t step_now = mono();
+    hub->tunnel_dirty_tx = 0;
+    for (int i = 0; i < NT; ++i)
+        tick_tunnel(hub, i, step_now);
+    assert(hub->tunnel_dirty_tx == 1);
+    flush_dirty_tunnels(hub);
+
+    assert(!opq_step(q_br0));
+    uint8_t rx_dg[128] = {0};
+    size_t rx_n = opq_read_datagram(q_br0, rx_dg, sizeof(rx_dg));
+    uint64_t elapsed_ns = mono() - t_start;
+    assert(rx_n == sizeof(dg_pkt));
+    assert(op_u16(rx_dg) == 4u && op_u16(rx_dg + 2) == TUN_SDWAN_IPV4);
+    assert(rx_dg[4 + 8] == 63u); /* Hub decremented TTL 64 -> 63 */
+    assert(elapsed_ns < 5 * MS); /* Sub-millisecond zero-bubble transit (no 10ms/20ms sleep)! */
+
+    hub->sdwan = NULL;
+    opq_free(q_br0);
+    opq_free(q_br1);
+    op_close(br0_fd);
+    op_close(br1_fd);
+    dispose(hub);
+}
+
 int main(void) {
     assert(!op_platform_init());
+    sdwan_tcp_mss_clamping_and_zero_bubble_hub_flush();
     mapping_fallback_only_adopts_while_probing();
     answered_family_survives_primary_failure();
     expired_pending_keys_are_reclaimed();

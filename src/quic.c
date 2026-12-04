@@ -17,11 +17,20 @@
 
 #define QLIMIT (4u * 1024u * 1024u)
 #define DIRECT_CID_LEN 16
+#define OPQ_MTU_DEFAULT 1380u
+#define OPQ_MTU_FALLBACK 1200u
+#define OPQ_DGRAM_MAX 1400u
+#define OPQ_DGRAM_RING 256u
+#define OPQ_STEP_BURST 128
 struct qchunk {
     struct qchunk *next;
     uint64_t offset;
     size_t len, sent;
     uint8_t data[];
+};
+struct qdgram {
+    uint16_t len;
+    uint8_t data[OPQ_DGRAM_MAX];
 };
 struct opq {
     ngtcp2_crypto_conn_ref ref;
@@ -30,18 +39,42 @@ struct opq {
     SSL *tls;
     ngtcp2_crypto_ossl_ctx *native_tls;
     op_socket fd;
-    int server, shared, failed, ready;
+    int server, shared, failed, ready, more_tx;
+    int datagram_allowed, migrate_allowed;
+    size_t tx_mtu;
     int64_t stream;
     struct sockaddr_storage local, peer;
     op_socklen local_len, peer_len;
     struct qchunk *head, *tail;
+    struct qdgram *tx_dgrams, *rx_dgrams;
+    unsigned tx_dg_head, tx_dg_count;
+    unsigned rx_dg_head, rx_dg_count;
     uint64_t next_offset;
     size_t pending, rxlen, rxcap, rxoff;
     uint8_t *rx;
     uint8_t blocked_packet[1500];
     size_t blocked_len;
+    struct sockaddr_storage blocked_peer;
+    op_socklen blocked_peer_len;
     char error[160];
 };
+static int quic_env_flag(const char *name, int def_val) {
+    const char *v = getenv(name);
+    if (!v || !*v)
+        return def_val;
+    if (!strcmp(v, "0") || !strcmp(v, "false") || !strcmp(v, "off"))
+        return 0;
+    return 1;
+}
+static int quic_migrate_enabled(void) {
+    return quic_env_flag("FASTP2P_QUIC_MIGRATE", 1);
+}
+static int quic_mtu_1380_enabled(void) {
+    return quic_env_flag("FASTP2P_QUIC_MTU_1380", 1);
+}
+static int quic_datagram_enabled(void) {
+    return quic_env_flag("FASTP2P_QUIC_DATAGRAM", 1);
+}
 static uint64_t now_ns(void) {
     return op_monotonic_ns();
 }
@@ -140,6 +173,27 @@ static int acknowledged(ngtcp2_conn *conn, int64_t sid, uint64_t offset, uint64_
         q->tail = NULL;
     return 0;
 }
+static int receive_datagram(ngtcp2_conn *conn, uint32_t flags, const uint8_t *data,
+                            size_t datalen, void *user) {
+    opq *q = user;
+    (void)conn;
+    if ((flags & NGTCP2_DATAGRAM_FLAG_0RTT) || !datalen || datalen > OPQ_DGRAM_MAX)
+        return 0;
+    if (!q->rx_dgrams) {
+        q->rx_dgrams = malloc(OPQ_DGRAM_RING * sizeof(*q->rx_dgrams));
+        if (!q->rx_dgrams)
+            return 0;
+    }
+    if (q->rx_dg_count == OPQ_DGRAM_RING) {
+        q->rx_dg_head = (q->rx_dg_head + 1u) % OPQ_DGRAM_RING;
+        --q->rx_dg_count;
+    }
+    unsigned slot = (q->rx_dg_head + q->rx_dg_count) % OPQ_DGRAM_RING;
+    q->rx_dgrams[slot].len = (uint16_t)datalen;
+    memcpy(q->rx_dgrams[slot].data, data, datalen);
+    ++q->rx_dg_count;
+    return 0;
+}
 /* One self-signed identity per process.  The key is EC P-256 so generating it
  * costs microseconds rather than the ~100 ms an RSA-2048 keygen takes, and it
  * satisfies the default OpenSSL security level.  The certificate is only a
@@ -224,6 +278,7 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
         .handshake_completed = handshake_done,
         .recv_stream_data = receive_stream,
         .acked_stream_data_offset = acknowledged,
+        .recv_datagram = receive_datagram,
         .encrypt = ngtcp2_crypto_encrypt_cb,
         .decrypt = ngtcp2_crypto_decrypt_cb,
         .hp_mask = ngtcp2_crypto_hp_mask_cb,
@@ -242,15 +297,21 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
     ngtcp2_path path = {{(struct sockaddr *)&q->local, q->local_len},
                         {(struct sockaddr *)&q->peer, q->peer_len},
                         NULL};
+    q->tx_mtu = quic_mtu_1380_enabled() ? OPQ_MTU_DEFAULT : OPQ_MTU_FALLBACK;
     ngtcp2_settings_default(&settings);
     settings.initial_ts = now_ns();
     settings.no_pmtud = 1;
+    settings.max_tx_udp_payload_size = q->tx_mtu;
+    if (q->tx_mtu > OPQ_MTU_FALLBACK)
+        settings.no_tx_udp_payload_size_shaping = 1;
     ngtcp2_transport_params_default(&params);
     params.initial_max_streams_bidi = 1;
     params.initial_max_stream_data_bidi_local = QLIMIT;
     params.initial_max_stream_data_bidi_remote = QLIMIT;
     params.initial_max_data = QLIMIT;
     params.max_idle_timeout = 60 * NGTCP2_SECONDS;
+    if (q->datagram_allowed)
+        params.max_datagram_frame_size = OPQ_DGRAM_MAX;
     scid.datalen = 16;
     if (qrandom(scid.data, scid.datalen))
         return -1;
@@ -285,6 +346,8 @@ static opq *create(op_socket fd, const struct sockaddr *peer, op_socklen peer_le
     q->fd = fd;
     q->server = server;
     q->shared = shared;
+    q->datagram_allowed = quic_datagram_enabled();
+    q->migrate_allowed = quic_migrate_enabled();
     q->stream = -1;
     q->peer_len = peer_len;
     memcpy(&q->peer, peer, peer_len);
@@ -351,20 +414,74 @@ int opq_initial_tunnel_id(const uint8_t *packet, size_t length, uint8_t id[OPQ_D
     memcpy(id, first.dcid.data, OPQ_DIRECT_ID_LEN);
     return 1;
 }
-static int send_packet(opq *q, const uint8_t *data, size_t len) {
+static int send_packet_to(opq *q, const struct sockaddr *peer, op_socklen peer_len,
+                          const uint8_t *data, size_t len) {
     op_ssize n;
     do {
-        n = op_sendto(q->fd, data, len, MSG_DONTWAIT, (struct sockaddr *)&q->peer, q->peer_len);
+        n = op_sendto(q->fd, data, len, MSG_DONTWAIT, peer, peer_len);
     } while (n < 0 && errno == EINTR);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
         return 1;
+    if (n < 0 && errno == EMSGSIZE && q->tx_mtu > OPQ_MTU_FALLBACK) {
+        q->tx_mtu = OPQ_MTU_FALLBACK;
+        return 0;
+    }
     if (n != (op_ssize)len)
         return fail(q, "QUIC send", 0);
     return 0;
 }
-int opq_receive(opq *q, const uint8_t *packet, size_t length) {
+int opq_matches_dcid(const opq *q, const uint8_t *packet, size_t length) {
+    if (!q || !q->conn || !packet || length < 1 + DIRECT_CID_LEN)
+        return 0;
+    /* Short-header 1-RTT packet: fixed bit set (0x40), long-header bit clear (0x80). */
+    if ((packet[0] & 0xc0u) != 0x40u)
+        return 0;
+    size_t n = ngtcp2_conn_get_scid(q->conn, NULL);
+    if (!n || n > 16)
+        return 0;
+    ngtcp2_cid scids[16];
+    ngtcp2_conn_get_scid(q->conn, scids);
+    for (size_t i = 0; i < n; ++i) {
+        if (scids[i].datalen > 0 && length >= 1 + scids[i].datalen &&
+            !memcmp(packet + 1, scids[i].data, scids[i].datalen))
+            return 1;
+    }
+    return 0;
+}
+int opq_peer_endpoint(const opq *q, struct sockaddr_storage *out, op_socklen *out_len) {
+    if (!q || !out || !out_len)
+        return -1;
+    *out = q->peer;
+    *out_len = q->peer_len;
+    return 0;
+}
+static int is_fatal_quic_read_err(int rv) {
+    return rv == NGTCP2_ERR_DROP_CONN || rv == NGTCP2_ERR_DRAINING ||
+           rv == NGTCP2_ERR_CLOSING || rv == NGTCP2_ERR_CRYPTO ||
+           rv == NGTCP2_ERR_CALLBACK_FAILURE || rv == NGTCP2_ERR_NOMEM;
+}
+static void sync_authenticated_peer(opq *q) {
+    if (!q || !q->conn || !q->ready)
+        return;
+    const ngtcp2_path *np = ngtcp2_conn_get_path(q->conn);
+    if (np && np->remote.addr && np->remote.addrlen > 0 &&
+        (size_t)np->remote.addrlen <= sizeof(q->peer) &&
+        !op_address_equal(np->remote.addr, (op_socklen)np->remote.addrlen,
+                          (const struct sockaddr *)&q->peer, q->peer_len)) {
+        memcpy(&q->peer, np->remote.addr, (size_t)np->remote.addrlen);
+        q->peer_len = (op_socklen)np->remote.addrlen;
+    }
+}
+int opq_receive_from(opq *q, const uint8_t *packet, size_t length, const struct sockaddr *peer,
+                     op_socklen peer_len) {
     /* Other UDP traffic can still arrive after the punch-to-QUIC handoff. */
-    if (!length || !(packet[0] & 0x40))
+    if (!q || !length || !(packet[0] & 0x40))
+        return 0;
+    const struct sockaddr *src = peer ? peer : (const struct sockaddr *)&q->peer;
+    op_socklen src_len = peer ? peer_len : q->peer_len;
+    int same_peer = op_address_equal(src, src_len, (const struct sockaddr *)&q->peer, q->peer_len);
+    /* Zero-regression boundary: strictly enforce original 4-tuple before 1-RTT ready. */
+    if (!same_peer && (!q->ready || !q->migrate_allowed))
         return 0;
     if (!q->conn) {
         ngtcp2_pkt_hd first;
@@ -375,15 +492,28 @@ int opq_receive(opq *q, const uint8_t *packet, size_t length) {
             return -1;
     }
     ngtcp2_path path = {{(struct sockaddr *)&q->local, q->local_len},
-                       {(struct sockaddr *)&q->peer, q->peer_len},
-                       NULL};
+                        {(struct sockaddr *)src, src_len},
+                        NULL};
     ngtcp2_pkt_info pi = {0};
     int rv = ngtcp2_conn_read_pkt(q->conn, &path, &pi, packet, length, now_ns());
-    return rv ? fail(q, "QUIC packet", rv) : 0;
+    if (rv) {
+        /* Foreign-tuple or post-handshake stray packets that fail AEAD authentication
+         * must be silently discarded without poisoning the live connection. */
+        if (!same_peer || (q->ready && !is_fatal_quic_read_err(rv)))
+            return 0;
+        return fail(q, "QUIC packet", rv);
+    }
+    /* Only adopt a migrated peer endpoint once ngtcp2's AEAD & path state accepts it. */
+    sync_authenticated_peer(q);
+    return 0;
+}
+int opq_receive(opq *q, const uint8_t *packet, size_t length) {
+    return q ? opq_receive_from(q, packet, length, (const struct sockaddr *)&q->peer, q->peer_len)
+             : -1;
 }
 static int receive_packets(opq *q) {
     uint8_t packet[65536];
-    for (int i = 0; i < 64; ++i) {
+    for (int i = 0; i < OPQ_STEP_BURST; ++i) {
         struct sockaddr_storage peer;
         op_socklen plen = sizeof(peer);
         op_ssize n = op_recvfrom(q->fd, packet, sizeof(packet), MSG_DONTWAIT,
@@ -397,18 +527,34 @@ static int receive_packets(opq *q) {
                 break;
             return fail(q, "QUIC receive", 0);
         }
-        /* BSD adds sin_len; sockaddr padding is not an address identity. */
-        if (!op_address_equal((struct sockaddr *)&peer, plen, (struct sockaddr *)&q->peer,
-                              q->peer_len))
+        /* Strictly guard the 4-tuple during handshake; once 1-RTT AEAD keys are ready,
+         * feed the real remote address to ngtcp2 so CGNAT blade rebinding self-heals
+         * while forged noise packets are rejected by AEAD authentication. */
+        if (!q->ready && !op_address_equal((struct sockaddr *)&peer, plen,
+                                           (struct sockaddr *)&q->peer, q->peer_len))
             continue;
-        if (opq_receive(q, packet, (size_t)n))
+        if (opq_receive_from(q, packet, (size_t)n, (struct sockaddr *)&peer, plen))
             return -1;
     }
     return 0;
 }
-int opq_step(opq *q) {
-    if (!q || q->failed || (!q->shared && receive_packets(q)))
-        return -1;
+size_t opq_max_datagram(const opq *q) {
+    if (!q || !q->conn || !q->ready || !q->datagram_allowed)
+        return 0;
+    const ngtcp2_transport_params *rp = ngtcp2_conn_get_remote_transport_params(q->conn);
+    if (!rp || rp->max_datagram_frame_size <= 8u)
+        return 0;
+    size_t peer_cap = rp->max_datagram_frame_size > OPQ_DGRAM_MAX
+                          ? OPQ_DGRAM_MAX
+                          : (size_t)rp->max_datagram_frame_size;
+    if (peer_cap > 4u)
+        peer_cap -= 4u;
+    size_t path_mtu = q->tx_mtu ? q->tx_mtu : OPQ_MTU_FALLBACK;
+    size_t local_cap = path_mtu > 44u ? path_mtu - 44u : 0u;
+    return peer_cap < local_cap ? peer_cap : local_cap;
+}
+static int flush_packets(opq *q) {
+    q->more_tx = 0;
     if (!q->conn)
         return 0;
     uint64_t now = now_ns();
@@ -420,45 +566,175 @@ int opq_step(opq *q) {
     if (!q->server && q->stream == -1 && q->ready)
         (void)ngtcp2_conn_open_bidi_stream(q->conn, &q->stream, NULL);
     if (q->blocked_len) {
-        int rv = send_packet(q, q->blocked_packet, q->blocked_len);
+        const struct sockaddr *bpeer = q->blocked_peer_len
+                                           ? (const struct sockaddr *)&q->blocked_peer
+                                           : (const struct sockaddr *)&q->peer;
+        op_socklen bplen = q->blocked_peer_len ? q->blocked_peer_len : q->peer_len;
+        int rv = send_packet_to(q, bpeer, bplen, q->blocked_packet, q->blocked_len);
         if (rv)
             return rv < 0 ? -1 : 0;
         q->blocked_len = 0;
+        q->blocked_peer_len = 0;
     }
-    for (int i = 0; i < 32; ++i) {
+    int emitted = 0;
+    int dg_cwnd_blocked = 0;
+    int stream_idle = 0;
+    size_t pkt_cap = q->ready && q->tx_mtu >= OPQ_MTU_FALLBACK ? q->tx_mtu : OPQ_MTU_FALLBACK;
+    if (pkt_cap > sizeof(q->blocked_packet))
+        pkt_cap = sizeof(q->blocked_packet);
+    for (int i = 0; i < OPQ_STEP_BURST; ++i) {
         struct qchunk *p = q->head;
         while (p && p->sent == p->len)
             p = p->next;
-        ngtcp2_vec vec = {NULL, 0};
-        if (p) {
-            vec.base = p->data + p->sent;
-            vec.len = p->len - p->sent;
-        }
+        int can_send_stream = !stream_idle;
+        int can_send_dg = !dg_cwnd_blocked && q->tx_dg_count > 0 && q->ready;
+        if (!can_send_stream && !can_send_dg)
+            break;
         ngtcp2_path_storage path;
         ngtcp2_path_storage_zero(&path);
         ngtcp2_pkt_info pi = {0};
         ngtcp2_ssize accepted = -1;
-        int64_t sid = p && q->stream >= 0 ? q->stream : -1;
-        ngtcp2_ssize n = ngtcp2_conn_writev_stream(q->conn, &path.path, &pi, q->blocked_packet,
-                                                   sizeof(q->blocked_packet), &accepted, 0, sid,
-                                                   &vec, sid >= 0 ? 1 : 0, now_ns());
-        if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED)
-            break;
-        if (n < 0)
-            return fail(q, "QUIC stream", (int)n);
-        if (accepted > 0 && p)
-            p->sent += (size_t)accepted;
-        if (!n)
-            break;
-        int rv = send_packet(q, q->blocked_packet, (size_t)n);
+        ngtcp2_ssize n = 0;
+        /* Alternate Stream 0 and RFC 9221 DATAGRAM when both are runnable so an
+         * SD-WAN UDP flood never starves TUN_KEEPALIVE or session control frames. */
+        int pick_dg = can_send_dg && (!can_send_stream || !p || (i & 1) == 1);
+        if (pick_dg) {
+            struct qdgram *dg = &q->tx_dgrams[q->tx_dg_head];
+            size_t max_dg = opq_max_datagram(q);
+            if (!max_dg || dg->len > max_dg) {
+                q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
+                --q->tx_dg_count;
+                continue;
+            }
+            int dg_accepted = 0;
+            ngtcp2_vec dvec = {dg->data, dg->len};
+            n = ngtcp2_conn_writev_datagram(q->conn, &path.path, &pi, q->blocked_packet, pkt_cap,
+                                            &dg_accepted, 0, 0, &dvec, 1, now_ns());
+            if (n < 0)
+                return fail(q, "QUIC datagram", (int)n);
+            if (dg_accepted != 0) {
+                q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
+                --q->tx_dg_count;
+            } else if (!n) {
+                dg_cwnd_blocked = 1;
+                if (can_send_stream)
+                    continue;
+                break;
+            }
+            if (!n)
+                break;
+        } else {
+            ngtcp2_vec vec = {NULL, 0};
+            int64_t sid = p && q->stream >= 0 ? q->stream : -1;
+            if (sid >= 0 && p) {
+                vec.base = p->data + p->sent;
+                vec.len = p->len - p->sent;
+            }
+            n = ngtcp2_conn_writev_stream(q->conn, &path.path, &pi, q->blocked_packet, pkt_cap,
+                                          &accepted, 0, sid, &vec, sid >= 0 ? 1 : 0, now_ns());
+            if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+                stream_idle = 1;
+                if (can_send_dg)
+                    continue;
+                break;
+            }
+            if (n < 0)
+                return fail(q, "QUIC stream", (int)n);
+            if (accepted > 0 && p)
+                p->sent += (size_t)accepted;
+            if (!n) {
+                stream_idle = 1;
+                if (can_send_dg)
+                    continue;
+                break;
+            }
+        }
+        const struct sockaddr *dst =
+            (path.path.remote.addr && path.path.remote.addrlen > 0)
+                ? path.path.remote.addr
+                : (const struct sockaddr *)&q->peer;
+        op_socklen dst_len =
+            (path.path.remote.addr && path.path.remote.addrlen > 0)
+                ? (op_socklen)path.path.remote.addrlen
+                : q->peer_len;
+        sync_authenticated_peer(q);
+        int rv = send_packet_to(q, dst, dst_len, q->blocked_packet, (size_t)n);
         if (rv < 0)
             return -1;
         if (rv > 0) {
             q->blocked_len = (size_t)n;
+            if ((size_t)dst_len <= sizeof(q->blocked_peer)) {
+                memcpy(&q->blocked_peer, dst, (size_t)dst_len);
+                q->blocked_peer_len = dst_len;
+            }
             break;
+        }
+        ++emitted;
+        pkt_cap = q->ready && q->tx_mtu >= OPQ_MTU_FALLBACK ? q->tx_mtu : OPQ_MTU_FALLBACK;
+        if (pkt_cap > sizeof(q->blocked_packet))
+            pkt_cap = sizeof(q->blocked_packet);
+    }
+    q->more_tx = (emitted == OPQ_STEP_BURST && !q->blocked_len) ? 1 : 0;
+    return 0;
+}
+int opq_step(opq *q) {
+    if (!q || q->failed || (!q->shared && receive_packets(q)))
+        return -1;
+    return flush_packets(q);
+}
+int opq_flush_tx(opq *q) {
+    if (!q || q->failed)
+        return -1;
+    return flush_packets(q);
+}
+int opq_write_datagram(opq *q, const void *data, size_t len) {
+    if (!q || q->failed)
+        return -1;
+    size_t max_dg = opq_max_datagram(q);
+    if (!len || !max_dg || len > max_dg || len > OPQ_DGRAM_MAX)
+        return -1;
+    if (!q->tx_dgrams) {
+        q->tx_dgrams = malloc(OPQ_DGRAM_RING * sizeof(*q->tx_dgrams));
+        if (!q->tx_dgrams)
+            return -1;
+    }
+    if (q->tx_dg_count == OPQ_DGRAM_RING) {
+        /* Drop oldest unreliable datagram to prevent bufferbloat under congestion. */
+        q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
+        --q->tx_dg_count;
+    }
+    unsigned slot = (q->tx_dg_head + q->tx_dg_count) % OPQ_DGRAM_RING;
+    q->tx_dgrams[slot].len = (uint16_t)len;
+    memcpy(q->tx_dgrams[slot].data, data, len);
+    ++q->tx_dg_count;
+    return 0;
+}
+size_t opq_read_datagram(opq *q, void *data, size_t cap) {
+    while (q && q->rx_dg_count > 0) {
+        struct qdgram *dg = &q->rx_dgrams[q->rx_dg_head];
+        uint16_t len = dg->len;
+        q->rx_dg_head = (q->rx_dg_head + 1u) % OPQ_DGRAM_RING;
+        --q->rx_dg_count;
+        if (len <= cap) {
+            memcpy(data, dg->data, len);
+            return len;
         }
     }
     return 0;
+}
+size_t opq_dgram_queued(const opq *q) {
+    return q ? q->tx_dg_count : 0;
+}
+int opq_write_blocked(const opq *q) {
+    return q && q->blocked_len > 0;
+}
+int opq_has_more_tx(const opq *q) {
+    return q && q->more_tx;
+}
+uint64_t opq_expiry(const opq *q) {
+    if (!q || !q->conn || q->failed)
+        return UINT64_MAX;
+    return ngtcp2_conn_get_expiry(q->conn);
 }
 int opq_write(opq *q, const void *data, size_t len) {
     if (!q || q->failed || len > QLIMIT - q->pending)
@@ -546,6 +822,8 @@ void opq_free(opq *q) {
         q->head = p->next;
         free(p);
     }
+    free(q->tx_dgrams);
+    free(q->rx_dgrams);
     free(q->rx);
     free(q);
 }

@@ -62,8 +62,282 @@ static void check_sni(void) {
     op_close(sockets[1]);
 }
 
+static void check_cgnat_migration_and_noise_immunity(void) {
+    assert(!op_platform_init());
+    op_socket client_fd = op_socket_open(AF_INET, SOCK_DGRAM, 0);
+    op_socket server_fd = op_socket_open(AF_INET, SOCK_DGRAM, 0);
+    op_socket migrated_fd = op_socket_open(AF_INET, SOCK_DGRAM, 0);
+    op_socket foreign_fd = op_socket_open(AF_INET, SOCK_DGRAM, 0);
+    assert(client_fd >= 0 && server_fd >= 0 && migrated_fd >= 0 && foreign_fd >= 0);
+
+    struct sockaddr_in c_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in srv_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in m_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in f_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    op_socklen alen = sizeof(struct sockaddr_in);
+    assert(!op_bind(client_fd, (struct sockaddr *)&c_addr, alen) && !op_getsockname(client_fd, (struct sockaddr *)&c_addr, &alen));
+    alen = sizeof(struct sockaddr_in);
+    assert(!op_bind(server_fd, (struct sockaddr *)&srv_addr, alen) && !op_getsockname(server_fd, (struct sockaddr *)&srv_addr, &alen));
+    alen = sizeof(struct sockaddr_in);
+    assert(!op_bind(migrated_fd, (struct sockaddr *)&m_addr, alen) && !op_getsockname(migrated_fd, (struct sockaddr *)&m_addr, &alen));
+    alen = sizeof(struct sockaddr_in);
+    assert(!op_bind(foreign_fd, (struct sockaddr *)&f_addr, alen) && !op_getsockname(foreign_fd, (struct sockaddr *)&f_addr, &alen));
+    assert(c_addr.sin_port != m_addr.sin_port && c_addr.sin_port != f_addr.sin_port);
+
+    uint8_t direct_id[OPQ_DIRECT_ID_LEN] = {1, 2, 3, 4, 5, 6, 7, 8};
+    opq *client = opq_dial_listener(client_fd, (struct sockaddr *)&srv_addr, sizeof(srv_addr), direct_id, "migrate.test");
+    opq *server = opq_accept_listener(server_fd, (struct sockaddr *)&c_addr, sizeof(c_addr));
+    assert(client && server);
+
+    /* 1. Pre-handshake foreign-tuple noise must be dropped 100% without failing handshake. */
+    uint8_t bogus_init[1240];
+    memset(bogus_init, 0xc3, sizeof(bogus_init));
+    assert(!opq_receive_from(server, bogus_init, sizeof(bogus_init),
+                             (struct sockaddr *)&f_addr, sizeof(f_addr)));
+    assert(!server->conn && !server->failed);
+    (void)op_sendto(foreign_fd, bogus_init, sizeof(bogus_init), MSG_DONTWAIT,
+                    (struct sockaddr *)&c_addr, sizeof(c_addr));
+
+    /* Drive shared-listener server + client handshake to completion. */
+    uint64_t deadline = now_ns() + 5000000000ULL;
+    uint8_t pkt[65536];
+    while ((!opq_ready(client) || !opq_ready(server)) && now_ns() < deadline) {
+        assert(!opq_step(client));
+        for (;;) {
+            struct sockaddr_storage from;
+            op_socklen flen = sizeof(from);
+            op_ssize n = op_recvfrom(server_fd, pkt, sizeof(pkt), MSG_DONTWAIT,
+                                     (struct sockaddr *)&from, &flen);
+            if (n < 0)
+                break;
+            assert(!opq_receive_from(server, pkt, (size_t)n, (struct sockaddr *)&from, flen));
+        }
+        assert(!opq_step(server));
+        op_sleep_ms(1);
+    }
+    assert(opq_ready(client) && opq_ready(server));
+
+    /* Exchange payload before CGNAT port migration. */
+    const char msg1[] = "pre-migration-payload-ok";
+    assert(!opq_write(client, msg1, sizeof(msg1)));
+    char rxbuf[128] = {0};
+    size_t got = 0;
+    deadline = now_ns() + 3000000000ULL;
+    while (got < sizeof(msg1) && now_ns() < deadline) {
+        assert(!opq_step(client));
+        for (;;) {
+            struct sockaddr_storage from;
+            op_socklen flen = sizeof(from);
+            op_ssize n = op_recvfrom(server_fd, pkt, sizeof(pkt), MSG_DONTWAIT,
+                                     (struct sockaddr *)&from, &flen);
+            if (n < 0)
+                break;
+            assert(!opq_receive_from(server, pkt, (size_t)n, (struct sockaddr *)&from, flen));
+        }
+        assert(!opq_step(server));
+        got += opq_read(server, rxbuf + got, sizeof(rxbuf) - got);
+        op_sleep_ms(1);
+    }
+    assert(got == sizeof(msg1) && !memcmp(rxbuf, msg1, sizeof(msg1)));
+
+    /* 2. Forged short-header packet with matching DCID from foreign_fd must fail AEAD
+     *    silently without failing server or hijacking server->peer! */
+    ngtcp2_cid scids[4];
+    size_t n_scid = ngtcp2_conn_get_scid(server->conn, scids);
+    assert(n_scid >= 1 && scids[0].datalen == DIRECT_CID_LEN);
+    uint8_t forged_1rtt[96];
+    memset(forged_1rtt, 0x5a, sizeof(forged_1rtt));
+    forged_1rtt[0] = 0x40; /* short header, fixed bit set */
+    memcpy(forged_1rtt + 1, scids[0].data, scids[0].datalen);
+    assert(opq_matches_dcid(server, forged_1rtt, sizeof(forged_1rtt)) == 1);
+    assert(!opq_receive_from(server, forged_1rtt, sizeof(forged_1rtt),
+                             (struct sockaddr *)&f_addr, sizeof(f_addr)));
+    assert(!server->failed);
+    struct sockaddr_storage peer_chk;
+    op_socklen peer_chk_len = 0;
+    assert(!opq_peer_endpoint(server, &peer_chk, &peer_chk_len));
+    assert(op_address_equal((struct sockaddr *)&peer_chk, peer_chk_len,
+                            (struct sockaddr *)&c_addr, sizeof(c_addr)));
+
+    /* 3. Simulate CGNAT blade/port rebinding: outer wire socket changes to migrated_fd
+     *    while client's internal local address stays c_addr (exact NAT translation behavior). */
+    client->fd = migrated_fd;
+
+    const char msg2[] = "post-cgnat-rebinding-zero-loss-client-to-server";
+    const char msg3[] = "post-cgnat-rebinding-zero-loss-server-to-client";
+    assert(!opq_write(client, msg2, sizeof(msg2)));
+    memset(rxbuf, 0, sizeof(rxbuf));
+    got = 0;
+    char crxbuf[128] = {0};
+    size_t cgot = 0;
+    int server_replied = 0;
+    deadline = now_ns() + 5000000000ULL;
+    while ((got < sizeof(msg2) || cgot < sizeof(msg3)) && now_ns() < deadline) {
+        assert(!opq_step(client));
+        for (;;) {
+            struct sockaddr_storage from;
+            op_socklen flen = sizeof(from);
+            op_ssize n = op_recvfrom(server_fd, pkt, sizeof(pkt), MSG_DONTWAIT,
+                                     (struct sockaddr *)&from, &flen);
+            if (n < 0)
+                break;
+            if (!op_address_equal((struct sockaddr *)&from, flen,
+                                  (struct sockaddr *)&server->peer, server->peer_len))
+                assert(opq_matches_dcid(server, pkt, (size_t)n) == 1);
+            assert(!opq_receive_from(server, pkt, (size_t)n, (struct sockaddr *)&from, flen));
+        }
+        assert(!opq_step(server));
+        got += opq_read(server, rxbuf + got, sizeof(rxbuf) - got);
+        if (got == sizeof(msg2) && !server_replied) {
+            assert(!opq_write(server, msg3, sizeof(msg3)));
+            server_replied = 1;
+        }
+        cgot += opq_read(client, crxbuf + cgot, sizeof(crxbuf) - cgot);
+        op_sleep_ms(1);
+    }
+    assert(got == sizeof(msg2) && !memcmp(rxbuf, msg2, sizeof(msg2)));
+    assert(cgot == sizeof(msg3) && !memcmp(crxbuf, msg3, sizeof(msg3)));
+    assert(!opq_peer_endpoint(server, &peer_chk, &peer_chk_len));
+    assert(op_address_equal((struct sockaddr *)&peer_chk, peer_chk_len,
+                            (struct sockaddr *)&m_addr, sizeof(m_addr)));
+
+    opq_free(client);
+    opq_free(server);
+    op_close(client_fd);
+    op_close(server_fd);
+    op_close(migrated_fd);
+    op_close(foreign_fd);
+}
+
+static void set_test_env(const char *k, const char *v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v)
+        setenv(k, v, 1);
+    else
+        unsetenv(k);
+#endif
+}
+
+static void check_rfc9221_datagram_single_mtu_and_legacy_fallback(void) {
+    assert(!op_platform_init());
+    set_test_env("FASTP2P_QUIC_DATAGRAM", NULL);
+    set_test_env("FASTP2P_QUIC_MTU_1380", NULL);
+
+    op_socket c_fd = op_socket_open(AF_INET, SOCK_DGRAM, 0);
+    op_socket s_fd = op_socket_open(AF_INET, SOCK_DGRAM, 0);
+    assert(c_fd >= 0 && s_fd >= 0);
+    struct sockaddr_in c_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in srv_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    op_socklen alen = sizeof(c_addr);
+    assert(!op_bind(c_fd, (struct sockaddr *)&c_addr, alen) &&
+           !op_getsockname(c_fd, (struct sockaddr *)&c_addr, &alen));
+    alen = sizeof(srv_addr);
+    assert(!op_bind(s_fd, (struct sockaddr *)&srv_addr, alen) &&
+           !op_getsockname(s_fd, (struct sockaddr *)&srv_addr, &alen));
+
+    uint8_t direct_id[OPQ_DIRECT_ID_LEN] = {9, 8, 7, 6, 5, 4, 3, 2};
+    opq *client = opq_dial_listener(c_fd, (struct sockaddr *)&srv_addr, sizeof(srv_addr), direct_id, "dgram.test");
+    /* Use shared=1 on server_fd so we can count exact raw UDP datagrams on the wire! */
+    opq *server = opq_accept_listener(s_fd, (struct sockaddr *)&c_addr, sizeof(c_addr));
+    assert(client && server);
+
+    uint8_t raw[65536];
+    uint64_t deadline = now_ns() + 5000000000ULL;
+    while ((!opq_ready(client) || !opq_ready(server)) && now_ns() < deadline) {
+        assert(!opq_step(client));
+        for (;;) {
+            struct sockaddr_storage from;
+            op_socklen flen = sizeof(from);
+            op_ssize n = op_recvfrom(s_fd, raw, sizeof(raw), MSG_DONTWAIT,
+                                     (struct sockaddr *)&from, &flen);
+            if (n < 0)
+                break;
+            assert(!opq_receive_from(server, raw, (size_t)n, (struct sockaddr *)&from, flen));
+        }
+        assert(!opq_step(server));
+        op_sleep_ms(1);
+    }
+    assert(opq_ready(client) && opq_ready(server));
+    /* Flush any trailing handshake ACKs before measuring 1:1 packetization. */
+    assert(!opq_step(client) && !opq_step(server));
+    for (;;) {
+        struct sockaddr_storage from;
+        op_socklen flen = sizeof(from);
+        if (op_recvfrom(s_fd, raw, sizeof(raw), MSG_DONTWAIT, (struct sockaddr *)&from, &flen) < 0)
+            break;
+    }
+
+    /* Both peers support RFC 9221 DATAGRAM >= 1284 B (FP_SDWAN_MTU + 4). */
+    assert(opq_max_datagram(client) >= 1284u);
+    assert(opq_max_datagram(server) >= 1284u);
+
+    uint8_t full_sdwan[1284];
+    for (size_t i = 0; i < sizeof(full_sdwan); ++i)
+        full_sdwan[i] = (uint8_t)(0xa5u ^ (i & 0xffu));
+    assert(!opq_write_datagram(client, full_sdwan, sizeof(full_sdwan)));
+    assert(opq_dgram_queued(client) == 1u);
+    assert(!opq_flush_tx(client));
+    assert(opq_dgram_queued(client) == 0u);
+
+    /* Verify that a full 1280 B SD-WAN packet + 4 B header arrived in EXACTLY 1 UDP datagram! */
+    unsigned wire_packets = 0;
+    for (;;) {
+        struct sockaddr_storage from;
+        op_socklen flen = sizeof(from);
+        op_ssize n = op_recvfrom(s_fd, raw, sizeof(raw), MSG_DONTWAIT,
+                                 (struct sockaddr *)&from, &flen);
+        if (n < 0)
+            break;
+        ++wire_packets;
+        assert((size_t)n <= OPQ_MTU_DEFAULT);
+        assert(!opq_receive_from(server, raw, (size_t)n, (struct sockaddr *)&from, flen));
+    }
+    assert(wire_packets == 1u);
+
+    uint8_t got_dgram[1400] = {0};
+    size_t got_len = opq_read_datagram(server, got_dgram, sizeof(got_dgram));
+    assert(got_len == sizeof(full_sdwan) && !memcmp(got_dgram, full_sdwan, sizeof(full_sdwan)));
+
+    opq_free(client);
+    opq_free(server);
+
+    /* Legacy peer simulation (FASTP2P_QUIC_DATAGRAM=0 on server): opq_max_datagram must be 0. */
+    opq *c2 = opq_new(c_fd, (struct sockaddr *)&srv_addr, sizeof(srv_addr), 0, "legacy.test");
+    set_test_env("FASTP2P_QUIC_DATAGRAM", "0");
+    opq *s2 = opq_new(s_fd, (struct sockaddr *)&c_addr, sizeof(c_addr), 1, NULL);
+    set_test_env("FASTP2P_QUIC_DATAGRAM", NULL);
+    assert(c2 && s2);
+    deadline = now_ns() + 5000000000ULL;
+    while ((!opq_ready(c2) || !opq_ready(s2)) && now_ns() < deadline) {
+        assert(!opq_step(c2) && !opq_step(s2));
+        op_sleep_ms(1);
+    }
+    assert(opq_ready(c2) && opq_ready(s2));
+    assert(opq_max_datagram(c2) == 0u);
+    assert(opq_write_datagram(c2, full_sdwan, sizeof(full_sdwan)) == -1);
+    /* Stream 0 remains 100% functional with legacy peer. */
+    assert(!opq_write(c2, full_sdwan, sizeof(full_sdwan)));
+    deadline = now_ns() + 2000000000ULL;
+    size_t stream_got = 0;
+    while (stream_got < sizeof(full_sdwan) && now_ns() < deadline) {
+        assert(!opq_step(c2) && !opq_step(s2));
+        stream_got += opq_read(s2, got_dgram + stream_got, sizeof(full_sdwan) - stream_got);
+        op_sleep_ms(1);
+    }
+    assert(stream_got == sizeof(full_sdwan) && !memcmp(got_dgram, full_sdwan, sizeof(full_sdwan)));
+
+    opq_free(c2);
+    opq_free(s2);
+    op_close(c_fd);
+    op_close(s_fd);
+}
+
 int main(void) {
     check_sni();
+    check_cgnat_migration_and_noise_immunity();
+    check_rfc9221_datagram_single_mtu_and_legacy_fallback();
     opq q={0};size_t produced=0,consumed=0;
     uint8_t first[4096]={0};fail_allocation=1;
     assert(receive_stream(NULL,0,0,0,first,sizeof(first),&q,NULL)==NGTCP2_ERR_CALLBACK_FAILURE);

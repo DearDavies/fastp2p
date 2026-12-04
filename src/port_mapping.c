@@ -25,7 +25,7 @@
 #define IGD_RESPONSE_LIMIT (128 * 1024)
 #define IGD_NO_SUCH_MAPPING 714
 
-enum { MAPPING_NONE, MAPPING_IGD, MAPPING_PMP };
+enum { MAPPING_NONE, MAPPING_IGD, MAPPING_PMP, MAPPING_PCP };
 enum { MAP_TCP, MAP_UDP, MAP_COUNT };
 
 typedef struct {
@@ -58,6 +58,8 @@ typedef struct {
     size_t response_len;
     uint64_t cleanup_deadline;
     char local[OP_ADDR_TEXT], description[40];
+    uint32_t local_ipv4; /* network byte order */
+    unsigned char pcp_nonce[12];
     lease ports[MAP_COUNT];
 } mapper;
 
@@ -279,6 +281,83 @@ static int pmp_mapping(mapper *m, int index, uint16_t port, uint32_t duration, l
     return (int)(lifetime > LEASE_SECONDS ? LEASE_SECONDS : lifetime);
 }
 
+/* RFC 6887 PCP v2 MAP (opcode=1) fallback for carrier / home CPEs that replaced
+ * legacy NAT-PMP v0 with PCP v2 (including DS-Lite / NAT444 CPEs). */
+static int pcp_mapping(mapper *m, int index, uint16_t suggested_ext, uint32_t duration,
+                       lease *value, uint32_t *wan_out) {
+    if (!m || m->pmp.s < 0 || !m->pmp.gateway || !request_timeout(m, 1000))
+        return -1;
+    uint8_t req[60];
+    memset(req, 0, sizeof(req));
+    req[0] = 2; /* PCP version 2 */
+    req[1] = 1; /* R=0, Opcode=1 (MAP) */
+    uint32_t life_net = htonl(duration);
+    memcpy(req + 4, &life_net, 4);
+    /* Client's IPv4-mapped IPv6 address (::ffff:a.b.c.d) */
+    req[18] = 0xff;
+    req[19] = 0xff;
+    memcpy(req + 20, &m->local_ipv4, 4);
+    /* MAP opcode payload (36 bytes): nonce(12), proto(1), rsvd(3), int_port(2), ext_port(2), ext_ip(16) */
+    memcpy(req + 24, m->pcp_nonce, 12);
+    req[36] = (uint8_t)(index == MAP_TCP ? IPPROTO_TCP : IPPROTO_UDP);
+    uint16_t int_net = htons(value->internal);
+    uint16_t ext_net = htons(suggested_ext);
+    memcpy(req + 40, &int_net, 2);
+    memcpy(req + 42, &ext_net, 2);
+    req[54] = 0xff;
+    req[55] = 0xff;
+    if (value->wan)
+        memcpy(req + 56, &value->wan, 4);
+
+    struct sockaddr_in gw = {.sin_family = AF_INET, .sin_port = htons(5351)};
+    gw.sin_addr.s_addr = m->pmp.gateway;
+    if (op_sendto(m->pmp.s, req, sizeof(req), 0, (const struct sockaddr *)&gw, sizeof(gw)) !=
+        (op_ssize)sizeof(req))
+        return -1;
+    uint64_t deadline = op_monotonic_ns() + (duration ? 600 : 300) * NS_PER_MS;
+    if (m->cleanup_deadline && m->cleanup_deadline < deadline)
+        deadline = m->cleanup_deadline;
+    while (remaining_ms(deadline) > 0) {
+        op_pollfd wait = {.fd = m->pmp.s, .events = POLLIN};
+        int rem = remaining_ms(deadline);
+        int ready = op_poll(&wait, 1, rem < 50 ? rem : 50);
+        if (ready < 0)
+            break;
+        if (!ready)
+            continue;
+        uint8_t resp[128];
+        struct sockaddr_in from;
+        op_socklen flen = sizeof(from);
+        op_ssize n = op_recvfrom(m->pmp.s, resp, sizeof(resp), 0, (struct sockaddr *)&from, &flen);
+        if (n < 60 || from.sin_family != AF_INET || from.sin_addr.s_addr != m->pmp.gateway)
+            continue;
+        if (resp[0] != 2 || resp[1] != 0x81 || resp[3] != 0)
+            return -1;
+        if (memcmp(resp + 24, m->pcp_nonce, 12) != 0 || resp[36] != req[36])
+            continue;
+        uint16_t r_int = 0, r_ext = 0;
+        uint32_t r_life = 0;
+        memcpy(&r_life, resp + 4, 4);
+        memcpy(&r_int, resp + 40, 2);
+        memcpy(&r_ext, resp + 42, 2);
+        r_life = ntohl(r_life);
+        if (ntohs(r_int) != value->internal)
+            continue;
+        if (!duration)
+            return r_life ? -1 : 0;
+        uint16_t assigned_port = ntohs(r_ext);
+        if (!r_life || !assigned_port)
+            return -1;
+        /* Verify IPv4-mapped IPv6 external address (::ffff:w.x.y.z) */
+        static const uint8_t v4map_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (wan_out && !memcmp(resp + 44, v4map_prefix, 12))
+            memcpy(wan_out, resp + 56, 4);
+        value->external = assigned_port;
+        return (int)(r_life > LEASE_SECONDS ? LEASE_SECONDS : r_life);
+    }
+    return -1;
+}
+
 static const char *protocol_name(int index) { return index == MAP_TCP ? "TCP" : "UDP"; }
 
 static unsigned igd_number(struct NameValueParserData *reply, const char *field) {
@@ -406,25 +485,39 @@ static void update_lease(mapper *m, int index, uint32_t now) {
         value->external = 0;
     }
     int duration = -1;
-    if (m->urls.controlURL && value->backend != MAPPING_PMP && !atomic_load(&m->owner->stopping)) {
+    if (m->urls.controlURL && value->backend != MAPPING_PMP && value->backend != MAPPING_PCP &&
+        !atomic_load(&m->owner->stopping)) {
         duration = igd_mapping(m, index, value, 0);
         if (duration > 0)
             value->backend = MAPPING_IGD;
     }
-    if (duration < 0 && value->backend != MAPPING_IGD && !atomic_load(&m->owner->stopping)) {
+    if (duration < 0 && value->backend != MAPPING_IGD && value->backend != MAPPING_PCP &&
+        !atomic_load(&m->owner->stopping)) {
         duration = pmp_mapping(m, index, value->external, LEASE_SECONDS, value);
         if (duration < 0 && !value->external && !atomic_load(&m->owner->stopping))
             duration = pmp_mapping(m, index, value->internal, LEASE_SECONDS, value);
         if (duration > 0)
             value->backend = MAPPING_PMP;
     }
+    uint32_t pcp_wan = 0;
+    if (duration < 0 && value->backend != MAPPING_IGD && value->backend != MAPPING_PMP &&
+        !atomic_load(&m->owner->stopping)) {
+        uint16_t sug = value->external ? value->external : value->internal;
+        duration = pcp_mapping(m, index, sug, LEASE_SECONDS, value, &pcp_wan);
+        if (duration > 0)
+            value->backend = MAPPING_PCP;
+    }
     value->renew = now + LEASE_RETRY_SECONDS;
     if (duration > 0) {
         uint32_t seconds = (uint32_t)duration;
         value->expires = now + seconds;
         value->renew = now + (seconds >= 5 ? seconds - seconds / 5 : 1);
-        if (!atomic_load(&m->owner->stopping))
+        if (value->backend == MAPPING_PCP) {
+            if (pcp_wan)
+                value->wan = pcp_wan;
+        } else if (!atomic_load(&m->owner->stopping)) {
             value->wan = wan_address(m, value->backend);
+        }
     }
     lock_mapping(m->owner);
     m->owner->published[index] = *value;
@@ -439,11 +532,13 @@ static void run_mapping(fp_port_mapping *owner) {
         op_addr_text(&local, m.local, sizeof(m.local)))
         goto done;
     uint32_t ip = ntohl(local.u.in.sin_addr.s_addr);
+    m.local_ipv4 = local.u.in.sin_addr.s_addr;
     if (!op_addr_private(&local) && (ip & UINT32_C(0xffc00000)) != UINT32_C(0x64400000) &&
         (ip & UINT32_C(0xffff0000)) != UINT32_C(0xa9fe0000))
         goto done;
     unsigned char suffix[8];
-    if (RAND_bytes(suffix, sizeof(suffix)) != 1)
+    if (RAND_bytes(suffix, sizeof(suffix)) != 1 ||
+        RAND_bytes(m.pcp_nonce, sizeof(m.pcp_nonce)) != 1)
         goto done;
     memcpy(m.description, "FastP2P-", 8);
     for (size_t i = 0; i < sizeof(suffix); ++i)
@@ -473,6 +568,8 @@ static void run_mapping(fp_port_mapping *owner) {
             igd_mapping(&m, i, value, 1);
         else if (value->backend == MAPPING_PMP)
             pmp_mapping(&m, i, value->external, 0, value);
+        else if (value->backend == MAPPING_PCP)
+            pcp_mapping(&m, i, 0, 0, value, NULL);
     }
     FreeUPNPUrls(&m.urls);
     curl_easy_cleanup(m.http);

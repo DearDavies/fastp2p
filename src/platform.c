@@ -215,6 +215,11 @@ op_socket op_accept(op_socket fd, struct sockaddr *address, op_socklen *length) 
         op_close(child);
         return OP_INVALID_SOCKET;
     }
+    {
+        int one = 1;
+        (void)op_setsockopt(child, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        (void)op_setsockopt(child, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    }
     return child;
 }
 int op_close(op_socket fd) {

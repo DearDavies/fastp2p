@@ -4,6 +4,7 @@
 #include <iphlpapi.h>
 #include <netioapi.h>
 #include <openssl/rand.h>
+#include <process.h>
 #include <sddl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,10 @@ typedef struct fp_sdwan_windows {
     HMODULE library;
     WINTUN_ADAPTER_HANDLE adapter;
     WINTUN_SESSION_HANDLE session;
+    HANDLE read_event;
+    HANDLE stop_event;
+    HANDLE armed_event;
+    HANDLE wait_thread;
     WCHAR directory[MAX_PATH];
     WCHAR dll[MAX_PATH];
     NET_LUID luid;
@@ -27,11 +32,28 @@ typedef struct fp_sdwan_windows {
     WINTUN_GET_ADAPTER_LUID_FUNC *get_luid;
     WINTUN_START_SESSION_FUNC *start_session;
     WINTUN_END_SESSION_FUNC *end_session;
+    WINTUN_GET_READ_WAIT_EVENT_FUNC *get_read_wait_event;
     WINTUN_RECEIVE_PACKET_FUNC *receive_packet;
     WINTUN_RELEASE_RECEIVE_PACKET_FUNC *release_packet;
     WINTUN_ALLOCATE_SEND_PACKET_FUNC *allocate_packet;
     WINTUN_SEND_PACKET_FUNC *send_packet;
 } fp_sdwan_windows;
+
+static unsigned __stdcall wintun_wait_worker(void *arg) {
+    fp_sdwan *state = arg;
+    fp_sdwan_windows *win = state->windows;
+    HANDLE arm_handles[2] = {win->armed_event, win->stop_event};
+    HANDLE read_handles[2] = {win->read_event, win->stop_event};
+    for (;;) {
+        if (WaitForMultipleObjects(2, arm_handles, FALSE, INFINITE) != WAIT_OBJECT_0)
+            break;
+        if (WaitForMultipleObjects(2, read_handles, FALSE, INFINITE) != WAIT_OBJECT_0)
+            break;
+        if (state->wakeup)
+            state->wakeup(state->wakeup_user);
+    }
+    return 0;
+}
 
 static const BYTE *driver_image(DWORD *size) {
     static const BYTE marker;
@@ -168,6 +190,7 @@ static DWORD load_driver(fp_sdwan_windows *win) {
     BIND(get_luid, GetAdapterLUID);
     BIND(start_session, StartSession);
     BIND(end_session, EndSession);
+    BIND(get_read_wait_event, GetReadWaitEvent);
     BIND(receive_packet, ReceivePacket);
     BIND(release_packet, ReleaseReceivePacket);
     BIND(allocate_packet, AllocateSendPacket);
@@ -331,6 +354,13 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     }
     if (error)
         return failure(state, "cannot install the Windows routes", error);
+    win->read_event = win->get_read_wait_event ? win->get_read_wait_event(win->session) : NULL;
+    if (win->read_event && state->wakeup) {
+        win->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        win->armed_event = CreateEventW(NULL, FALSE, TRUE, NULL);
+        if (win->stop_event && win->armed_event)
+            win->wait_thread = (HANDLE)_beginthreadex(NULL, 0, wintun_wait_worker, state, 0, NULL);
+    }
     return NULL;
 }
 
@@ -338,6 +368,22 @@ void fp_sdwan_stop(fp_sdwan *state) {
     fp_sdwan_windows *win = state->windows;
     if (!win)
         return;
+    if (win->stop_event)
+        SetEvent(win->stop_event);
+    if (win->wait_thread) {
+        WaitForSingleObject(win->wait_thread, INFINITE);
+        CloseHandle(win->wait_thread);
+        win->wait_thread = NULL;
+    }
+    if (win->armed_event) {
+        CloseHandle(win->armed_event);
+        win->armed_event = NULL;
+    }
+    if (win->stop_event) {
+        CloseHandle(win->stop_event);
+        win->stop_event = NULL;
+    }
+    win->read_event = NULL; /* Owned by Wintun session; do not CloseHandle. */
     for (unsigned i = 0; i < win->routes_installed; ++i) {
         if (state->routes[i].owner < 0)
             continue;
@@ -368,8 +414,11 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
         return -1;
     DWORD size;
     BYTE *data = win->receive_packet(win->session, &size);
-    if (!data)
+    if (!data) {
+        if (win->armed_event)
+            SetEvent(win->armed_event);
         return -1;
+    }
     int length = 1; /* Let the caller skip an oversized packet and drain the next one. */
     if (size >= 20 && size <= FP_SDWAN_MTU) {
         memcpy(packet, data, size);

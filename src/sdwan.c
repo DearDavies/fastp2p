@@ -213,6 +213,72 @@ int fp_sdwan_ipv4(const uint8_t *packet, size_t length, uint32_t *source, uint32
     return unicast(*source) && unicast(*destination) ? 0 : -1;
 }
 
+static uint16_t sdwan_csum_update16(uint16_t hc, uint16_t old_w, uint16_t new_w) {
+    uint32_t sum = (uint32_t)(uint16_t)~hc + (uint32_t)(uint16_t)~old_w + (uint32_t)new_w;
+    sum = (sum & 0xffffu) + (sum >> 16);
+    sum = (sum & 0xffffu) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+void fp_sdwan_clamp_tcp_mss(uint8_t *packet, size_t length, uint16_t max_mss) {
+    if (!packet || length < 44u || max_mss < 536u || (packet[0] >> 4) != 4u)
+        return;
+    size_t ihl = (size_t)(packet[0] & 0x0fu) * 4u;
+    if (ihl < 20u || length < ihl + 24u || packet[9] != 6u)
+        return;
+    uint16_t frag = ((uint16_t)packet[6] << 8) | packet[7];
+    if (frag & 0x1fffu)
+        return;
+    size_t ip_len = ((size_t)packet[2] << 8) | packet[3];
+    if (ip_len < ihl + 24u || ip_len > length)
+        return;
+    uint8_t *tcp = packet + ihl;
+    size_t tcp_avail = ip_len - ihl;
+    if (!(tcp[13] & 0x02u) || (tcp[13] & 0x04u))
+        return;
+    size_t doff = (size_t)(tcp[12] >> 4) * 4u;
+    if (doff < 24u || doff > tcp_avail)
+        return;
+    for (size_t pos = 20u; pos < doff;) {
+        uint8_t kind = tcp[pos];
+        if (kind == 0u)
+            break;
+        if (kind == 1u) {
+            ++pos;
+            continue;
+        }
+        if (pos + 1u >= doff)
+            break;
+        uint8_t opt_len = tcp[pos + 1u];
+        if (opt_len < 2u || pos + opt_len > doff)
+            break;
+        if (kind == 2u && opt_len == 4u) {
+            uint16_t cur_mss = ((uint16_t)tcp[pos + 2u] << 8) | tcp[pos + 3u];
+            if (cur_mss > max_mss) {
+                uint16_t hc = ((uint16_t)tcp[16] << 8) | tcp[17];
+                if (((pos + 2u) & 1u) == 0u) {
+                    tcp[pos + 2u] = (uint8_t)(max_mss >> 8);
+                    tcp[pos + 3u] = (uint8_t)max_mss;
+                    hc = sdwan_csum_update16(hc, cur_mss, max_mss);
+                } else {
+                    uint16_t w0_old = ((uint16_t)tcp[pos + 1u] << 8) | tcp[pos + 2u];
+                    uint16_t w1_old = ((uint16_t)tcp[pos + 3u] << 8) | tcp[pos + 4u];
+                    tcp[pos + 2u] = (uint8_t)(max_mss >> 8);
+                    tcp[pos + 3u] = (uint8_t)max_mss;
+                    uint16_t w0_new = ((uint16_t)tcp[pos + 1u] << 8) | tcp[pos + 2u];
+                    uint16_t w1_new = ((uint16_t)tcp[pos + 3u] << 8) | tcp[pos + 4u];
+                    hc = sdwan_csum_update16(hc, w0_old, w0_new);
+                    hc = sdwan_csum_update16(hc, w1_old, w1_new);
+                }
+                tcp[16] = (uint8_t)(hc >> 8);
+                tcp[17] = (uint8_t)hc;
+            }
+            return;
+        }
+        pos += opt_len;
+    }
+}
+
 static void sdwan_cidr_text(char text[19], uint32_t address, unsigned bits) {
     snprintf(text, 19, "%u.%u.%u.%u/%u", (unsigned)(address >> 24),
              (unsigned)((address >> 16) & 255), (unsigned)((address >> 8) & 255),
