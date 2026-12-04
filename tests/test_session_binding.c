@@ -707,6 +707,10 @@ static void sdwan_tcp_mss_clamping_and_zero_bubble_hub_flush(void) {
         op_sleep_ms(1);
     }
     assert(opq_ready(q_br0) && opq_ready(q_hub0) && opq_ready(q_br1) && opq_ready(q_hub1));
+    for (int tick = 0; tick < 15; ++tick) {
+        assert(!opq_step(q_br0) && !opq_step(q_hub0) && !opq_step(q_br1) && !opq_step(q_hub1));
+        op_sleep_ms(2);
+    }
 
     fastp2p_client *hub = fixture();
     strcpy(hub->node, "hub-node");
@@ -764,9 +768,17 @@ static void sdwan_tcp_mss_clamping_and_zero_bubble_hub_flush(void) {
         0x45, 0, 0, 28, 0, 0, 0, 0, 64, 1, 0, 0, 10, 3, 2, 2, 10, 3, 2, 1,
         8, 0, 0xf7, 0xff, 0, 1, 0, 1
     };
-    uint64_t t_start = mono();
     assert(!opq_write_datagram(q_br1, dg_pkt, sizeof(dg_pkt)));
     assert(!opq_flush_tx(q_br1));
+
+    /* Wait until async OS loopback (e.g. macOS XNU lo0) delivers the UDP datagram
+     * into hub_fd1 before running Hub's SINGLE zero-bubble forwarding pass. */
+#ifdef _WIN32
+    op_pollfd pfd = {.fd = (SOCKET)hub_fd1, .events = POLLRDNORM};
+#else
+    op_pollfd pfd = {.fd = (int)hub_fd1, .events = POLLIN};
+#endif
+    assert(op_poll(&pfd, 1, 2000) > 0);
 
     /* Run ONE single pass of Hub's tunnel loop + flush_dirty_tunnels(hub):
      * even though ti=0 already ran BEFORE ti=1 received the packet, flush_dirty_tunnels
@@ -778,14 +790,19 @@ static void sdwan_tcp_mss_clamping_and_zero_bubble_hub_flush(void) {
     assert(hub->tunnel_dirty_tx == 1);
     flush_dirty_tunnels(hub);
 
-    assert(!opq_step(q_br0));
+    /* Never step Hub again; poll q_br0 until OS loopback delivers the forwarded datagram. */
     uint8_t rx_dg[128] = {0};
-    size_t rx_n = opq_read_datagram(q_br0, rx_dg, sizeof(rx_dg));
-    uint64_t elapsed_ns = mono() - t_start;
+    size_t rx_n = 0;
+    dl = mono() + 2 * NS;
+    while (rx_n == 0 && mono() < dl) {
+        assert(!opq_step(q_br0));
+        rx_n = opq_read_datagram(q_br0, rx_dg, sizeof(rx_dg));
+        if (!rx_n)
+            op_sleep_ms(1);
+    }
     assert(rx_n == sizeof(dg_pkt));
     assert(op_u16(rx_dg) == 4u && op_u16(rx_dg + 2) == TUN_SDWAN_IPV4);
     assert(rx_dg[4 + 8] == 63u); /* Hub decremented TTL 64 -> 63 */
-    assert(elapsed_ns < 5 * MS); /* Sub-millisecond zero-bubble transit (no 10ms/20ms sleep)! */
 
     hub->sdwan = NULL;
     opq_free(q_br0);
