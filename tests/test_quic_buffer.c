@@ -260,13 +260,21 @@ static void check_rfc9221_datagram_single_mtu_and_legacy_fallback(void) {
         op_sleep_ms(1);
     }
     assert(opq_ready(client) && opq_ready(server));
-    /* Flush any trailing handshake ACKs before measuring 1:1 packetization. */
-    assert(!opq_step(client) && !opq_step(server));
-    for (;;) {
-        struct sockaddr_storage from;
-        op_socklen flen = sizeof(from);
-        if (op_recvfrom(s_fd, raw, sizeof(raw), MSG_DONTWAIT, (struct sockaddr *)&from, &flen) < 0)
-            break;
+    /* Settle all post-handshake tickets/ACKs across async OS loopback (e.g. macOS XNU lo0)
+     * including any 25 ms QUIC delayed-ACK timer before measuring 1:1 packetization. */
+    for (int tick = 0; tick < 20; ++tick) {
+        assert(!opq_step(client));
+        for (;;) {
+            struct sockaddr_storage from;
+            op_socklen flen = sizeof(from);
+            op_ssize n = op_recvfrom(s_fd, raw, sizeof(raw), MSG_DONTWAIT,
+                                     (struct sockaddr *)&from, &flen);
+            if (n < 0)
+                break;
+            assert(!opq_receive_from(server, raw, (size_t)n, (struct sockaddr *)&from, flen));
+        }
+        assert(!opq_step(server));
+        op_sleep_ms(2);
     }
 
     /* Both peers support RFC 9221 DATAGRAM >= 1284 B (FP_SDWAN_MTU + 4). */
@@ -281,23 +289,29 @@ static void check_rfc9221_datagram_single_mtu_and_legacy_fallback(void) {
     assert(!opq_flush_tx(client));
     assert(opq_dgram_queued(client) == 0u);
 
-    /* Verify that a full 1280 B SD-WAN packet + 4 B header arrived in EXACTLY 1 UDP datagram! */
+    /* Verify that a full 1280 B SD-WAN packet + 4 B header arrived in EXACTLY 1 UDP datagram
+     * (polling with 1 ms sleep so async loopback such as macOS XNU lo0 completes delivery). */
     unsigned wire_packets = 0;
-    for (;;) {
-        struct sockaddr_storage from;
-        op_socklen flen = sizeof(from);
-        op_ssize n = op_recvfrom(s_fd, raw, sizeof(raw), MSG_DONTWAIT,
-                                 (struct sockaddr *)&from, &flen);
-        if (n < 0)
-            break;
-        ++wire_packets;
-        assert((size_t)n <= OPQ_MTU_DEFAULT);
-        assert(!opq_receive_from(server, raw, (size_t)n, (struct sockaddr *)&from, flen));
+    uint8_t got_dgram[1400] = {0};
+    size_t got_len = 0;
+    deadline = now_ns() + 2000000000ULL;
+    while (got_len == 0 && now_ns() < deadline) {
+        for (;;) {
+            struct sockaddr_storage from;
+            op_socklen flen = sizeof(from);
+            op_ssize n = op_recvfrom(s_fd, raw, sizeof(raw), MSG_DONTWAIT,
+                                     (struct sockaddr *)&from, &flen);
+            if (n < 0)
+                break;
+            ++wire_packets;
+            assert((size_t)n > sizeof(full_sdwan) && (size_t)n <= OPQ_MTU_DEFAULT);
+            assert(!opq_receive_from(server, raw, (size_t)n, (struct sockaddr *)&from, flen));
+        }
+        got_len = opq_read_datagram(server, got_dgram, sizeof(got_dgram));
+        if (!got_len)
+            op_sleep_ms(1);
     }
     assert(wire_packets == 1u);
-
-    uint8_t got_dgram[1400] = {0};
-    size_t got_len = opq_read_datagram(server, got_dgram, sizeof(got_dgram));
     assert(got_len == sizeof(full_sdwan) && !memcmp(got_dgram, full_sdwan, sizeof(full_sdwan)));
 
     opq_free(client);
