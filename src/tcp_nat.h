@@ -106,6 +106,7 @@ typedef struct {
     int sequential;
     int gateway_probe_v4;
     uint8_t obs_ttl;
+    uint8_t init_ttl;
     uint8_t addr_only_dep;
 } fp_tcp_family;
 typedef struct {

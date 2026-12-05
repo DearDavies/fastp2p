@@ -8655,6 +8655,193 @@ static void v2_0_169_alignment_sidecar_isolation_and_lpm_cache(void) {
     free(c);
 }
 
+static void v2_0_170_onesided_pcp_reverse_sidecar_and_candidate_cleanup(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    c->state = FASTP2P_ONLINE;
+    c->node_id = op_node_id("init-pcp-node");
+    for (int i = 0; i < NT; ++i) {
+        c->tunnels[i].fd = c->tunnels[i].listen_fd = c->tunnels[i].alternate_fd =
+            c->tunnels[i].cgn_sidecar_fd = c->tunnels[i].cgn_udp_sidecar_fd = -1;
+        c->tunnels[i].udp_sample.fd = -1;
+        for (int p = 0; p < OP_FAM_COUNT; ++p)
+            c->tunnels[i].probes[p].fd = -1;
+        c->tunnels[i].relay_link = -1;
+    }
+
+    /* 1. 3.1: Initiator has PCP, responder has NO PCP -> 3/2 carries {"sameCgnPool": 1}
+     * without cgnWanIP/cgnWanPort. Initiator MUST still set t->same_cgn_pool == 1u without
+     * arming an empty dial, and accept responder's inbound 4/0 reverse CGNAT ping! */
+    int ti = new_tunnel(c, "resp-nopcp-node", 8801, FASTP2P_TRANSPORT_QUIC, 1);
+    assert(ti >= 0);
+    tunnel *t = &c->tunnels[ti];
+    t->state = T_PUNCH;
+    t->family = OP_FAM_V4;
+    t->punch_started = mono();
+
+    json_object *ans = json_tokener_parse("{\"sameCgnPool\":1}");
+    assert(ans);
+    learn_punch_plan(t, ans);
+    json_object_put(ans);
+    assert(t->same_cgn_pool == 1u);
+    assert(t->peer_cgn_wan_port == 0 && t->peer_cgn_wan_ip[0] == '\0');
+    assert(t->cgn_sidecar_due_at == 0);
+
+    /* Inbound 4/0 reverse CGNAT probe from responder's 100.64.22.9:49123 arrives on shared listener. */
+    op_buffer rev_ping = {0};
+    char ping_json[64];
+    int pjn = snprintf(ping_json, sizeof(ping_json), "{\"id\":%llu}", (unsigned long long)t->id);
+    assert(pjn > 0 && !op_frame_add(&rev_ping, 4, 0, ping_json, (size_t)pjn));
+    op_addr resp_cgn;
+    assert(!op_addr_from_text(&resp_cgn, "100.64.22.9", 49123));
+    dispatch_udp_listener(c, OP_FAM_V4, &resp_cgn, rev_ping.data, op_buffer_size(&rev_ping), mono());
+    op_buffer_clear(&rev_ping);
+    assert(!strcmp(t->peer_cgn_wan_ip, "100.64.22.9") && t->peer_cgn_wan_port == 49123);
+    assert(t->cgn_sidecar_due_at == t->punch_started + 50 * MS);
+
+#ifdef __linux__
+    /* Live 100.64.0.0/10 one-sided PCP reverse 1-hop QUIC E2E verification when 100.64.99.1/24 is up
+     * (exercised inside isolated unshare --net namespace). */
+    op_socket probe_bind = socket_bound(1, "100.64.99.1", 0, 0);
+    if (probe_bind >= 0) {
+        fastp2p_client *ca = calloc(1, sizeof(*ca));
+        fastp2p_client *cb = calloc(1, sizeof(*cb));
+        assert(ca && cb);
+        for (int i = 0; i < NT; ++i) {
+            ca->tunnels[i].fd = ca->tunnels[i].listen_fd = ca->tunnels[i].alternate_fd =
+                ca->tunnels[i].cgn_sidecar_fd = ca->tunnels[i].cgn_udp_sidecar_fd = -1;
+            cb->tunnels[i].fd = cb->tunnels[i].listen_fd = cb->tunnels[i].alternate_fd =
+                cb->tunnels[i].cgn_sidecar_fd = cb->tunnels[i].cgn_udp_sidecar_fd = -1;
+            ca->tunnels[i].udp_sample.fd = cb->tunnels[i].udp_sample.fd = -1;
+            for (int p = 0; p < OP_FAM_COUNT; ++p)
+                ca->tunnels[i].probes[p].fd = cb->tunnels[i].probes[p].fd = -1;
+            ca->tunnels[i].relay_link = cb->tunnels[i].relay_link = -1;
+        }
+        for (int f = 0; f < OP_FAM_COUNT; ++f) {
+            ca->listener[f] = ca->udp_listener[f] = -1;
+            cb->listener[f] = cb->udp_listener[f] = -1;
+        }
+        /* Initiator A owns PCP port on 100.64.99.1; Responder B has NO PCP mapping at all. */
+        strcpy(ca->node, "node-a-pcp");
+        ca->node_id = op_node_id(ca->node);
+        strcpy(cb->node, "node-b-nopcp");
+        cb->node_id = op_node_id(cb->node);
+        strcpy(ca->local_ip[OP_FAM_V4], "100.64.99.1");
+        strcpy(cb->local_ip[OP_FAM_V4], "100.64.99.2");
+        ca->udp_listener[OP_FAM_V4] = probe_bind;
+        ca->public_port = socket_port(probe_bind);
+
+        int tia = new_tunnel(ca, cb->node, 9907, FASTP2P_TRANSPORT_QUIC, 1);
+        int tib = new_tunnel(cb, ca->node, 9907, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(tia >= 0 && tib >= 0);
+        tunnel *ta = &ca->tunnels[tia];
+        tunnel *tb = &cb->tunnels[tib];
+        strcpy(ta->mode, "udppunch");
+        strcpy(tb->mode, "udppunch");
+        ta->initiator = 1;
+        ta->server = 0;
+        tb->initiator = 0;
+        tb->server = 1;
+        ta->family = tb->family = OP_FAM_V4;
+        ta->peer_ready[OP_FAM_V4] = tb->peer_ready[OP_FAM_V4] = 1;
+        strcpy(ta->peer_text[OP_FAM_V4], "203.0.113.200");
+        ta->remote_ports[OP_FAM_V4] = 59999;
+        strcpy(tb->peer_text[OP_FAM_V4], "203.0.113.100");
+        tb->remote_ports[OP_FAM_V4] = 59998;
+        ta->mapped_ports[OP_FAM_V4] = 51001;
+        strcpy(ta->mapped_text[OP_FAM_V4], "117.136.40.10");
+        tb->mapped_ports[OP_FAM_V4] = 51002;
+        strcpy(tb->mapped_text[OP_FAM_V4], "117.136.41.99");
+        assert(!op_addr_from_text(&ta->peer_addr, "203.0.113.200", 59999));
+        assert(!op_addr_from_text(&tb->peer_addr, "203.0.113.100", 59998));
+
+        /* 3/2 to A has ONLY sameCgnPool=1; 3/1 to B has A's PCP endpoint! */
+        json_object *plan_a = json_tokener_parse("{\"sameCgnPool\":1}");
+        char plan_b_txt[128];
+        snprintf(plan_b_txt, sizeof(plan_b_txt),
+                 "{\"sameCgnPool\":1,\"cgnWanIP\":\"100.64.99.1\",\"cgnWanPort\":%u}",
+                 (unsigned)ca->public_port);
+        json_object *plan_b = json_tokener_parse(plan_b_txt);
+        assert(plan_a && plan_b);
+        learn_punch_plan(ta, plan_a);
+        learn_punch_plan(tb, plan_b);
+        json_object_put(plan_a);
+        json_object_put(plan_b);
+
+        uint64_t t0 = mono();
+        ta->state = tb->state = T_TIME;
+        ta->at = tb->at = t0;
+        ta->deadline = tb->deadline = t0 + 5 * NS;
+        tick_tunnel(ca, tia, t0);
+        tick_tunnel(cb, tib, t0);
+
+        uint64_t end = t0 + 3 * NS;
+        while ((ta->state != T_ACTIVE || tb->state != T_ACTIVE) && mono() < end) {
+            uint64_t step_now = mono() + 60 * MS;
+            tick_udp_listeners(ca, step_now);
+            tick_udp_listeners(cb, step_now);
+            tick_tunnel(ca, tia, step_now);
+            tick_tunnel(cb, tib, step_now);
+            if (ta->state == T_ACTIVE && tb->state == T_ACTIVE)
+                break;
+            op_sleep_ms(2);
+        }
+        assert(ta->state == T_ACTIVE && tb->state == T_ACTIVE);
+        assert(ta->quic && opq_ready(ta->quic) && tb->quic && opq_ready(tb->quic));
+        close_tunnel(ca, tia, NULL);
+        close_tunnel(cb, tib, NULL);
+        op_close(ca->udp_listener[OP_FAM_V4]);
+        free(ca);
+        free(cb);
+    }
+#endif
+    close_tunnel(c, ti, NULL);
+
+    /* 2. 3.3: tunnel_active() closes all tcp_candidates[], udp_candidates[], and probes[],
+     * resetting every slot to -1 while keeping the winning t->fd open. */
+    int ti2 = new_tunnel(c, "cand-clean-peer", 8802, FASTP2P_TRANSPORT_TCP, 1);
+    assert(ti2 >= 0);
+    tunnel *t2 = &c->tunnels[ti2];
+    t2->state = T_TCP_CONNECT;
+    t2->fd = op_socket_open(AF_INET, SOCK_STREAM, 0);
+    assert(t2->fd >= 0);
+    for (unsigned i = 0; i < 4; ++i) {
+        t2->tcp_candidates[i] = op_socket_open(AF_INET, SOCK_STREAM, 0);
+        assert(t2->tcp_candidates[i] >= 0);
+    }
+    t2->tcp_candidate_count = 4;
+    for (unsigned i = 0; i < 2; ++i) {
+        t2->udp_candidates[i] = op_socket_open(AF_INET, SOCK_DGRAM, 0);
+        assert(t2->udp_candidates[i] >= 0);
+    }
+    t2->udp_candidate_count = 2;
+    t2->probes[OP_FAM_V4].fd = op_socket_open(AF_INET, SOCK_STREAM, 0);
+    assert(t2->probes[OP_FAM_V4].fd >= 0);
+
+    tunnel_active(c, ti2);
+    assert(t2->state == T_ACTIVE);
+    assert(t2->tcp_candidate_count == 0 && t2->udp_candidate_count == 0);
+    for (unsigned i = 0; i < 4; ++i)
+        assert(t2->tcp_candidates[i] == -1);
+    for (unsigned i = 0; i < 2; ++i)
+        assert(t2->udp_candidates[i] == -1);
+    assert(t2->probes[OP_FAM_V4].fd == -1);
+    int so_type = 0;
+    op_socklen stlen = sizeof(so_type);
+    assert(!op_getsockopt(t2->fd, SOL_SOCKET, SO_TYPE, &so_type, &stlen));
+    close_tunnel(c, ti2, NULL);
+
+    /* 3. 3.4: Custom default IP_TTL (e.g. OpenWrt 65 or Linux 128) sampled via f->init_ttl
+     * produces exact hop counts without misclassifying 128->63 (65 hops) as 64->63 (1 hop). */
+    record_observed_ttl_with_init(c, 65, -1, 59);
+    assert(c->own_init_ttl == 65 && c->own_e2e_hops == 6);
+    record_observed_ttl_with_init(c, 128, -1, 63);
+    assert(c->own_init_ttl == 128 && c->own_e2e_hops == 65);
+
+    op_buffer_clear(&c->ws_tx);
+    free(c);
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -8939,5 +9126,6 @@ int main(void) {
     split_eim_udp_multiseq_and_tcp_syn_recv_preservation();
     cgnat_monotone_superset_and_zero_regression();
     v2_0_169_alignment_sidecar_isolation_and_lpm_cache();
+    v2_0_170_onesided_pcp_reverse_sidecar_and_candidate_cleanup();
     return 0;
 }

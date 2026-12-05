@@ -7,6 +7,7 @@
 static int fail_allocation;
 static size_t test_mtu_cap;
 static int test_transient_icmp_err;
+static int track_max_emitted_udp;
 static size_t test_max_emitted_udp;
 static void *receive_malloc(size_t n) {
     if(fail_allocation){fail_allocation=0;return NULL;}
@@ -27,7 +28,7 @@ static op_ssize test_quic_sendto(op_socket fd, const void *buf, size_t len, int 
         errno = EMSGSIZE;
         return -1;
     }
-    if (len > test_max_emitted_udp)
+    if (track_max_emitted_udp && len > test_max_emitted_udp)
         test_max_emitted_udp = len;
     return op_sendto(fd, buf, len, flags, dst, dst_len);
 }
@@ -431,6 +432,7 @@ static void check_emsgsize_zero_loss_fallback_and_icmp_immunity(void) {
     assert(!opq_write_datagram(client, dg1, sizeof(dg1)));
     assert(opq_dgram_queued(client) == 2u);
 
+    track_max_emitted_udp = 1;
     test_mtu_cap = 1280u;
     test_max_emitted_udp = 0;
     assert(!opq_flush_tx(client));
@@ -464,10 +466,104 @@ static void check_emsgsize_zero_loss_fallback_and_icmp_immunity(void) {
     assert(test_max_emitted_udp > 0 && test_max_emitted_udp <= OPQ_MTU_FALLBACK);
 
     test_mtu_cap = 0;
+    track_max_emitted_udp = 0;
     opq_free(client);
     opq_free(server);
     op_close(c_fd);
     op_close(s_fd);
+}
+
+typedef struct {
+    unsigned seed;
+    int ok;
+} mmsg_worker_ctx;
+
+static void run_mmsg_loopback_pair(mmsg_worker_ctx *w) {
+    op_socket c_fd = op_socket_open(AF_INET, SOCK_DGRAM, 0);
+    op_socket s_fd = op_socket_open(AF_INET, SOCK_DGRAM, 0);
+    assert(c_fd >= 0 && s_fd >= 0);
+
+    struct sockaddr_in c_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in srv_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    op_socklen alen = sizeof(struct sockaddr_in);
+    assert(!op_bind(c_fd, (struct sockaddr *)&c_addr, alen) && !op_getsockname(c_fd, (struct sockaddr *)&c_addr, &alen));
+    alen = sizeof(struct sockaddr_in);
+    assert(!op_bind(s_fd, (struct sockaddr *)&srv_addr, alen) && !op_getsockname(s_fd, (struct sockaddr *)&srv_addr, &alen));
+
+    opq *cli = opq_new(c_fd, (struct sockaddr *)&srv_addr, sizeof(srv_addr), 0, "tsan.test");
+    opq *srv = opq_new(s_fd, (struct sockaddr *)&c_addr, sizeof(c_addr), 1, NULL);
+    assert(cli && srv);
+
+    uint64_t deadline = now_ns() + 5000000000ULL;
+    while ((!opq_ready(cli) || !opq_ready(srv)) && now_ns() < deadline) {
+        assert(!opq_step(cli) && !opq_step(srv));
+        op_sleep_ms(1);
+    }
+    assert(opq_ready(cli) && opq_ready(srv));
+
+    enum { ROUNDS = 32, MSG_LEN = 512 };
+    uint8_t tx_buf[MSG_LEN];
+    for (size_t i = 0; i < MSG_LEN; ++i)
+        tx_buf[i] = (uint8_t)((w->seed * 37u + i) & 0xffu);
+
+    for (unsigned r = 0; r < ROUNDS; ++r) {
+        tx_buf[0] = (uint8_t)(r ^ w->seed);
+        assert(!opq_write(cli, tx_buf, MSG_LEN));
+        assert(!opq_write_datagram(srv, tx_buf, 256));
+        size_t got = 0;
+        uint8_t rx_buf[MSG_LEN] = {0};
+        uint64_t rdead = now_ns() + 2000000000ULL;
+        while (got < MSG_LEN && now_ns() < rdead) {
+            assert(!opq_step(cli) && !opq_step(srv));
+            got += opq_read(srv, rx_buf + got, MSG_LEN - got);
+            uint8_t dg_tmp[300];
+            (void)opq_read_datagram(cli, dg_tmp, sizeof(dg_tmp));
+        }
+        assert(got == MSG_LEN && !memcmp(rx_buf, tx_buf, MSG_LEN));
+    }
+
+    opq_free(cli);
+    opq_free(srv);
+    op_close(c_fd);
+    op_close(s_fd);
+    w->ok = 1;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI mmsg_thread_entry(LPVOID arg) {
+    run_mmsg_loopback_pair((mmsg_worker_ctx *)arg);
+    return 0;
+}
+#else
+static void *mmsg_thread_entry(void *arg) {
+    run_mmsg_loopback_pair((mmsg_worker_ctx *)arg);
+    return NULL;
+}
+#endif
+
+static void check_concurrent_mmsg_thread_safety(void) {
+    assert(!op_platform_init());
+    /* Pre-initialize the process-wide EC P-256 identity once before spawning worker threads,
+     * then drive two independent QUIC client+server pairs concurrently over recvmmsg. */
+    assert(get_identity() != NULL);
+    mmsg_worker_ctx w0 = {.seed = 1u, .ok = 0};
+    mmsg_worker_ctx w1 = {.seed = 2u, .ok = 0};
+#ifdef _WIN32
+    HANDLE t0 = CreateThread(NULL, 0, mmsg_thread_entry, &w0, 0, NULL);
+    HANDLE t1 = CreateThread(NULL, 0, mmsg_thread_entry, &w1, 0, NULL);
+    assert(t0 && t1);
+    assert(WaitForSingleObject(t0, 15000) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(t1, 15000) == WAIT_OBJECT_0);
+    CloseHandle(t0);
+    CloseHandle(t1);
+#else
+    pthread_t t0, t1;
+    assert(!pthread_create(&t0, NULL, mmsg_thread_entry, &w0));
+    assert(!pthread_create(&t1, NULL, mmsg_thread_entry, &w1));
+    assert(!pthread_join(t0, NULL));
+    assert(!pthread_join(t1, NULL));
+#endif
+    assert(w0.ok == 1 && w1.ok == 1);
 }
 
 int main(void) {
@@ -475,6 +571,7 @@ int main(void) {
     check_cgnat_migration_and_noise_immunity();
     check_rfc9221_datagram_single_mtu_and_legacy_fallback();
     check_emsgsize_zero_loss_fallback_and_icmp_immunity();
+    check_concurrent_mmsg_thread_safety();
     opq q={0};size_t produced=0,consumed=0;
     uint8_t first[4096]={0};fail_allocation=1;
     assert(receive_stream(NULL,0,0,0,first,sizeof(first),&q,NULL)==NGTCP2_ERR_CALLBACK_FAILURE);

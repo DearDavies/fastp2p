@@ -463,10 +463,11 @@ static int send_packet_to(opq *q, const struct sockaddr *peer, op_socklen peer_l
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
         return 1;
     if (n < 0 && errno == EMSGSIZE && q->tx_mtu > OPQ_MTU_FALLBACK) {
-        /* With settings.no_tx_udp_payload_size_shaping = 1, ngtcp2 bounds every emitted
-         * packet by min(pkt_cap, max_tx_udp_payload_size); lowering q->tx_mtu to 1200
-         * immediately caps pkt_cap at 1200 B while oversized queued datagrams fall back
-         * losslessly to Stream 0. */
+        /* With settings.no_tx_udp_payload_size_shaping = 1 (ngtcp2 1.x exposes no runtime
+         * setter for opaque conn->local.settings.max_tx_udp_payload_size), lowering q->tx_mtu
+         * to 1200 immediately caps pkt_cap (destlen) at 1200 B so every emitted packet's
+         * actual pktlen tracked by ngtcp2 BBR delivery/pacing stays <= 1200 B while oversized
+         * queued datagrams fall back losslessly to Stream 0. */
         q->tx_mtu = OPQ_MTU_FALLBACK;
         return 2;
     }
@@ -559,7 +560,7 @@ static int receive_packets(opq *q) {
 #if defined(__linux__)
     if (quic_env_flag("FASTP2P_QUIC_MMSG", 1)) {
         enum { MMSG_BATCH = 16 };
-        static uint8_t bufs[MMSG_BATCH][2048];
+        uint8_t bufs[MMSG_BATCH][2048];
         struct sockaddr_storage peers[MMSG_BATCH];
         struct iovec iovs[MMSG_BATCH];
         struct mmsghdr msgs[MMSG_BATCH];

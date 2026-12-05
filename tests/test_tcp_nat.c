@@ -795,10 +795,10 @@ static void probe_v4_capability_gate_and_obs_ttl(void) {
         assert(done && f->samples == 3 && f->type == FP_NAT_STABLE);
         if (cap == 0) {
             assert(markers[0] == '2' && markers[1] == '2' && markers[2] == '2');
-            assert(f->obs_ttl == 0);
+            assert(f->obs_ttl == 0 && f->init_ttl == 0);
         } else {
             assert(markers[0] == '4' && markers[1] == '4' && markers[2] == '2');
-            assert(f->obs_ttl == 55);
+            assert(f->obs_ttl == 55 && f->init_ttl >= 1);
         }
         for (unsigned i = 0; i < 3; ++i) {
             if (peers[i] >= 0) op_close(peers[i]);

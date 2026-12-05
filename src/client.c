@@ -1159,14 +1159,18 @@ static uint8_t socket_default_ip_ttl(op_socket fd) {
     return 64u;
 #endif
 }
-static void record_observed_udp_ttl(fastp2p_client *c, op_socket fd, uint64_t obs_ttl) {
+static void record_observed_ttl_with_init(fastp2p_client *c, uint8_t sampled_init_ttl,
+                                          op_socket fd, uint64_t obs_ttl) {
     if (!c || obs_ttl < 1u || obs_ttl > 255u)
         return;
-    uint8_t init_ttl = socket_default_ip_ttl(fd);
+    uint8_t init_ttl = sampled_init_ttl ? sampled_init_ttl : socket_default_ip_ttl(fd);
     if (init_ttl < (uint8_t)obs_ttl)
         init_ttl = obs_ttl <= 64u ? 64u : (obs_ttl <= 128u ? 128u : 255u);
     c->own_init_ttl = init_ttl;
     c->own_e2e_hops = (uint8_t)(init_ttl - (uint8_t)obs_ttl);
+}
+static void record_observed_udp_ttl(fastp2p_client *c, op_socket fd, uint64_t obs_ttl) {
+    record_observed_ttl_with_init(c, 0, fd, obs_ttl);
 }
 static void close_cgn_sidecar(tunnel *t) {
     if (!t)
@@ -2493,15 +2497,23 @@ static void tick_relays(fastp2p_client *c, uint64_t now) {
     }
 }
 static void close_tcp_candidates(tunnel *t) {
-    for (unsigned i = 0; i < t->tcp_candidate_count; ++i)
-        if (t->tcp_candidates[i] >= 0)
-            op_close(t->tcp_candidates[i]);
+    for (unsigned i = 0; i < t->tcp_candidate_count; ++i) {
+        if (t->tcp_candidates[i] >= 0) {
+            if (t->tcp_candidates[i] != t->fd)
+                op_close(t->tcp_candidates[i]);
+            t->tcp_candidates[i] = -1;
+        }
+    }
     t->tcp_candidate_count = 0;
 }
 static void close_udp_candidates(tunnel *t) {
-    for (unsigned i = 0; i < t->udp_candidate_count; ++i)
-        if (t->udp_candidates[i] >= 0)
-            op_close(t->udp_candidates[i]);
+    for (unsigned i = 0; i < t->udp_candidate_count; ++i) {
+        if (t->udp_candidates[i] >= 0) {
+            if (t->udp_candidates[i] != t->fd)
+                op_close(t->udp_candidates[i]);
+            t->udp_candidates[i] = -1;
+        }
+    }
     t->udp_candidate_count = 0;
 }
 static void probe_close_aux(nat_probe *p) {
@@ -5516,8 +5528,11 @@ static void learn_punch_plan(tunnel *t, json_object *j) {
         const char *cgn_ip = op_string(j, "cgnWanIP");
         uint64_t cgn_port = op_integer(j, "cgnWanPort");
         op_addr cgn_chk;
-        if (cgn_ip && *cgn_ip && cgn_port >= 1ull && cgn_port <= 65535ull &&
-            !op_addr_from_text(&cgn_chk, cgn_ip, (uint16_t)cgn_port) && cgnat_addr_v4(&cgn_chk)) {
+        if ((!cgn_ip || !*cgn_ip) && !cgn_port) {
+            t->same_cgn_pool = 1u;
+        } else if (cgn_ip && *cgn_ip && cgn_port >= 1ull && cgn_port <= 65535ull &&
+                   !op_addr_from_text(&cgn_chk, cgn_ip, (uint16_t)cgn_port) &&
+                   cgnat_addr_v4(&cgn_chk)) {
             t->same_cgn_pool = 1u;
             snprintf(t->peer_cgn_wan_ip, sizeof(t->peer_cgn_wan_ip), "%s", cgn_ip);
             t->peer_cgn_wan_port = (uint16_t)cgn_port;
@@ -9788,7 +9803,26 @@ static void tunnel_active(fastp2p_client *c, int index) {
     if (t->alternate_fd >= 0)
         op_close(t->alternate_fd);
     t->listen_fd = t->alternate_fd = -1;
+    if (t->udp_sample.fd >= 0) {
+        if (!t->udp_sample.borrowed_probe_fd && t->udp_sample.fd != t->fd)
+            op_close(t->udp_sample.fd);
+        t->udp_sample.fd = -1;
+        t->udp_sample.borrowed_probe_fd = 0;
+    }
+    if (t->udp_sample.has_fd_alt && t->udp_sample.fd_alt >= 0) {
+        if (t->udp_sample.fd_alt != t->fd)
+            op_close(t->udp_sample.fd_alt);
+        t->udp_sample.fd_alt = -1;
+        t->udp_sample.has_fd_alt = 0;
+    }
+    if (t->tcp_sample) {
+        fp_tcp_punch_sample_free(t->tcp_sample);
+        t->tcp_sample = NULL;
+    }
     close_cgn_sidecar(t);
+    close_tcp_candidates(t);
+    close_udp_candidates(t);
+    probe_socket_close(t);
     tcp_spray_close(c, t);
     tcp_array_close(c, t);
     op_buffer_clear(&t->alternate_rx);
@@ -15403,6 +15437,8 @@ static void tick_accept(fastp2p_client *c, uint64_t now) {
                     (cgn_waiting || (!op_addr_from_text(&expected, wanted, 0) &&
                                      (op_addr_equal(&expected, &p->peer) ||
                                       (t->lan && op_addr_private(&p->peer)))))) {
+                    if (t->fd >= 0 && t->fd != p->fd)
+                        op_close(t->fd);
                     t->fd = p->fd;
                     p->fd = -1;
                     if (tframe(t, 3, body, len))
@@ -15432,8 +15468,30 @@ static void tick_accept(fastp2p_client *c, uint64_t now) {
 }
 static void dispatch_udp_listener(fastp2p_client *c, int family, const op_addr *peer,
                                    const uint8_t *packet, size_t length, uint64_t now) {
-    if (!length || !(packet[0] & 0x40))
+    if (!length)
         return;
+    if (!(packet[0] & 0x40)) {
+        if (family == OP_FAM_V4 && cgnat_addr_v4(peer) && length >= 8u &&
+            op_u32(packet) == (uint32_t)(length - 8u) && op_u16(packet + 4) == 4u &&
+            op_u16(packet + 6) == 0u && fastp2p_env_enabled("FASTP2P_CGN_SIDECAR", 1)) {
+            json_object *ping = op_json(packet + 8, length - 8u);
+            uint64_t pid = op_integer(ping, "id");
+            if (ping)
+                json_object_put(ping);
+            int ti = pid ? tunnel_by_id(c, pid) : -1;
+            if (ti >= 0) {
+                tunnel *t = &c->tunnels[ti];
+                if (!t->server && t->transport == FASTP2P_TRANSPORT_QUIC && t->same_cgn_pool &&
+                    t->state && t->state != T_ACTIVE && !t->cgn_quic && t->cgn_udp_sidecar_fd < 0) {
+                    op_addr_text(peer, t->peer_cgn_wan_ip, sizeof(t->peer_cgn_wan_ip));
+                    t->peer_cgn_wan_port = op_addr_port(peer);
+                    if (!t->cgn_sidecar_due_at)
+                        t->cgn_sidecar_due_at = (t->punch_started ? t->punch_started : now) + 50 * MS;
+                }
+            }
+        }
+        return;
+    }
     uint8_t id[OPQ_DIRECT_ID_LEN];
     int initial = opq_initial_tunnel_id(packet, length, id);
     /* Each dial uses its own UDP source socket. The receiving side owns the
@@ -15456,27 +15514,6 @@ static void dispatch_udp_listener(fastp2p_client *c, int family, const op_addr *
             continue;
         if ((!initial || op_u64(id) == t->id) && opq_receive(t->quic, packet, length))
             close_tunnel(c, i, opq_error(t->quic));
-        return;
-    }
-    if (!initial && family == OP_FAM_V4 && cgnat_addr_v4(peer) &&
-        length >= 8u && op_u32(packet) == (uint32_t)(length - 8u) &&
-        op_u16(packet + 4) == 4u && op_u16(packet + 6) == 0u &&
-        fastp2p_env_enabled("FASTP2P_CGN_SIDECAR", 1)) {
-        json_object *ping = op_json(packet + 8, length - 8u);
-        uint64_t pid = op_integer(ping, "id");
-        if (ping)
-            json_object_put(ping);
-        int ti = pid ? tunnel_by_id(c, pid) : -1;
-        if (ti >= 0) {
-            tunnel *t = &c->tunnels[ti];
-            if (!t->server && t->transport == FASTP2P_TRANSPORT_QUIC && t->same_cgn_pool &&
-                t->state && t->state != T_ACTIVE && !t->cgn_quic && t->cgn_udp_sidecar_fd < 0) {
-                op_addr_text(peer, t->peer_cgn_wan_ip, sizeof(t->peer_cgn_wan_ip));
-                t->peer_cgn_wan_port = op_addr_port(peer);
-                if (!t->cgn_sidecar_due_at)
-                    t->cgn_sidecar_due_at = (t->punch_started ? t->punch_started : now) + 50 * MS;
-            }
-        }
         return;
     }
     if (!initial && fastp2p_env_enabled("FASTP2P_QUIC_MIGRATE", 1)) {
@@ -19532,7 +19569,7 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
             }
             if (family == OP_FAM_V4) {
                 if (f->obs_ttl > 0)
-                    record_observed_udp_ttl(c, -1, f->obs_ttl);
+                    record_observed_ttl_with_init(c, f->init_ttl, -1, f->obs_ttl);
                 tcp_blades_update(c->tcp_blades, &c->tcp_blade_count, f->mapped, f->samples,
                                   f->measured_at ? f->measured_at : now);
                 if (!c->tcp_blade_count && f->type == FP_NAT_DEPENDENT && f->samples >= 4u) {

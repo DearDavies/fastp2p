@@ -171,6 +171,11 @@ void fp_resolver_stop(fp_tcp_resolver *r, int wait) {
     if (!r)
         return;
     resolver_lock(r);
+#ifdef _WIN32
+    HANDLE thread = r->thread;
+#else
+    pthread_t thread = r->thread;
+#endif
     r->stopping = 1;
     /* wait == 0 is the reconfigure path: this call runs inside the step loop, so it must not
      * wait for the lookup the worker is in the middle of. The worker owns the struct from here
@@ -180,19 +185,19 @@ void fp_resolver_stop(fp_tcp_resolver *r, int wait) {
     resolver_unlock(r);
     if (!wait) {
 #ifdef _WIN32
-        CloseHandle(r->thread);
+        CloseHandle(thread);
 #else
-        pthread_detach(r->thread);
+        pthread_detach(thread);
 #endif
         return;
     }
     /* Shutdown waits for the worker, which is that poll plus the lookup it is inside - at
      * worst one resolver timeout, and this is the only place in the file that waits at all. */
 #ifdef _WIN32
-    WaitForSingleObject(r->thread, INFINITE);
-    CloseHandle(r->thread);
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
 #else
-    pthread_join(r->thread, NULL);
+    pthread_join(thread, NULL);
     pthread_mutex_destroy(&r->lock);
 #endif
     free(r);
@@ -510,6 +515,7 @@ void fp_tcp_nat_prepare(fp_tcp_nat *s, const op_addr gateway[OP_FAM_COUNT], int 
         family_begin(k, &gateway[f], f, s->servers, s->server_count, s->resolver != NULL);
         k->gateway_probe_v4 = s->gateway_probe_v4;
         k->obs_ttl = 0;
+        k->init_ttl = 0;
         if (f == OP_FAM_V4 && k->awaiting && !resolver_submit(s, s->servers, s->server_count)) {
             /* The queue would not take them: walk instead, so no name is lost. */
             k->awaiting = 0;
@@ -642,8 +648,21 @@ static void slot_step(fp_tcp_family *k, int family, fp_tcp_slot *s, uint64_t now
         if (parsed > 0 && op_family_index(op_addr_family(&echo)) != family) parsed = -1;
         if (parsed > 0) {
             mapped = echo;
-            if (obs_ttl >= 1u && obs_ttl <= 255u)
+            if (obs_ttl >= 1u && obs_ttl <= 255u) {
                 k->obs_ttl = (uint8_t)obs_ttl;
+                int def_ttl = 0;
+                op_socklen tlen = (op_socklen)sizeof(def_ttl);
+                if (family == OP_FAM_V4 &&
+                    !op_getsockopt(s->fd, IPPROTO_IP, IP_TTL, &def_ttl, &tlen) &&
+                    def_ttl >= 1 && def_ttl <= 255)
+                    k->init_ttl = (uint8_t)def_ttl;
+#ifdef IPV6_UNICAST_HOPS
+                else if (family == OP_FAM_V6 &&
+                         !op_getsockopt(s->fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &def_ttl, &tlen) &&
+                         def_ttl >= 1 && def_ttl <= 255)
+                    k->init_ttl = (uint8_t)def_ttl;
+#endif
+            }
         }
     }
     if (parsed || s->received == sizeof(s->response)) {
