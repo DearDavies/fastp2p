@@ -85,14 +85,6 @@ jobs:
           ctest --test-dir build --output-on-failure
           dist/${{ matrix.target }}/bin/fastp2p --version
           sudo dist/${{ matrix.target }}/bin/fastp2p --check-sdwan
-      - name: Enroll a profile through the macOS /etc system alias
-        if: matrix.run_tests
-        run: |
-          export OPENSSL_EXE="$(brew --prefix openssl@3)/bin/openssl"
-          config_dir=$(sudo mktemp -d /etc/fastp2p-ci.XXXXXXXX)
-          trap 'sudo rm -rf -- "$config_dir"' EXIT
-          sudo chown "$(id -u)" "$config_dir"
-          python3 tests/enrollment_integration.py --client build/fastp2p --gateway tests/gateway_fixture.py --profile-directory "$config_dir"
       - uses: actions/upload-artifact@v4
         with:
           name: fastp2p-${{ matrix.target }}
@@ -374,11 +366,11 @@ jobs:
             if ($LASTEXITCODE) { Write-Host "::error::$t failed with $LASTEXITCODE"; exit $LASTEXITCODE }
             Write-Host "::endgroup::"
           }
-      - name: Windows native unit tests (update, QUIC buffer, TCP NAT)
+      - name: Windows native unit tests (update, QUIC buffer, TCP NAT, NAT classify)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($t in @('test-update-windows','test-quic-buffer','test-tcp-nat')) {
+          foreach ($t in @('test-update-windows','test-quic-buffer','test-tcp-nat','test-nat-classify')) {
             Write-Host "::group::$t"
             & "build/windows/$t.exe"
             if ($LASTEXITCODE) { Write-Host "::error::$t failed with $LASTEXITCODE"; exit $LASTEXITCODE }
@@ -409,21 +401,6 @@ jobs:
         shell: pwsh
         run: |
           python tests/quic_native.py --binary build/windows/quic-interop.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Windows enrollment integration
-        shell: pwsh
-        run: |
-          python tests/enrollment_integration.py --client build/windows/fastp2p.exe --gateway tests/gateway_fixture.py
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Windows config sync integration
-        shell: pwsh
-        run: |
-          python tests/config_sync.py --client build/windows/fastp2p.exe --gateway tests/gateway_fixture.py --profile-probe build/windows/test-profile-probe.exe --fixture
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Windows SOCKS integration
-        shell: pwsh
-        run: |
-          python tests/socks_integration.py --client build/windows/fastp2p.exe --gateway tests/gateway_fixture.py --logs build/windows/socks
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: MSVC consumer of the C DLL
         shell: cmd

@@ -575,9 +575,11 @@ static void slot_launch(fp_tcp_family *k, int family, uint64_t now) {
         if (s->fd >= 0) { op_close(s->fd); s->fd = -1; }
         return;
     }
-    if (!k->source.len && !k->fresh_source && !k->source_port) {
+    {
         op_addr bound;
-        if (!op_addr_socketname(s->fd, &bound)) k->source_port = op_addr_port(&bound);
+        s->local_port = !op_addr_socketname(s->fd, &bound) ? op_addr_port(&bound) : 0;
+        if (!k->source.len && !k->fresh_source && !k->source_port)
+            k->source_port = s->local_port;
     }
     memset(s->request, 0, sizeof(s->request));
     if (k->targets[index].stun) {
@@ -668,6 +670,7 @@ static void slot_step(fp_tcp_family *k, int family, fp_tcp_slot *s, uint64_t now
     if (parsed || s->received == sizeof(s->response)) {
         if (parsed > 0) {
             k->cycle_mapped[index] = mapped;
+            k->cycle_local_port[index] = s->local_port;
             k->cycle_at[index] = now;
             k->cycle_ok[index] = 1;
             k->last_sample_at = now;
@@ -684,6 +687,7 @@ static void cycle_finish(fp_tcp_family *k, uint64_t now) {
             if (op_addr_equal(&k->target_used[q], &k->targets[i].address)) known_ip = 1;
         if (!known_ip) ++k->collected_ips;
         k->target_used[k->collected] = k->targets[i].address;
+        k->local_ports[k->collected] = k->cycle_local_port[i];
         k->sample_at[k->collected] = k->cycle_at[i] ? k->cycle_at[i] : now;
         k->mapped[k->collected++] = k->cycle_mapped[i];
     }
@@ -846,6 +850,8 @@ static int family_step(fp_tcp_family *k, int family, uint64_t now) {
         k->source_port = 0;
         k->next_target = k->inflight = k->peak_inflight = k->held_count = 0;
         memset(k->cycle_ok, 0, sizeof(k->cycle_ok));
+        memset(k->cycle_local_port, 0, sizeof(k->cycle_local_port));
+        memset(k->local_ports, 0, sizeof(k->local_ports));
         memset(k->cycle_at, 0, sizeof(k->cycle_at));
         memset(k->sample_at, 0, sizeof(k->sample_at));
     }

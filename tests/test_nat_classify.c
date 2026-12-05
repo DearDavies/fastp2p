@@ -8842,6 +8842,89 @@ static void v2_0_170_onesided_pcp_reverse_sidecar_and_candidate_cleanup(void) {
     free(c);
 }
 
+static void v2_0_171_port_samples_telemetry_and_dedup(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    c->running = 1;
+    c->ws = (CURL *)1;
+    strcpy(c->ip[OP_FAM_V4], "198.51.100.10");
+    assert(!op_addr_from_text(&c->gateway_addr[OP_FAM_V4], "203.0.113.1", 27180));
+
+    fp_tcp_family *cat = &c->tcp_nat.family[OP_FAM_V4];
+    cat->samples = 2;
+    cat->destinations = 2;
+    cat->type = FP_NAT_DEPENDENT;
+    cat->measured_at = 100 * MS;
+    cat->local_ports[0] = 51000;
+    cat->local_ports[1] = 51000;
+    cat->sample_at[0] = 80 * MS;
+    cat->sample_at[1] = 95 * MS;
+    assert(!op_addr_from_text(&cat->target_used[0], "203.0.113.1", 27180));
+    assert(!op_addr_from_text(&cat->mapped[0], "198.51.100.10", 41001));
+    assert(!op_addr_from_text(&cat->target_used[1], "203.0.113.2", 3478));
+    assert(!op_addr_from_text(&cat->mapped[1], "198.51.100.10", 41017));
+
+    nat_discovery *nd = &c->nat[OP_FAM_V4];
+    nd->type = NAT_EASY_SYM_INC;
+    nd->local_port = 52000;
+    nd->port = 42000;
+    nd->second = 42001;
+    nd->measured_at = 110 * MS;
+    assert(!op_addr_from_text(&nd->observed, "198.51.100.10", 42000));
+
+    report_client(c);
+    uint16_t main = 0, sub = 0;
+    uint8_t *body = NULL;
+    size_t len = 0;
+    assert(op_frame_take(&c->ws_tx, &main, &sub, &body, &len) == 1);
+    assert(main == 6 && sub == 0);
+    json_object *j = op_json(body, len);
+    free(body);
+    assert(j);
+    json_object *samples = NULL;
+    assert(json_object_object_get_ex(j, "portSamples", &samples));
+    assert(json_object_is_type(samples, json_type_array));
+    assert(json_object_array_length(samples) == 4);
+    json_object *s1 = json_object_array_get_idx(samples, 1);
+    assert(!strcmp(json_object_get_string(json_object_array_get_idx(s1, 0)), "T"));
+    assert(json_object_get_int64(json_object_array_get_idx(s1, 1)) == 51000);
+    assert(!strcmp(json_object_get_string(json_object_array_get_idx(s1, 2)), "203.0.113.2"));
+    assert(json_object_get_int64(json_object_array_get_idx(s1, 3)) == 3478);
+    assert(!strcmp(json_object_get_string(json_object_array_get_idx(s1, 4)), "198.51.100.10"));
+    assert(json_object_get_int64(json_object_array_get_idx(s1, 5)) == 41017);
+    assert(json_object_get_int64(json_object_array_get_idx(s1, 6)) == 15);
+    json_object_put(j);
+
+    /* Unchanged probe generations must not re-send portSamples on subsequent 6/9 refreshes. */
+    report_nat(c);
+    assert(op_frame_take(&c->ws_tx, &main, &sub, &body, &len) == 1);
+    assert(main == 6 && sub == 9);
+    j = op_json(body, len);
+    free(body);
+    assert(j);
+    assert(!json_object_object_get_ex(j, "portSamples", &samples));
+    json_object_put(j);
+
+    /* A fresh UDP witness measurement triggers a delta upload of only the new UDP samples. */
+    c->udp_pool_witness_count = 1;
+    c->udp_pool_witness_local_port = 53000;
+    c->udp_pool_witness_at = 200 * MS;
+    assert(!op_addr_from_text(&c->udp_pool_witnesses[0], "203.0.113.9", 3478));
+    assert(!op_addr_from_text(&c->udp_pool_witness_mapped[0], "198.51.100.11", 49123));
+    report_nat(c);
+    assert(op_frame_take(&c->ws_tx, &main, &sub, &body, &len) == 1);
+    assert(main == 6 && sub == 9);
+    j = op_json(body, len);
+    free(body);
+    assert(j);
+    assert(json_object_object_get_ex(j, "portSamples", &samples));
+    assert(json_object_array_length(samples) == 3); /* 2 from nd + 1 from udp_pool_witnesses */
+    json_object_put(j);
+
+    op_buffer_clear(&c->ws_tx);
+    free(c);
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -9127,5 +9210,6 @@ int main(void) {
     cgnat_monotone_superset_and_zero_regression();
     v2_0_169_alignment_sidecar_isolation_and_lpm_cache();
     v2_0_170_onesided_pcp_reverse_sidecar_and_candidate_cleanup();
+    v2_0_171_port_samples_telemetry_and_dedup();
     return 0;
 }

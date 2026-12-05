@@ -29,10 +29,6 @@ CLIENT_SOURCE_PATHS = (
 )
 
 KINDS = {
-    'gateway': ('fastp2p-gateway', 'CMakeLists.txt', [
-        'fastp2p-gateway-linux-static-x86_64.tar.gz',
-        'fastp2p-gateway-linux-static-aarch64.tar.gz',
-        'fastp2p-gateway-docker-amd64.tar.gz']),
     'client': ('fastp2p-client', 'CMakeLists.txt', [
         'fastp2p-sdk-linux-x86_64.tar.gz', 'fastp2p-windows-x86_64.exe',
         'fastp2p-macos-arm64.tar.gz', 'fastp2p-macos-x86_64.tar.gz',
@@ -104,23 +100,18 @@ def publish(kind, files, repository, sha, ref, ref_type, run_id, token, explicit
     api = GitHub(repository, token)
     if stable:
         tag_sha = subprocess.check_output(['git', 'rev-parse', tag + '^{commit}'], text=True).strip()
-        paths = (['common','src','web','deploy','CMakeLists.txt','scripts/embed-web.py','Dockerfile'] if kind=='gateway' else
-                 CLIENT_SOURCE_PATHS)
-        if subprocess.run(['git','diff','--quiet',sha,tag_sha,'--',*paths]).returncode:
+        if subprocess.run(['git','diff','--quiet',sha,tag_sha,'--',*CLIENT_SOURCE_PATHS]).returncode:
             raise RuntimeError('Tag runtime source differs from the tested build')
-    if kind == 'gateway':
-        notes = 'C 网关内嵌 Web 控制台，提供 HTTPS/WSS、NAT 探测及连接协调。提供 x86_64 和 aarch64 静态包以及 amd64 Docker 镜像。'
+    arches = '、'.join(CLIENT_MUSL_ARCHES)
+    notes = f'提供 Linux {arches} 静态包、Linux C SDK、Windows EXE 和 macOS 双架构包。'
+    if any(file.name == 'fastp2p-android.apk' for file in files):
+        notes += '本次发布包含正式签名的 Android APK。'
     else:
-        arches = '、'.join(CLIENT_MUSL_ARCHES)
-        notes = f'提供 Linux {arches} 静态包、Linux C SDK、Windows EXE 和 macOS 双架构包。'
-        if any(file.name == 'fastp2p-android.apk' for file in files):
-            notes += '本次发布包含正式签名的 Android APK。'
-        else:
-            notes += 'Android 调试 APK 可从对应的 Actions 运行下载。'
+        notes += 'Android 调试 APK 可从对应的 Actions 运行下载。'
 
     body = notes + '\n\n构建提交：`' + sha + '`\n\n[GitHub 构建与测试](https://github.com/' + repository + '/actions/runs/' + run_id + ')\n\n下载后使用 `SHA256SUMS.txt` 校验。专用客户端包含网关地址和公开 CA；账号、接入 Token 和私钥不在发行包中。'
     metadata = {'tag_name': tag, 'target_commitish': sha,
-                'name': ('fastp2p Gateway ' if kind == 'gateway' else 'fastp2p Client ') + version + ('' if stable else ' · development ' + run_id),
+                'name': 'fastp2p Client ' + version + ('' if stable else ' · development ' + run_id),
                 'body': body, 'draft': True, 'prerelease': not stable}
     try:
         release = api.request('/releases/tags/' + urllib.parse.quote(tag, safe=''))

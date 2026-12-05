@@ -462,8 +462,8 @@ typedef struct {
 typedef struct {
     int phase, type;
     op_socket fd, fd2;
-    uint16_t port, port2, second;
-    uint64_t deadline;
+    uint16_t port, port2, second, local_port, local_port2;
+    uint64_t deadline, measured_at;
     /* A probe can be lost while the gateway is busy accepting a burst of
      * reconnections, so an undetermined result is retried instead of being
      * reported as "unknown" on the first timeout. */
@@ -954,6 +954,7 @@ struct fastp2p_client {
     uint64_t gw_v6_probe_dead_until;
     int udp_pool_probe_active;
     op_socket udp_pool_probe_fd;
+    uint16_t udp_pool_probe_local_port;
     uint64_t udp_pool_probe_deadline;
     unsigned udp_pool_probe_count;
     op_addr udp_pool_probe_targets[FP_TCP_PROBE_MAX];
@@ -961,8 +962,11 @@ struct fastp2p_client {
     uint8_t udp_pool_probe_done[FP_TCP_PROBE_MAX];
     op_addr udp_pool_probe_mapped[FP_TCP_PROBE_MAX];
     unsigned udp_pool_witness_count;
+    uint16_t udp_pool_witness_local_port;
+    uint64_t udp_pool_witness_at;
     op_addr udp_pool_witnesses[FP_TCP_PROBE_MAX];
     op_addr udp_pool_witness_mapped[FP_TCP_PROBE_MAX];
+    uint64_t last_tcp_telemetry_at, last_udp_telemetry_at;
     uint64_t ws_rtt_ns;
     struct {
         uint64_t peer_id;
@@ -2900,6 +2904,16 @@ static int udp_packet(op_socket fd, const op_addr *peer, uint16_t main, uint16_t
     op_buffer_clear(&b);
     return rv ? -1 : 0;
 }
+static int udp_probe_packet(op_socket fd, const op_addr *peer) {
+    uint16_t lp = socket_port(fd);
+    json_object *j = lp ? json_object_new_object() : NULL;
+    if (j)
+        op_ju(j, "localPort", lp);
+    int rv = udp_packet(fd, peer, 2, 0, j);
+    if (j)
+        json_object_put(j);
+    return rv;
+}
 /* 1 when the gateway itself can be probed over that family: it resolved an
  * address of it, and the probe port set is reachable there. Nothing in the
  * client opens a v6 probe against a v4-only gateway, so the old single-family
@@ -3257,7 +3271,7 @@ static int start_probe(fastp2p_client *c, int index) {
         op_addr_set_port(&peer, UDP_MAPPING_PROBE_PORT);
         if (t->transport == FASTP2P_TRANSPORT_QUIC) {
             t->probes[family].state = PROBE_UDP;
-            if (udp_packet(fd, &peer, 2, 0, NULL)) {
+            if (udp_probe_packet(fd, &peer)) {
                 op_close(fd);
                 t->probes[family].fd = -1;
                 t->probes[family].state = PROBE_FREE;
@@ -3267,7 +3281,7 @@ static int start_probe(fastp2p_client *c, int index) {
                 t->probes[family].sample_udp_ports = 1;
                 for (uint16_t i = 1; i < UDP_MAPPING_SAMPLES; ++i) {
                     op_addr_set_port(&peer, (uint16_t)(UDP_MAPPING_PROBE_PORT + i));
-                    udp_packet(fd, &peer, 2, 0, NULL);
+                    udp_probe_packet(fd, &peer);
                 }
                 if (c->nat[family].udp_addr_only == 1 || c->nat[family].type == NAT_HARD_SYM) {
                     op_addr gw0 = c->gateway_addr[family];
@@ -3279,7 +3293,7 @@ static int start_probe(fastp2p_client *c, int index) {
                         op_socket afd = socket_bound(1, c->local_ip[family], 0, 0);
                         if (afd < 0)
                             continue;
-                        if (udp_packet(afd, &gw0, 2, 0, NULL)) {
+                        if (udp_probe_packet(afd, &gw0)) {
                             op_close(afd);
                             continue;
                         }
@@ -16103,6 +16117,89 @@ static void report_nat_subclasses(const fastp2p_client *c, json_object *j) {
     if (c->near_nat_rtt_count >= 3u && c->near_nat_rtt_min_ms > 0u)
         op_ju(j, "nearNatRttMs", c->near_nat_rtt_min_ms);
 }
+static int addr_text_set(const char *text);
+static int local_is_public(const char *text);
+#define PORT_TELEMETRY_MAX 24u
+static void push_port_sample(json_object *arr, const char *proto, uint16_t local_port,
+                             const op_addr *dst, uint16_t dst_port_override,
+                             const op_addr *ext, uint16_t ext_port_override, uint64_t dt_ms) {
+    if (!arr || (unsigned)json_object_array_length(arr) >= PORT_TELEMETRY_MAX ||
+        !dst || !dst->len || op_addr_family(dst) != AF_INET ||
+        !ext || !ext->len || op_addr_family(ext) != AF_INET)
+        return;
+    uint16_t dport = dst_port_override ? dst_port_override : op_addr_port(dst);
+    uint16_t eport = ext_port_override ? ext_port_override : op_addr_port(ext);
+    if (!dport || !eport)
+        return;
+    char dip[OP_ADDR_TEXT] = "", eip[OP_ADDR_TEXT] = "";
+    op_addr_text(dst, dip, sizeof(dip));
+    op_addr_text(ext, eip, sizeof(eip));
+    if (!dip[0] || !local_is_public(eip))
+        return;
+    if (dt_ms > 60000ULL)
+        dt_ms = 60000ULL;
+    json_object *row = json_object_new_array();
+    if (!row)
+        return;
+    json_object_array_add(row, json_object_new_string(proto));
+    json_object_array_add(row, json_object_new_int64((int64_t)local_port));
+    json_object_array_add(row, json_object_new_string(dip));
+    json_object_array_add(row, json_object_new_int64((int64_t)dport));
+    json_object_array_add(row, json_object_new_string(eip));
+    json_object_array_add(row, json_object_new_int64((int64_t)eport));
+    json_object_array_add(row, json_object_new_int64((int64_t)dt_ms));
+    json_object_array_add(arr, row);
+}
+static void attach_port_telemetry(const fastp2p_client *c, json_object *j,
+                                  uint64_t *tcp_gen_out, uint64_t *udp_gen_out) {
+    const fp_tcp_family *cat = &c->tcp_nat.family[OP_FAM_V4];
+    const nat_discovery *nd = &c->nat[OP_FAM_V4];
+    uint64_t tcp_gen = cat->measured_at;
+    uint64_t udp_gen = c->udp_pool_witness_at > nd->measured_at
+                           ? c->udp_pool_witness_at
+                           : nd->measured_at;
+    *tcp_gen_out = tcp_gen;
+    *udp_gen_out = udp_gen;
+    int need_tcp = tcp_gen > c->last_tcp_telemetry_at;
+    int need_udp = udp_gen > c->last_udp_telemetry_at;
+    if (!need_tcp && !need_udp)
+        return;
+    json_object *arr = json_object_new_array();
+    if (!arr)
+        return;
+    if (need_tcp && cat->samples > 0) {
+        uint64_t t0 = cat->sample_at[0];
+        for (unsigned i = 0; i < cat->samples && i < FP_TCP_PROBE_MAX; ++i) {
+            uint64_t dt = (t0 && cat->sample_at[i] >= t0) ? (cat->sample_at[i] - t0) / MS : 0;
+            push_port_sample(arr, "T", cat->local_ports[i], &cat->target_used[i], 0,
+                             &cat->mapped[i], 0, dt);
+        }
+    }
+    if (need_udp) {
+        if (nd->observed.len && c->gateway_addr[OP_FAM_V4].len) {
+            if (nd->port)
+                push_port_sample(arr, "U", nd->local_port, &c->gateway_addr[OP_FAM_V4], 27180,
+                                 &nd->observed, nd->port, 0);
+            if (nd->second)
+                push_port_sample(arr, "U", nd->local_port, &c->gateway_addr[OP_FAM_V4], 27181,
+                                 &nd->observed, nd->second, 0);
+            if (nd->port2)
+                push_port_sample(arr, "U", nd->local_port2, &c->gateway_addr[OP_FAM_V4], 27180,
+                                 &nd->observed, nd->port2, 0);
+            if (nd->dep_port && nd->addr_dep == 0 && nd->dep_addr.len)
+                push_port_sample(arr, "U", nd->local_port, &nd->dep_addr, 0,
+                                 &nd->observed, nd->dep_port, 0);
+        }
+        for (unsigned i = 0; i < c->udp_pool_witness_count && i < FP_TCP_PROBE_MAX; ++i)
+            push_port_sample(arr, "U", c->udp_pool_witness_local_port,
+                             &c->udp_pool_witnesses[i], 0,
+                             &c->udp_pool_witness_mapped[i], 0, 0);
+    }
+    if (json_object_array_length(arr) > 0)
+        json_object_object_add(j, "portSamples", arr);
+    else
+        json_object_put(arr);
+}
 static void report_client(fastp2p_client *c) {
     json_object *j = json_object_new_object();
     char lan_buf[OP_ADDR_TEXT] = "";
@@ -16135,6 +16232,8 @@ static void report_client(fastp2p_client *c) {
     op_ju(j, "activeRelays", count_active_relays(c));
     report_nat_subclasses(c, j);
     report_families(c, j);
+    uint64_t tcp_gen = 0, udp_gen = 0;
+    attach_port_telemetry(c, j, &tcp_gen, &udp_gen);
     /* The refresh frame carries the addresses too: the login happens before the
      * IPv4 mapping is known, so without this a host whose NIC is public keeps an
      * empty public address in the registry forever. */
@@ -16142,7 +16241,12 @@ static void report_client(fastp2p_client *c) {
                        ? c->ip[OP_FAM_V4]
                        : (local_is_public(c->local_ip[OP_FAM_V4]) ? c->local_ip[OP_FAM_V4] : ""));
     op_js(j, "lanIP", lan_v4);
-    ws_json(c, 6, 0, j);
+    if (!ws_json(c, 6, 0, j)) {
+        if (tcp_gen > c->last_tcp_telemetry_at)
+            c->last_tcp_telemetry_at = tcp_gen;
+        if (udp_gen > c->last_udp_telemetry_at)
+            c->last_udp_telemetry_at = udp_gen;
+    }
     json_object_put(j);
 }
 /* A host whose NIC carries the public address has a public "LAN" address: report it
@@ -16191,13 +16295,20 @@ static void report_nat(fastp2p_client *c) {
         op_ju(j, "natAddrDep", (uint64_t)c->nat[OP_FAM_V4].addr_dep);
     report_nat_subclasses(c, j);
     report_families(c, j);
+    uint64_t tcp_gen = 0, udp_gen = 0;
+    attach_port_telemetry(c, j, &tcp_gen, &udp_gen);
     /* NAT refresh must not replay gateway rules or managed configuration. */
     char lan_buf[OP_ADDR_TEXT] = "";
     op_js(j, "IPv4", addr_text_set(c->ip[OP_FAM_V4])
                        ? c->ip[OP_FAM_V4]
                        : (local_is_public(c->local_ip[OP_FAM_V4]) ? c->local_ip[OP_FAM_V4] : ""));
     op_js(j, "lanIP", primary_lan_ipv4(c, lan_buf));
-    ws_json(c, 6, 9, j); /* 6/8 is reserved for managed configuration ACKs. */
+    if (!ws_json(c, 6, 9, j)) { /* 6/8 is reserved for managed configuration ACKs. */
+        if (tcp_gen > c->last_tcp_telemetry_at)
+            c->last_tcp_telemetry_at = tcp_gen;
+        if (udp_gen > c->last_udp_telemetry_at)
+            c->last_udp_telemetry_at = udp_gen;
+    }
     json_object_put(j);
 }
 static void send_heartbeat(fastp2p_client *c) {
@@ -16232,6 +16343,7 @@ static void close_gateway(fastp2p_client *c) {
     c->ws_socket = CURL_SOCKET_BAD;
     c->ws_remaining = 0;
     c->login_ok = c->report_ok = 0;
+    c->last_tcp_telemetry_at = c->last_udp_telemetry_at = 0;
     op_buffer_clear(&c->ws_rx);
     op_buffer_clear(&c->ws_tx);
     for (int i = 0; i < NT; ++i)
@@ -16541,6 +16653,9 @@ static void nat_discovery_close(nat_discovery *n) {
 static void nat_discovery_finish(fastp2p_client *c, int family) {
     nat_discovery *n = &c->nat[family];
     n->measured_shared = n->shared;
+    n->measured_at = mono();
+    if (!n->measured_at)
+        n->measured_at = 1;
     nat_discovery_close(n);
     n->shared = 0;
     if (family == OP_FAM_V4 && c->nat_override)
@@ -16564,6 +16679,8 @@ static int nat_discovery_open(fastp2p_client *c, int family) {
     n->dep_phase = 0;
     n->dep_attempt = 0;
     n->dep_port = 0;
+    n->port = n->second = n->port2 = 0;
+    n->local_port = n->local_port2 = 0;
     n->addr_dep = -1;
     n->udp_addr_only = -1;
     n->ladder_done = 0;
@@ -16579,13 +16696,14 @@ static int nat_discovery_open(fastp2p_client *c, int family) {
     }
     if (n->fd < 0)
         return 0;
+    n->local_port = socket_port(n->fd);
     n->phase = 1;
     n->deadline = mono() + 2 * NS;
     op_addr peer = c->gateway_addr[family];
     op_addr_set_port(&peer, 27180);
     /* A send failure is not fatal: the deadline reports it, exactly as the old
      * single-family discovery did. */
-    (void)udp_packet(n->fd, &peer, 2, 0, NULL);
+    (void)udp_probe_packet(n->fd, &peer);
     return 1;
 }
 /* Is `host` the gateway's own domain, or a name under it (stun.example.net for a
@@ -16846,7 +16964,7 @@ static int nat_discovery_reply(fastp2p_client *c, int family, const uint8_t *dat
             n->deadline = now + 2 * NS;
             op_addr peer = c->gateway_addr[family];
             op_addr_set_port(&peer, 27181);
-            udp_packet(n->fd, &peer, 2, 0, NULL);
+            udp_probe_packet(n->fd, &peer);
         } else if (n->phase == 2) {
             n->second = (uint16_t)port;
             if (n->port == port) {
@@ -16884,11 +17002,12 @@ static int nat_discovery_reply(fastp2p_client *c, int family, const uint8_t *dat
                     n->type = NAT_HARD_SYM;
                     nat_discovery_finish(c, family);
                 } else {
+                    n->local_port2 = socket_port(n->fd2);
                     n->phase = 3;
                     n->deadline = now + 2 * NS;
                     op_addr peer = c->gateway_addr[family];
                     op_addr_set_port(&peer, 27180);
-                    udp_packet(n->fd2, &peer, 2, 0, NULL);
+                    udp_probe_packet(n->fd2, &peer);
                 }
             }
         } else {
@@ -16983,10 +17102,11 @@ static void tick_nat_family(fastp2p_client *c, int family, uint64_t now) {
             }
             n->phase = 1;
             if (n->fd >= 0) {
+                n->local_port = socket_port(n->fd);
                 n->deadline = now + 2 * NS;
                 op_addr peer = c->gateway_addr[family];
                 op_addr_set_port(&peer, 27180);
-                udp_packet(n->fd, &peer, 2, 0, NULL);
+                udp_probe_packet(n->fd, &peer);
                 return;
             }
         }
@@ -17639,6 +17759,7 @@ static void udp_pool_probe_start(fastp2p_client *c, uint64_t now) {
     op_socket fd = socket_bound(1, source_text(c, OP_FAM_V4), 0, 0);
     if (fd < 0)
         return;
+    c->udp_pool_probe_local_port = socket_port(fd);
     c->udp_pool_probe_count = 0;
     memset(c->udp_pool_probe_done, 0, sizeof(c->udp_pool_probe_done));
     memset(c->udp_pool_probe_mapped, 0, sizeof(c->udp_pool_probe_mapped));
@@ -17697,6 +17818,7 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
             ++answered;
     if (answered < c->udp_pool_probe_count && now < c->udp_pool_probe_deadline)
         return;
+    uint16_t saved_probe_lp = c->udp_pool_probe_local_port;
     udp_pool_probe_close(c);
     c->udp_pool_witness_count = 0;
     op_addr unique_ips[TCP_POOL_ADDR_MAX];
@@ -17733,6 +17855,10 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
             op_addr_set_port(&unique_ips[ip_count], 0);
             ++ip_count;
         }
+    }
+    if (c->udp_pool_witness_count > 0) {
+        c->udp_pool_witness_local_port = saved_probe_lp;
+        c->udp_pool_witness_at = now ? now : 1;
     }
     {
         char summary[192];
@@ -17964,6 +18090,9 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
             }
         }
     }
+    if (c->udp_pool_witness_count > 0 && c->ws_connected && c->login_ok &&
+        c->udp_pool_witness_at > c->last_udp_telemetry_at)
+        report_nat(c);
 }
 static void near_nat_probe_close(fastp2p_client *c) {
     if (!c || !c->near_nat_active) {

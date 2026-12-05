@@ -56,6 +56,7 @@ typedef struct {
 /* One in-flight probe: the same four stages the single-socket probe ran, per slot. */
 typedef struct {
     op_socket fd;
+    uint16_t local_port;
     int target;                 /* index into targets[], -1 when the slot is free */
     int phase;                  /* 2 connecting, 3 sending, 4 receiving */
     uint8_t request[20];
@@ -96,6 +97,8 @@ typedef struct {
     fp_tcp_slot slots[FP_TCP_PROBE_SLOTS];
     unsigned next_target, inflight, peak_inflight, held_count;
     op_addr cycle_mapped[FP_TCP_PROBE_MAX];
+    uint16_t cycle_local_port[FP_TCP_PROBE_MAX];
+    uint16_t local_ports[FP_TCP_PROBE_MAX];
     uint64_t cycle_at[FP_TCP_PROBE_MAX];
     uint64_t sample_at[FP_TCP_PROBE_MAX];
     unsigned char cycle_ok[FP_TCP_PROBE_MAX];
