@@ -104,12 +104,15 @@ typedef struct {
     uint64_t last_sample_at;
     uint64_t slot_timeout_ns;
     int sequential;
+    int gateway_probe_v4;
+    uint8_t obs_ttl;
     uint8_t addr_only_dep;
 } fp_tcp_family;
 typedef struct {
     fp_stun_server servers[FP_TCP_STUN_MAX];
     unsigned server_count;
     fp_tcp_family family[OP_FAM_COUNT];
+    int gateway_probe_v4;
     /* The resolver worker, started with the first prepare and stopped by close. A platform
      * that cannot start one leaves this NULL and the families fall back to the incremental
      * walk, so a lookup is never lost - only its cost moves into the loop. */
@@ -162,8 +165,11 @@ void fp_tcp_blade_sample_finish(fp_tcp_family *sample, uint64_t now);
 /* -1 malformed, 0 incomplete, 1 complete. Exposed only to internal tests. */
 int fp_tcp_stun_response(const uint8_t *data, size_t length, const uint8_t transaction[12],
                          struct sockaddr_in *mapped);
-/* V3 echoes "addr:port" for IPv4 and "[addr]:port" for IPv6 (SPEC §3). */
+/* V3 echoes "addr:port" for IPv4 and "[addr]:port" for IPv6 (SPEC §3);
+ * V4 echoes '{"ip":...,"port":...,"monoMs":...,"obsTtl":...}\n'. */
 int fp_tcp_echo_response(const uint8_t *data, size_t length, op_addr *mapped);
+int fp_tcp_echo_response_ext(const uint8_t *data, size_t length, op_addr *mapped,
+                             unsigned *obs_ttl_out);
 /* Test hooks: replace the lookup the worker performs, force the fallback walk, and ask
  * whether a worker is running. Production calls none of them. */
 /* Reusable non-blocking IPv4 DNS worker shared by TCP and UDP STUN probes. */

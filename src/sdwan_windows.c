@@ -415,8 +415,14 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
     DWORD size;
     BYTE *data = win->receive_packet(win->session, &size);
     if (!data) {
-        if (win->armed_event)
-            SetEvent(win->armed_event);
+        DWORD err = GetLastError();
+        if (err == ERROR_NO_MORE_ITEMS) {
+            if (win->armed_event)
+                SetEvent(win->armed_event);
+            errno = EAGAIN;
+        } else {
+            errno = EIO;
+        }
         return -1;
     }
     int length = 1; /* Let the caller skip an oversized packet and drain the next one. */

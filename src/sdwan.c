@@ -59,7 +59,16 @@ static int add_route(fp_sdwan *state, uint32_t network, unsigned bits, int owner
             return -1;
     if (state->route_count == FP_SDWAN_MAX_ROUTES)
         return -1;
-    state->routes[state->route_count++] = (fp_sdwan_route){network, bits, owner};
+    /* Keep routes sorted in descending prefix length so the first match is LPM. */
+    unsigned pos = state->route_count;
+    while (pos > 0 && state->routes[pos - 1].bits < bits) {
+        state->routes[pos] = state->routes[pos - 1];
+        --pos;
+    }
+    state->routes[pos] = (fp_sdwan_route){network, bits, owner};
+    ++state->route_count;
+    state->routes_sorted = 1;
+    memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
     return 0;
 }
 
@@ -186,16 +195,30 @@ int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_l
     return 0;
 }
 
-int fp_sdwan_owner(const fp_sdwan *state, uint32_t address) {
+int fp_sdwan_owner(fp_sdwan *state, uint32_t address) {
+    if (!state)
+        return FP_SDWAN_NO_ROUTE;
+    unsigned cslot = ((address ^ (address >> 16)) * 2654435761u) >> 30;
+    if (state->route_cache_valid[cslot] && state->route_cache_ip[cslot] == address)
+        return state->route_cache_owner[cslot];
     unsigned longest = 0;
     int owner = FP_SDWAN_NO_ROUTE;
     for (unsigned i = 0; i < state->route_count; ++i) {
         const fp_sdwan_route *route = &state->routes[i];
-        if (route->bits > longest && (address & prefix_mask(route->bits)) == route->network) {
-            longest = route->bits;
-            owner = route->owner;
+        if ((address & prefix_mask(route->bits)) == route->network) {
+            if (state->routes_sorted) {
+                owner = route->owner;
+                break;
+            }
+            if (route->bits > longest) {
+                longest = route->bits;
+                owner = route->owner;
+            }
         }
     }
+    state->route_cache_ip[cslot] = address;
+    state->route_cache_owner[cslot] = owner;
+    state->route_cache_valid[cslot] = 1;
     return owner;
 }
 

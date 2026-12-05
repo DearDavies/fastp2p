@@ -1,8 +1,13 @@
 /* Exercise ngtcp2's actual receive callback without requiring a live connection.
  * Real QUIC/TCP/SOCKS integration tests cover the transport and flow-control API. */
+#include "../src/platform.h"
 #include <assert.h>
+#include <errno.h>
 #include <stdlib.h>
 static int fail_allocation;
+static size_t test_mtu_cap;
+static int test_transient_icmp_err;
+static size_t test_max_emitted_udp;
 static void *receive_malloc(size_t n) {
     if(fail_allocation){fail_allocation=0;return NULL;}
     return malloc(n);
@@ -11,9 +16,26 @@ static void *receive_realloc(void *p,size_t n) {
     if(fail_allocation){fail_allocation=0;return NULL;}
     return realloc(p,n);
 }
+static op_ssize test_quic_sendto(op_socket fd, const void *buf, size_t len, int flags,
+                                 const struct sockaddr *dst, op_socklen dst_len) {
+    if (test_transient_icmp_err) {
+        errno = test_transient_icmp_err;
+        test_transient_icmp_err = 0;
+        return -1;
+    }
+    if (test_mtu_cap && len > test_mtu_cap) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    if (len > test_max_emitted_udp)
+        test_max_emitted_udp = len;
+    return op_sendto(fd, buf, len, flags, dst, dst_len);
+}
 #define malloc receive_malloc
 #define realloc receive_realloc
+#define op_sendto test_quic_sendto
 #include "../src/quic.c"
+#undef op_sendto
 #undef malloc
 #undef realloc
 
@@ -348,10 +370,111 @@ static void check_rfc9221_datagram_single_mtu_and_legacy_fallback(void) {
     op_close(s_fd);
 }
 
+static void check_emsgsize_zero_loss_fallback_and_icmp_immunity(void) {
+    assert(!op_platform_init());
+    test_mtu_cap = 0;
+    test_transient_icmp_err = 0;
+    op_socket c_fd = op_socket_open(AF_INET, SOCK_DGRAM, 0);
+    op_socket s_fd = op_socket_open(AF_INET, SOCK_DGRAM, 0);
+    assert(c_fd >= 0 && s_fd >= 0);
+
+    struct sockaddr_in c_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in srv_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    op_socklen alen = sizeof(struct sockaddr_in);
+    assert(!op_bind(c_fd, (struct sockaddr *)&c_addr, alen) && !op_getsockname(c_fd, (struct sockaddr *)&c_addr, &alen));
+    alen = sizeof(struct sockaddr_in);
+    assert(!op_bind(s_fd, (struct sockaddr *)&srv_addr, alen) && !op_getsockname(s_fd, (struct sockaddr *)&srv_addr, &alen));
+
+    opq *client = opq_new(c_fd, (struct sockaddr *)&srv_addr, sizeof(srv_addr), 0, "pmtu.test");
+    opq *server = opq_new(s_fd, (struct sockaddr *)&c_addr, sizeof(c_addr), 1, NULL);
+    assert(client && server);
+
+    uint64_t deadline = now_ns() + 5000000000ULL;
+    while ((!opq_ready(client) || !opq_ready(server)) && now_ns() < deadline) {
+        assert(!opq_step(client) && !opq_step(server));
+        op_sleep_ms(1);
+    }
+    assert(opq_ready(client) && opq_ready(server));
+    assert(client->tx_mtu == OPQ_MTU_DEFAULT && opq_max_datagram(client) >= 1284u);
+
+    /* Hard Invariant 2.3: transient ICMP soft errors (ECONNREFUSED / EHOSTUNREACH / ENETUNREACH)
+     * must NEVER poison q->failed, and one-shot async sk_err retries immediately! */
+    const int soft_errs[] = {ECONNREFUSED, EHOSTUNREACH, ENETUNREACH};
+    for (size_t ei = 0; ei < sizeof(soft_errs) / sizeof(soft_errs[0]); ++ei) {
+        uint8_t ping[32];
+        memset(ping, (int)(0x30u + ei), sizeof(ping));
+        test_transient_icmp_err = soft_errs[ei];
+        assert(!opq_write(client, ping, sizeof(ping)));
+        assert(!opq_flush_tx(client));
+        assert(!client->failed && opq_error(client)[0] == '\0');
+        uint8_t got[32] = {0};
+        size_t rgot = 0;
+        deadline = now_ns() + 2000000000ULL;
+        while (rgot < sizeof(ping) && now_ns() < deadline) {
+            assert(!opq_step(client) && !opq_step(server));
+            rgot += opq_read(server, got + rgot, sizeof(ping) - rgot);
+            if (rgot < sizeof(ping))
+                op_sleep_ms(1);
+        }
+        assert(rgot == sizeof(ping) && !memcmp(got, ping, sizeof(ping)));
+    }
+
+    /* S4.1: simulate 1280 B path MTU (PPPoE / nested VPN) triggering EMSGSIZE on 1284 B datagrams.
+     * Both dg0 (the packet that hit EMSGSIZE) and dg1 (queued behind it) must be rescued with
+     * 0 packet loss and delivered over Stream 0 in <= 1200 B UDP packets! */
+    uint8_t dg0[1284], dg1[1284];
+    for (size_t i = 0; i < sizeof(dg0); ++i) {
+        dg0[i] = (uint8_t)(0x11u ^ (i & 0xffu));
+        dg1[i] = (uint8_t)(0x77u ^ (i & 0xffu));
+    }
+    assert(!opq_write_datagram(client, dg0, sizeof(dg0)));
+    assert(!opq_write_datagram(client, dg1, sizeof(dg1)));
+    assert(opq_dgram_queued(client) == 2u);
+
+    test_mtu_cap = 1280u;
+    test_max_emitted_udp = 0;
+    assert(!opq_flush_tx(client));
+    assert(!client->failed);
+    assert(client->tx_mtu == OPQ_MTU_FALLBACK);
+    assert(opq_max_datagram(client) == OPQ_MTU_FALLBACK - 44u);
+    assert(opq_dgram_queued(client) == 0u);
+
+    uint8_t rescued0[1400] = {0}, rescued1[1400] = {0}, none_left[64];
+    assert(opq_pop_oversized_datagram(client, rescued0, sizeof(rescued0)) == sizeof(dg0));
+    assert(opq_pop_oversized_datagram(client, rescued1, sizeof(rescued1)) == sizeof(dg1));
+    assert(opq_pop_oversized_datagram(client, none_left, sizeof(none_left)) == 0u);
+    assert(!memcmp(rescued0, dg0, sizeof(dg0)));
+    assert(!memcmp(rescued1, dg1, sizeof(dg1)));
+
+    test_max_emitted_udp = 0;
+    assert(!opq_write(client, rescued0, sizeof(dg0)));
+    assert(!opq_write(client, rescued1, sizeof(dg1)));
+    uint8_t rx_all[2568] = {0};
+    size_t rx_got = 0;
+    deadline = now_ns() + 2000000000ULL;
+    while (rx_got < sizeof(rx_all) && now_ns() < deadline) {
+        assert(!opq_step(client) && !opq_step(server));
+        rx_got += opq_read(server, rx_all + rx_got, sizeof(rx_all) - rx_got);
+        if (rx_got < sizeof(rx_all))
+            op_sleep_ms(1);
+    }
+    assert(rx_got == sizeof(rx_all));
+    assert(!memcmp(rx_all, dg0, sizeof(dg0)));
+    assert(!memcmp(rx_all + sizeof(dg0), dg1, sizeof(dg1)));
+    assert(test_max_emitted_udp > 0 && test_max_emitted_udp <= OPQ_MTU_FALLBACK);
+
+    test_mtu_cap = 0;
+    opq_free(client);
+    opq_free(server);
+    op_close(c_fd);
+    op_close(s_fd);
+}
+
 int main(void) {
     check_sni();
     check_cgnat_migration_and_noise_immunity();
     check_rfc9221_datagram_single_mtu_and_legacy_fallback();
+    check_emsgsize_zero_loss_fallback_and_icmp_immunity();
     opq q={0};size_t produced=0,consumed=0;
     uint8_t first[4096]={0};fail_allocation=1;
     assert(receive_stream(NULL,0,0,0,first,sizeof(first),&q,NULL)==NGTCP2_ERR_CALLBACK_FAILURE);

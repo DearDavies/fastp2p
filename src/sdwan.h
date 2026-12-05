@@ -53,11 +53,15 @@ typedef struct {
     unsigned peer_count;
     fp_sdwan_route routes[FP_SDWAN_MAX_ROUTES];
     unsigned route_count;
+    int routes_sorted;
+    uint32_t route_cache_ip[4];
+    int route_cache_owner[4];
+    unsigned char route_cache_valid[4];
 } fp_sdwan;
 
 /* Returns 0 on success; callers allocate the optional configuration. */
 int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_len);
-int fp_sdwan_owner(const fp_sdwan *state, uint32_t address);
+int fp_sdwan_owner(fp_sdwan *state, uint32_t address);
 int fp_sdwan_ipv4(const uint8_t *packet, size_t length, uint32_t *source, uint32_t *destination);
 void fp_sdwan_clamp_tcp_mss(uint8_t *packet, size_t length, uint16_t max_mss);
 /* Pure helpers exposed for cross-platform unit tests. */

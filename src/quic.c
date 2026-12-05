@@ -46,14 +46,17 @@ struct opq {
     struct sockaddr_storage local, peer;
     op_socklen local_len, peer_len;
     struct qchunk *head, *tail;
-    struct qdgram *tx_dgrams, *rx_dgrams;
+    struct qdgram *tx_dgrams, *rx_dgrams, *fb_dgrams;
     unsigned tx_dg_head, tx_dg_count;
     unsigned rx_dg_head, rx_dg_count;
+    unsigned fb_dg_head, fb_dg_count;
     uint64_t next_offset;
     size_t pending, rxlen, rxcap, rxoff;
     uint8_t *rx;
     uint8_t blocked_packet[1500];
     size_t blocked_len;
+    int blocked_has_dg;
+    struct qdgram blocked_dg;
     struct sockaddr_storage blocked_peer;
     op_socklen blocked_peer_len;
     char error[160];
@@ -74,6 +77,26 @@ static int quic_mtu_1380_enabled(void) {
 }
 static int quic_datagram_enabled(void) {
     return quic_env_flag("FASTP2P_QUIC_DATAGRAM", 1);
+}
+static int quic_bbr_enabled(void) {
+    return quic_env_flag("FASTP2P_QUIC_BBR", 1);
+}
+static void push_oversized_datagram(opq *q, const uint8_t *data, uint16_t len) {
+    if (!q || !data || !len || len > OPQ_DGRAM_MAX)
+        return;
+    if (!q->fb_dgrams) {
+        q->fb_dgrams = malloc(OPQ_DGRAM_RING * sizeof(*q->fb_dgrams));
+        if (!q->fb_dgrams)
+            return;
+    }
+    if (q->fb_dg_count == OPQ_DGRAM_RING) {
+        q->fb_dg_head = (q->fb_dg_head + 1u) % OPQ_DGRAM_RING;
+        --q->fb_dg_count;
+    }
+    unsigned slot = (q->fb_dg_head + q->fb_dg_count) % OPQ_DGRAM_RING;
+    q->fb_dgrams[slot].len = len;
+    memcpy(q->fb_dgrams[slot].data, data, len);
+    ++q->fb_dg_count;
 }
 static uint64_t now_ns(void) {
     return op_monotonic_ns();
@@ -300,6 +323,8 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
     q->tx_mtu = quic_mtu_1380_enabled() ? OPQ_MTU_DEFAULT : OPQ_MTU_FALLBACK;
     ngtcp2_settings_default(&settings);
     settings.initial_ts = now_ns();
+    if (quic_bbr_enabled())
+        settings.cc_algo = NGTCP2_CC_ALGO_BBR;
     settings.no_pmtud = 1;
     settings.max_tx_udp_payload_size = q->tx_mtu;
     if (q->tx_mtu > OPQ_MTU_FALLBACK)
@@ -414,17 +439,36 @@ int opq_initial_tunnel_id(const uint8_t *packet, size_t length, uint8_t id[OPQ_D
     memcpy(id, first.dcid.data, OPQ_DIRECT_ID_LEN);
     return 1;
 }
+static int is_transient_icmp_err(int err) {
+    return err == ECONNREFUSED || err == ECONNRESET ||
+           err == EHOSTUNREACH || err == ENETUNREACH;
+}
 static int send_packet_to(opq *q, const struct sockaddr *peer, op_socklen peer_len,
                           const uint8_t *data, size_t len) {
     op_ssize n;
     do {
         n = op_sendto(q->fd, data, len, MSG_DONTWAIT, peer, peer_len);
     } while (n < 0 && errno == EINTR);
+    if (n < 0 && is_transient_icmp_err(errno)) {
+        /* An async ICMP unreachable from an earlier punch packet sits on sk_err and is
+         * cleared by the failed sendto; retry once immediately so the current packet
+         * still goes out, and ignore persistent transient soft errors without poisoning
+         * q->failed or spinning POLLOUT on blocked_len. */
+        do {
+            n = op_sendto(q->fd, data, len, MSG_DONTWAIT, peer, peer_len);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0 && is_transient_icmp_err(errno))
+            return 0;
+    }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
         return 1;
     if (n < 0 && errno == EMSGSIZE && q->tx_mtu > OPQ_MTU_FALLBACK) {
+        /* With settings.no_tx_udp_payload_size_shaping = 1, ngtcp2 bounds every emitted
+         * packet by min(pkt_cap, max_tx_udp_payload_size); lowering q->tx_mtu to 1200
+         * immediately caps pkt_cap at 1200 B while oversized queued datagrams fall back
+         * losslessly to Stream 0. */
         q->tx_mtu = OPQ_MTU_FALLBACK;
-        return 0;
+        return 2;
     }
     if (n != (op_ssize)len)
         return fail(q, "QUIC send", 0);
@@ -512,6 +556,52 @@ int opq_receive(opq *q, const uint8_t *packet, size_t length) {
              : -1;
 }
 static int receive_packets(opq *q) {
+#if defined(__linux__)
+    if (quic_env_flag("FASTP2P_QUIC_MMSG", 1)) {
+        enum { MMSG_BATCH = 16 };
+        static uint8_t bufs[MMSG_BATCH][2048];
+        struct sockaddr_storage peers[MMSG_BATCH];
+        struct iovec iovs[MMSG_BATCH];
+        struct mmsghdr msgs[MMSG_BATCH];
+        for (int round = 0; round < OPQ_STEP_BURST / MMSG_BATCH; ++round) {
+            memset(msgs, 0, sizeof(msgs));
+            for (int b = 0; b < MMSG_BATCH; ++b) {
+                iovs[b].iov_base = bufs[b];
+                iovs[b].iov_len = sizeof(bufs[b]);
+                msgs[b].msg_hdr.msg_name = &peers[b];
+                msgs[b].msg_hdr.msg_namelen = sizeof(peers[b]);
+                msgs[b].msg_hdr.msg_iov = &iovs[b];
+                msgs[b].msg_hdr.msg_iovlen = 1;
+            }
+            int got = recvmmsg((int)q->fd, msgs, MMSG_BATCH, MSG_DONTWAIT, NULL);
+            if (got < 0) {
+                if (errno == EINTR || is_transient_icmp_err(errno)) {
+                    --round;
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    return 0;
+                if (errno == ENOSYS || errno == EINVAL)
+                    break;
+                return fail(q, "QUIC receive", 0);
+            }
+            if (got == 0)
+                return 0;
+            for (int b = 0; b < got; ++b) {
+                op_socklen plen = (op_socklen)msgs[b].msg_hdr.msg_namelen;
+                if (!q->ready && !op_address_equal((struct sockaddr *)&peers[b], plen,
+                                                   (struct sockaddr *)&q->peer, q->peer_len))
+                    continue;
+                if (opq_receive_from(q, bufs[b], (size_t)msgs[b].msg_len,
+                                     (struct sockaddr *)&peers[b], plen))
+                    return -1;
+            }
+            if (got < MMSG_BATCH)
+                return 0;
+        }
+        return 0;
+    }
+#endif
     uint8_t packet[65536];
     for (int i = 0; i < OPQ_STEP_BURST; ++i) {
         struct sockaddr_storage peer;
@@ -519,7 +609,7 @@ static int receive_packets(opq *q) {
         op_ssize n = op_recvfrom(q->fd, packet, sizeof(packet), MSG_DONTWAIT,
                                  (struct sockaddr *)&peer, &plen);
         if (n < 0) {
-            if (errno == EINTR) {
+            if (errno == EINTR || is_transient_icmp_err(errno)) {
                 --i;
                 continue;
             }
@@ -571,10 +661,15 @@ static int flush_packets(opq *q) {
                                            : (const struct sockaddr *)&q->peer;
         op_socklen bplen = q->blocked_peer_len ? q->blocked_peer_len : q->peer_len;
         int rv = send_packet_to(q, bpeer, bplen, q->blocked_packet, q->blocked_len);
-        if (rv)
-            return rv < 0 ? -1 : 0;
+        if (rv < 0)
+            return -1;
+        if (rv == 1)
+            return 0;
+        if (rv == 2 && q->blocked_has_dg)
+            push_oversized_datagram(q, q->blocked_dg.data, q->blocked_dg.len);
         q->blocked_len = 0;
         q->blocked_peer_len = 0;
+        q->blocked_has_dg = 0;
     }
     int emitted = 0;
     int dg_cwnd_blocked = 0;
@@ -597,11 +692,13 @@ static int flush_packets(opq *q) {
         ngtcp2_ssize n = 0;
         /* Alternate Stream 0 and RFC 9221 DATAGRAM when both are runnable so an
          * SD-WAN UDP flood never starves TUN_KEEPALIVE or session control frames. */
+        struct qdgram *sent_dg = NULL;
         int pick_dg = can_send_dg && (!can_send_stream || !p || (i & 1) == 1);
         if (pick_dg) {
             struct qdgram *dg = &q->tx_dgrams[q->tx_dg_head];
             size_t max_dg = opq_max_datagram(q);
             if (!max_dg || dg->len > max_dg) {
+                push_oversized_datagram(q, dg->data, dg->len);
                 q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
                 --q->tx_dg_count;
                 continue;
@@ -613,16 +710,20 @@ static int flush_packets(opq *q) {
             if (n < 0)
                 return fail(q, "QUIC datagram", (int)n);
             if (dg_accepted != 0) {
-                q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
-                --q->tx_dg_count;
+                sent_dg = dg;
             } else if (!n) {
                 dg_cwnd_blocked = 1;
                 if (can_send_stream)
                     continue;
                 break;
             }
-            if (!n)
+            if (!n) {
+                if (sent_dg) {
+                    q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
+                    --q->tx_dg_count;
+                }
                 break;
+            }
         } else {
             ngtcp2_vec vec = {NULL, 0};
             int64_t sid = p && q->stream >= 0 ? q->stream : -1;
@@ -661,7 +762,15 @@ static int flush_packets(opq *q) {
         int rv = send_packet_to(q, dst, dst_len, q->blocked_packet, (size_t)n);
         if (rv < 0)
             return -1;
-        if (rv > 0) {
+        if (rv == 1) {
+            if (sent_dg) {
+                q->blocked_dg = *sent_dg;
+                q->blocked_has_dg = 1;
+                q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
+                --q->tx_dg_count;
+            } else {
+                q->blocked_has_dg = 0;
+            }
             q->blocked_len = (size_t)n;
             if ((size_t)dst_len <= sizeof(q->blocked_peer)) {
                 memcpy(&q->blocked_peer, dst, (size_t)dst_len);
@@ -669,7 +778,14 @@ static int flush_packets(opq *q) {
             }
             break;
         }
-        ++emitted;
+        if (sent_dg) {
+            if (rv == 2)
+                push_oversized_datagram(q, sent_dg->data, sent_dg->len);
+            q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
+            --q->tx_dg_count;
+        }
+        if (rv == 0)
+            ++emitted;
         pkt_cap = q->ready && q->tx_mtu >= OPQ_MTU_FALLBACK ? q->tx_mtu : OPQ_MTU_FALLBACK;
         if (pkt_cap > sizeof(q->blocked_packet))
             pkt_cap = sizeof(q->blocked_packet);
@@ -715,6 +831,19 @@ size_t opq_read_datagram(opq *q, void *data, size_t cap) {
         uint16_t len = dg->len;
         q->rx_dg_head = (q->rx_dg_head + 1u) % OPQ_DGRAM_RING;
         --q->rx_dg_count;
+        if (len <= cap) {
+            memcpy(data, dg->data, len);
+            return len;
+        }
+    }
+    return 0;
+}
+size_t opq_pop_oversized_datagram(opq *q, void *data, size_t cap) {
+    while (q && q->fb_dg_count > 0) {
+        struct qdgram *dg = &q->fb_dgrams[q->fb_dg_head];
+        uint16_t len = dg->len;
+        q->fb_dg_head = (q->fb_dg_head + 1u) % OPQ_DGRAM_RING;
+        --q->fb_dg_count;
         if (len <= cap) {
             memcpy(data, dg->data, len);
             return len;
@@ -824,6 +953,7 @@ void opq_free(opq *q) {
     }
     free(q->tx_dgrams);
     free(q->rx_dgrams);
+    free(q->fb_dgrams);
     free(q->rx);
     free(q);
 }

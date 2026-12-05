@@ -39,6 +39,26 @@ static void parser(void) {
     const char *invalid6[]={"[]:1\n","[::1]1\n","[::]:1\n","[2001:db8::1]:0\n"};
     for(unsigned i=0;i<sizeof(invalid6)/sizeof(invalid6[0]);++i)
         assert(fp_tcp_echo_response((const uint8_t *)invalid6[i],strlen(invalid6[i]),&echo_mapped)==-1);
+    /* v2.0.169 S3.4 + S6.2: 192-byte cap and JSON '4' probe parser with obsTtl. */
+    unsigned obs_ttl = 99;
+    assert(fp_tcp_echo_response_ext((const uint8_t *)echo, strlen(echo), &echo_mapped, &obs_ttl) == 1 &&
+           obs_ttl == 0);
+    const char *j4 = "{\"ip\":\"203.0.113.8\",\"port\":41234,\"monoMs\":999,\"obsTtl\":52}\n";
+    assert(fp_tcp_echo_response_ext((const uint8_t *)j4, strlen(j4), &echo_mapped, &obs_ttl) == 1 &&
+           op_addr_family(&echo_mapped) == AF_INET && op_addr_port(&echo_mapped) == 41234 &&
+           obs_ttl == 52);
+    /* Full 100+ byte IPv6 JSON (> old 96-byte cap!) must parse cleanly. */
+    const char *j6 = "{\"ip\":\"240e:03b3:2e50:1234:5678:9abc:def0:1234\",\"port\":54321,\"monoMs\":1712345678901,\"obsTtl\":57}\n";
+    assert(strlen(j6) > 96 && strlen(j6) < 192);
+    for (size_t n = 0; n < strlen(j6); ++n)
+        assert(fp_tcp_echo_response_ext((const uint8_t *)j6, n, &echo_mapped, &obs_ttl) == 0);
+    assert(fp_tcp_echo_response_ext((const uint8_t *)j6, strlen(j6), &echo_mapped, &obs_ttl) == 1 &&
+           op_addr_family(&echo_mapped) == AF_INET6 && op_addr_port(&echo_mapped) == 54321 &&
+           obs_ttl == 57);
+    const char *bad_json[] = {"{}\n", "{\"ip\":\"0.0.0.0\",\"port\":1234}\n",
+                              "{\"ip\":\"::\",\"port\":1234}\n", "{\"ip\":\"203.0.113.8\",\"port\":70000}\n"};
+    for (unsigned i = 0; i < sizeof(bad_json) / sizeof(bad_json[0]); ++i)
+        assert(fp_tcp_echo_response_ext((const uint8_t *)bad_json[i], strlen(bad_json[i]), &echo_mapped, &obs_ttl) == -1);
 }
 static void config(void) {
     fp_tcp_nat state;fp_tcp_nat_init(&state);
@@ -723,8 +743,74 @@ static void decimal_pba_and_subpool_sampling(void) {
     assert(model.block_lo <= 32206 && model.block_hi >= 32271);
 }
 
+/* Hard Invariant 1 (S6.2): '4' is sent ONLY when gateway_probe_v4 == 1 AND index < 2 AND !stun;
+ * external witnesses (index >= 2) and legacy gateways (gateway_probe_v4 == 0) MUST receive '2'. */
+static void probe_v4_capability_gate_and_obs_ttl(void) {
+    for (int cap = 0; cap <= 1; ++cap) {
+        fp_tcp_nat state;
+        fp_tcp_nat_init(&state);
+        state.gateway_probe_v4 = cap;
+        fp_tcp_family *f = &state.family[OP_FAM_V4];
+        f->prepared = 1;
+        f->gateway_probe_v4 = cap;
+        f->target_count = 3;
+        op_socket listeners[3], peers[3] = {-1, -1, -1};
+        char markers[3] = {0, 0, 0};
+        for (unsigned i = 0; i < 3; ++i) {
+            listeners[i] = op_socket_open(AF_INET, SOCK_STREAM, 0);
+            assert(listeners[i] >= 0);
+            struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}};
+            assert(!op_bind(listeners[i], (struct sockaddr *)&addr, sizeof(addr)) && !op_listen(listeners[i], 4));
+            op_socklen len = sizeof(addr);
+            assert(!op_getsockname(listeners[i], (struct sockaddr *)&addr, &len));
+            memset(&f->targets[i].address, 0, sizeof(op_addr));
+            memcpy(&f->targets[i].address.u.storage, &addr, sizeof(addr));
+            f->targets[i].address.len = (op_socklen)sizeof(addr);
+            f->targets[i].stun = 0; /* Even if index 2 is echo (!stun), index >= 2 MUST get '2'! */
+        }
+        uint64_t deadline = op_monotonic_ns() + UINT64_C(5000000000);
+        int done = 0;
+        while (op_monotonic_ns() < deadline && !done) {
+            done = fp_tcp_nat_step(&state, op_monotonic_ns());
+            for (unsigned i = 0; i < 3; ++i) {
+                if (peers[i] < 0) {
+                    struct sockaddr_in peer;
+                    op_socklen plen = sizeof(peer);
+                    peers[i] = op_accept(listeners[i], (struct sockaddr *)&peer, &plen);
+                }
+                if (peers[i] >= 0 && !markers[i]) {
+                    char m = 0;
+                    if (op_recv(peers[i], &m, 1, MSG_DONTWAIT) == 1) {
+                        markers[i] = m;
+                        const char *reply = (m == '4')
+                                                ? "{\"ip\":\"203.0.113.7\",\"port\":45678,\"monoMs\":100,\"obsTtl\":55}\n"
+                                                : "203.0.113.7:45678\n";
+                        assert(op_send(peers[i], reply, strlen(reply), MSG_NOSIGNAL) == (op_ssize)strlen(reply));
+                    }
+                }
+            }
+            if (!done)
+                op_sleep_ms(1);
+        }
+        assert(done && f->samples == 3 && f->type == FP_NAT_STABLE);
+        if (cap == 0) {
+            assert(markers[0] == '2' && markers[1] == '2' && markers[2] == '2');
+            assert(f->obs_ttl == 0);
+        } else {
+            assert(markers[0] == '4' && markers[1] == '4' && markers[2] == '2');
+            assert(f->obs_ttl == 55);
+        }
+        for (unsigned i = 0; i < 3; ++i) {
+            if (peers[i] >= 0) op_close(peers[i]);
+            op_close(listeners[i]);
+        }
+        fp_tcp_nat_close(&state);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());parser();private_gateway_is_not_a_destination();config();real_echo(0,0);real_echo(1,0);real_echo(0,1);
+    probe_v4_capability_gate_and_obs_ttl();
     six_probes_at_once();samples_keep_target_order();one_failed_target_still_completes_the_batch();
     resolver_worker_starts_by_default();resolver_answers_keep_order_and_drop_duplicates();
     slow_resolver_does_not_block_the_step_loop();reconfigure_does_not_wait_for_a_lookup();

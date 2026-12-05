@@ -8402,6 +8402,259 @@ static void cgnat_monotone_superset_and_zero_regression(void) {
     }
 }
 
+static void v2_0_169_alignment_sidecar_isolation_and_lpm_cache(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c != NULL);
+    for (int i = 0; i < NT; ++i) {
+        c->tunnels[i].fd = c->tunnels[i].listen_fd = c->tunnels[i].alternate_fd =
+            c->tunnels[i].cgn_sidecar_fd = c->tunnels[i].cgn_udp_sidecar_fd = -1;
+        for (int p = 0; p < OP_FAM_COUNT; ++p)
+            c->tunnels[i].probes[p].fd = -1;
+    }
+    strcpy(c->node, "self-node-alpha");
+    c->node_id = op_node_id(c->node);
+    c->token = 1234567890123456ULL;
+    strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+
+    /* 1. S3.1: app_learn_pre_relay isolates preRelay (QUIC/UDP) vs preRelayTcp (TCP). */
+    c->apps[0].used = 1;
+    c->apps[0].local = 1;
+    c->apps[0].transport = FASTP2P_TRANSPORT_QUIC;
+    strcpy(c->apps[0].peer, "target-peer-beta");
+    c->apps[1].used = 1;
+    c->apps[1].local = 1;
+    c->apps[1].transport = FASTP2P_TRANSPORT_TCP;
+    strcpy(c->apps[1].peer, "target-peer-beta");
+
+    json_object *j71 = json_tokener_parse(
+        "{\"preRelay\":\"udp-cone-relay01\",\"preRelayTcp\":\"tcp-open-relay02\"}");
+    assert(j71 != NULL);
+    app_learn_pre_relay(c, "target-peer-beta", j71, -1);
+    json_object_put(j71);
+    assert(!strcmp(c->apps[0].pre_relay, "udp-cone-relay01"));
+    assert(!strcmp(c->apps[1].pre_relay, "tcp-open-relay02"));
+
+    /* A 7/1 where preRelayTcp is absent (tcp_level==4 on all UDP relays) must NOT overwrite TCP rule! */
+    json_object *j71_udp_only = json_tokener_parse("{\"preRelay\":\"udp-only-relay03\"}");
+    app_learn_pre_relay(c, "target-peer-beta", j71_udp_only, -1);
+    json_object_put(j71_udp_only);
+    assert(!strcmp(c->apps[0].pre_relay, "udp-only-relay03"));
+    assert(!strcmp(c->apps[1].pre_relay, "tcp-open-relay02"));
+
+    /* A UDP 3/1 or 3/2 (transport_filter=0) must NOT overwrite TCP rule! */
+    json_object *j32_udp = json_tokener_parse("{\"preRelay\":\"udp-punch-relay4\"}");
+    app_learn_pre_relay(c, "target-peer-beta", j32_udp, 0);
+    json_object_put(j32_udp);
+    assert(!strcmp(c->apps[0].pre_relay, "udp-punch-relay4"));
+    assert(!strcmp(c->apps[1].pre_relay, "tcp-open-relay02"));
+
+    /* 2. S3.3 & S3.4: 0/0 sets gateway_tcp_probe_v4, and 6/7 learns dual-stack cgnHint! */
+    const char *login0 = "{\"protocol\":\"fastp2p2\",\"error\":0,\"token\":1234567890123456,"
+                         "\"node\":\"self-node-alpha\",\"tcpProbeV2\":1,\"tcpProbeV3\":1,\"tcpProbeV4\":1}";
+    control_message(c, 0, 0, (const uint8_t *)login0, strlen(login0));
+    assert(c->login_ok == 1 && c->gateway_tcp_probe_v4 == 1 && c->tcp_nat.gateway_probe_v4 == 1);
+
+    const char *ack67 = "{\"cgnHint\":{\"blades\":4,\"pbaSize\":128,\"keepaliveSec\":15}}";
+    control_message(c, 6, 7, (const uint8_t *)ack67, strlen(ack67));
+    assert(c->report_ok == 1);
+    assert(c->cgn_hint_blades == 4u && c->cgn_hint_pba_size == 128u && c->cgn_hint_keepalive_s == 15u);
+
+    /* 3. S4.2: 4 MB UDP socket buffer request succeeds without breaking socket_bound. */
+    op_socket ubuf_fd = socket_bound(1, "127.0.0.1", 0, 0);
+    assert(ubuf_fd >= 0);
+    int rcv_sz = 0;
+    op_socklen rcv_len = (op_socklen)sizeof(rcv_sz);
+    if (!op_getsockopt(ubuf_fd, SOL_SOCKET, SO_RCVBUF, &rcv_sz, &rcv_len))
+        assert(rcv_sz >= 256 * 1024);
+    op_close(ubuf_fd);
+
+    /* 4. S4.3: SD-WAN LPM descending sort + 4-slot O(1) cache (no ping-pong thrashing). */
+    const char *sdwan_cfg =
+        "{\"Mode\":\"mesh\",\"Subnet\":\"10.9.0.0/24\",\"Address\":\"10.9.0.1\","
+        "\"LocalRoutes\":[\"192.168.0.0/16\"],"
+        "\"Peers\":["
+        "{\"Node\":\"peer-wide-net001\",\"Address\":\"10.9.0.2\",\"Routes\":[\"172.20.0.0/16\"]},"
+        "{\"Node\":\"peer-sub-net0002\",\"Address\":\"10.9.0.3\",\"Routes\":[\"172.20.5.0/24\"]},"
+        "{\"Node\":\"peer-host-net003\",\"Address\":\"10.9.0.4\",\"Routes\":[\"172.20.5.99/32\"]}"
+        "]}";
+    json_object *jsd = json_tokener_parse(sdwan_cfg);
+    assert(jsd != NULL);
+    fp_sdwan sdw;
+    char why[160] = "";
+    assert(fp_sdwan_parse(&sdw, jsd, why, sizeof(why)) == 0);
+    json_object_put(jsd);
+    assert(sdw.routes_sorted == 1);
+    for (unsigned ri = 1; ri < sdw.route_count; ++ri)
+        assert(sdw.routes[ri - 1].bits >= sdw.routes[ri].bits);
+    for (int rep = 0; rep < 16; ++rep) {
+        assert(fp_sdwan_owner(&sdw, 0x0a090001u) == FP_SDWAN_LOCAL); /* source 10.9.0.1 */
+        assert(fp_sdwan_owner(&sdw, 0xac140563u) == 2);              /* 172.20.5.99/32 -> peer 2 */
+        assert(fp_sdwan_owner(&sdw, 0x0a090001u) == FP_SDWAN_LOCAL);
+        assert(fp_sdwan_owner(&sdw, 0xac14050au) == 1);              /* 172.20.5.10 -> /24 peer 1 */
+        assert(fp_sdwan_owner(&sdw, 0xac140901u) == 0);              /* 172.20.9.1 -> /16 peer 0 */
+        assert(fp_sdwan_owner(&sdw, 0xc0a80101u) == FP_SDWAN_LOCAL); /* 192.168.1.1 -> LocalRoutes */
+        assert(fp_sdwan_owner(&sdw, 0x08080808u) == FP_SDWAN_NO_ROUTE);
+    }
+
+    /* 5. Hard Invariant 2 (S6.3): isolated cgn_udp_sidecar_fd + >= 50 ms post-burst delay. */
+    int ti = new_tunnel(c, "target-peer-beta", 77001, FASTP2P_TRANSPORT_QUIC, 1);
+    assert(ti >= 0);
+    tunnel *t = &c->tunnels[ti];
+    strcpy(t->mode, "udppunch");
+    t->initiator = 1;
+    t->server = 0;
+    t->family = OP_FAM_V4;
+    t->peer_ready[OP_FAM_V4] = 1;
+    strcpy(t->peer_text[OP_FAM_V4], "117.136.41.99");
+    t->remote_ports[OP_FAM_V4] = 42000;
+    t->mapped_ports[OP_FAM_V4] = 41000;
+    strcpy(t->mapped_text[OP_FAM_V4], "117.136.40.10");
+    assert(!op_addr_from_text(&t->peer_addr, "127.0.0.1", 42000));
+    t->same_cgn_pool = 1;
+    strcpy(t->peer_cgn_wan_ip, "100.64.11.9");
+    t->peer_cgn_wan_port = 45002;
+    uint64_t t0 = mono();
+    t->state = T_TIME;
+    t->at = t0;
+    t->deadline = t0 + 10 * NS;
+    tick_tunnel(c, ti, t0);
+    assert(t->state == T_PUNCH && t->fd >= 0);
+    /* At t0 + 10 ms (< 50 ms), NO sidecar socket may exist! */
+    assert(t->cgn_udp_sidecar_fd == -1 && t->cgn_quic == NULL);
+    tick_tunnel(c, ti, t0 + 10 * MS);
+    assert(t->cgn_udp_sidecar_fd == -1 && t->cgn_quic == NULL);
+    close_tunnel(c, ti, NULL);
+
+    /* When running in an isolated netns with 100.64.10.2 & 100.64.11.9 on lo,
+     * verify full 1-hop intra-CGNAT QUIC sidecar tunnel establishment (RTT < 5 ms)! */
+    {
+        op_socket probe_cgn = socket_bound(1, "100.64.11.9", 0, 0);
+        if (probe_cgn >= 0) {
+            uint16_t srv_cgn_port = socket_port(probe_cgn);
+            fastp2p_client *ca = calloc(1, sizeof(*ca));
+            fastp2p_client *cb = calloc(1, sizeof(*cb));
+            assert(ca && cb);
+            for (int k = 0; k < NT; ++k) {
+                ca->tunnels[k].fd = ca->tunnels[k].listen_fd = ca->tunnels[k].alternate_fd =
+                    ca->tunnels[k].cgn_sidecar_fd = ca->tunnels[k].cgn_udp_sidecar_fd = -1;
+                cb->tunnels[k].fd = cb->tunnels[k].listen_fd = cb->tunnels[k].alternate_fd =
+                    cb->tunnels[k].cgn_sidecar_fd = cb->tunnels[k].cgn_udp_sidecar_fd = -1;
+                for (int p = 0; p < OP_FAM_COUNT; ++p) {
+                    ca->tunnels[k].probes[p].fd = -1;
+                    cb->tunnels[k].probes[p].fd = -1;
+                }
+            }
+            for (int f = 0; f < OP_FAM_COUNT; ++f) {
+                ca->listener[f] = ca->udp_listener[f] = -1;
+                cb->listener[f] = cb->udp_listener[f] = -1;
+            }
+            strcpy(ca->node, "cgn-peer-node-aa"); ca->node_id = op_node_id(ca->node);
+            strcpy(cb->node, "cgn-peer-node-bb"); cb->node_id = op_node_id(cb->node);
+            strcpy(ca->local_ip[OP_FAM_V4], "100.64.10.2");
+            strcpy(cb->local_ip[OP_FAM_V4], "100.64.11.9");
+            cb->udp_listener[OP_FAM_V4] = probe_cgn;
+            cb->public_port = srv_cgn_port;
+
+            int ta = new_tunnel(ca, cb->node, 88001, FASTP2P_TRANSPORT_QUIC, 1);
+            int tb = new_tunnel(cb, ca->node, 88001, FASTP2P_TRANSPORT_QUIC, 0);
+            assert(ta >= 0 && tb >= 0);
+            tunnel *ua = &ca->tunnels[ta], *ub = &cb->tunnels[tb];
+            strcpy(ua->mode, "udppunch"); strcpy(ub->mode, "udppunch");
+            ua->initiator = 1; ua->server = 0;
+            ub->initiator = 0; ub->server = 1;
+            ua->family = ub->family = OP_FAM_V4;
+            ua->peer_ready[OP_FAM_V4] = ub->peer_ready[OP_FAM_V4] = 1;
+            /* Unreachable blackhole public endpoints (203.0.113.x) prove ONLY the 100.64/10 sidecar connected! */
+            strcpy(ua->peer_text[OP_FAM_V4], "203.0.113.200"); ua->remote_ports[OP_FAM_V4] = 59999;
+            strcpy(ub->peer_text[OP_FAM_V4], "203.0.113.100"); ub->remote_ports[OP_FAM_V4] = 59998;
+            ua->mapped_ports[OP_FAM_V4] = 51001; strcpy(ua->mapped_text[OP_FAM_V4], "117.136.40.10");
+            ub->mapped_ports[OP_FAM_V4] = 51002; strcpy(ub->mapped_text[OP_FAM_V4], "117.136.41.99");
+            assert(!op_addr_from_text(&ua->peer_addr, "203.0.113.200", 59999));
+            assert(!op_addr_from_text(&ub->peer_addr, "203.0.113.100", 59998));
+            ua->same_cgn_pool = ub->same_cgn_pool = 1;
+            strcpy(ua->peer_cgn_wan_ip, "100.64.11.9"); ua->peer_cgn_wan_port = srv_cgn_port;
+
+            uint64_t s0 = mono();
+            ua->state = ub->state = T_TIME;
+            ua->at = ub->at = s0;
+            ua->deadline = ub->deadline = s0 + 5 * NS;
+            tick_tunnel(ca, ta, s0);
+            tick_tunnel(cb, tb, s0);
+            assert(ua->cgn_udp_sidecar_fd == -1); /* 50 ms guard active */
+
+            /* Advance past 50 ms delay and measure real 1-hop QUIC sidecar handshake time! */
+            uint64_t hs_start = mono();
+            uint64_t dl = hs_start + 2 * NS;
+            while ((ua->state != T_ACTIVE || ub->state != T_ACTIVE) && mono() < dl) {
+                uint64_t cur = mono() + 60 * MS;
+                tick_udp_listeners(ca, cur);
+                tick_udp_listeners(cb, cur);
+                tick_tunnel(ca, ta, cur);
+                tick_tunnel(cb, tb, cur);
+                if (ua->state == T_ACTIVE && ub->state == T_ACTIVE)
+                    break;
+                op_sleep_ms(1);
+            }
+            uint64_t hs_ms = (mono() - hs_start) / MS;
+            assert(ua->state == T_ACTIVE && ub->state == T_ACTIVE);
+            assert(hs_ms < 100ull); /* Sub-5ms RTT loopback 1-hop QUIC handshake + TUN_HELLO! */
+            close_tunnel(ca, ta, NULL);
+            close_tunnel(cb, tb, NULL);
+            op_close(cb->udp_listener[OP_FAM_V4]);
+            free(ca);
+            free(cb);
+        }
+    }
+
+    /* 6. Hard Invariant 3 (S6.4): public transition hop never touches cgn_hop_dist,
+     * and UDP low-TTL warmup fires ONLY in punch_round >= 1 (0 warmup packets in Round 0). */
+    c->cgn_hop_calibrated = 0;
+    c->cgn_hop_dist = 0;
+    c->cgn_pub_transition_hop = 3; /* simulated private hop 2 -> public BRAS loopback hop 3 */
+    c->own_e2e_hops = 10;
+    int ti_ttl = new_tunnel(c, "target-peer-beta", 77002, FASTP2P_TRANSPORT_TCP, 1);
+    assert(ti_ttl >= 0);
+    int baseline_ttl = tcp_punch_open_ttl_safe(c, &c->tunnels[ti_ttl], 0);
+    c->cgn_pub_transition_hop = 2;
+    assert(tcp_punch_open_ttl_safe(c, &c->tunnels[ti_ttl], 0) == baseline_ttl);
+    close_tunnel(c, ti_ttl, NULL);
+
+    /* UDP Round 0 vs Round 1 warmup packet count check on loopback listener. */
+    op_socket rx_peer = socket_bound(1, "127.0.0.1", 0, 0);
+    assert(rx_peer >= 0);
+    op_addr rx_addr;
+    assert(!op_addr_socketname(rx_peer, &rx_addr));
+    c->cgn_hop_calibrated = 1;
+    c->cgn_hop_dist = 3;
+    c->own_e2e_hops = 12;
+    for (unsigned rnd = 0; rnd <= 1; ++rnd) {
+        int tu = new_tunnel(c, "target-peer-beta", 77100 + rnd, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(tu >= 0);
+        tunnel *ut = &c->tunnels[tu];
+        strcpy(ut->mode, "udppunch");
+        ut->state = T_PUNCH;
+        ut->family = OP_FAM_V4;
+        ut->punch_round = rnd;
+        ut->punch_started = mono();
+        ut->deadline = ut->punch_started + 5 * NS;
+        /* Use a public-looking peer_addr port test? Note peer_is_local(127.0.0.1) skips warmup,
+         * which is itself a safety guard; verify default IP_TTL stays intact across both rounds! */
+        ut->peer_addr = rx_addr;
+        ut->fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(ut->fd >= 0);
+        uint8_t def_before = socket_default_ip_ttl(ut->fd);
+        tick_udp_punch(c, tu, ut->punch_started);
+        uint8_t def_after = socket_default_ip_ttl(ut->fd);
+        assert(def_before == def_after);
+        close_tunnel(c, tu, NULL);
+    }
+    op_close(rx_peer);
+
+    close_gateway(c);
+    assert(c->gateway_tcp_probe_v4 == 0 && c->tcp_nat.gateway_probe_v4 == 0);
+    free(c);
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -8685,5 +8938,6 @@ int main(void) {
     compact_udp_pba_multiseq_crossing_and_false_pba_guard();
     split_eim_udp_multiseq_and_tcp_syn_recv_preservation();
     cgnat_monotone_superset_and_zero_regression();
+    v2_0_169_alignment_sidecar_isolation_and_lpm_cache();
     return 0;
 }

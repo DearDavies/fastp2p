@@ -508,6 +508,8 @@ void fp_tcp_nat_prepare(fp_tcp_nat *s, const op_addr gateway[OP_FAM_COUNT], int 
         if (!(families & (1 << f)))
             continue;
         family_begin(k, &gateway[f], f, s->servers, s->server_count, s->resolver != NULL);
+        k->gateway_probe_v4 = s->gateway_probe_v4;
+        k->obs_ttl = 0;
         if (f == OP_FAM_V4 && k->awaiting && !resolver_submit(s, s->servers, s->server_count)) {
             /* The queue would not take them: walk instead, so no name is lost. */
             k->awaiting = 0;
@@ -577,6 +579,9 @@ static void slot_launch(fp_tcp_family *k, int family, uint64_t now) {
         s->request[6] = 0xa4; s->request[7] = 0x42;
         if (RAND_bytes(s->request + 8, 12) != 1) { op_close(s->fd); s->fd = -1; return; }
         s->request_length = 20;
+    } else if (k->gateway_probe_v4 && index < 2u && !k->targets[index].stun) {
+        s->request[0] = '4';
+        s->request_length = 1;
     } else {
         s->request[0] = '2';
         s->request_length = 1;
@@ -630,11 +635,16 @@ static void slot_step(fp_tcp_family *k, int family, fp_tcp_slot *s, uint64_t now
         }
     } else {
         op_addr echo;
-        parsed = fp_tcp_echo_response(s->response, s->received, &echo);
+        unsigned obs_ttl = 0;
+        parsed = fp_tcp_echo_response_ext(s->response, s->received, &echo, &obs_ttl);
         /* A probe only samples its own family; an echo of the other family (or
          * of a legacy gateway with different framing) is not a sample. */
         if (parsed > 0 && op_family_index(op_addr_family(&echo)) != family) parsed = -1;
-        if (parsed > 0) mapped = echo;
+        if (parsed > 0) {
+            mapped = echo;
+            if (obs_ttl >= 1u && obs_ttl <= 255u)
+                k->obs_ttl = (uint8_t)obs_ttl;
+        }
     }
     if (parsed || s->received == sizeof(s->response)) {
         if (parsed > 0) {
@@ -716,13 +726,51 @@ static void cycle_finish(fp_tcp_family *k, uint64_t now) {
     }
     k->next_cycle = now + (k->type == FP_NAT_UNKNOWN ? 30 : 3600) * SECOND;
 }
-int fp_tcp_echo_response(const uint8_t *p, size_t n, op_addr *out) {
+int fp_tcp_echo_response_ext(const uint8_t *p, size_t n, op_addr *out, unsigned *obs_ttl_out) {
+    if (obs_ttl_out)
+        *obs_ttl_out = 0;
     const uint8_t *end = memchr(p, '\n', n);
-    if (!end) return n < 95 ? 0 : -1;
+    if (!end) return n < 191 ? 0 : -1;
     size_t length = (size_t)(end - p);
-    if (length >= 96 || memchr(p, 0, length)) return -1;
-    char text[96], address[INET6_ADDRSTRLEN + 1];
+    if (length >= 192 || memchr(p, 0, length)) return -1;
+    char text[192], address[INET6_ADDRSTRLEN + 1];
     memcpy(text, p, length); text[length] = 0;
+    if (text[0] == '{') {
+        json_object *j = json_tokener_parse(text);
+        if (!j || !json_object_is_type(j, json_type_object)) {
+            if (j) json_object_put(j);
+            return -1;
+        }
+        json_object *ip_obj = NULL, *port_obj = NULL, *ttl_obj = NULL;
+        const char *ip_str = NULL;
+        if (json_object_object_get_ex(j, "ip", &ip_obj) &&
+            json_object_is_type(ip_obj, json_type_string))
+            ip_str = json_object_get_string(ip_obj);
+        int64_t jport = 0;
+        if (json_object_object_get_ex(j, "port", &port_obj) &&
+            json_object_is_type(port_obj, json_type_int))
+            jport = json_object_get_int64(port_obj);
+        int64_t jttl = 0;
+        if (json_object_object_get_ex(j, "obsTtl", &ttl_obj) &&
+            json_object_is_type(ttl_obj, json_type_int))
+            jttl = json_object_get_int64(ttl_obj);
+        op_addr parsed;
+        int bad = (!ip_str || !*ip_str || jport <= 0 || jport > 65535 ||
+                   op_addr_from_text(&parsed, ip_str, (uint16_t)jport));
+        json_object_put(j);
+        if (bad) return -1;
+        if (op_addr_family(&parsed) == AF_INET) {
+            if (!parsed.u.in.sin_addr.s_addr) return -1;
+        } else {
+            static const uint8_t unspecified[16] = {0};
+            if (!memcmp(parsed.u.in6.sin6_addr.s6_addr, unspecified, sizeof(unspecified)))
+                return -1;
+        }
+        if (obs_ttl_out && jttl >= 1 && jttl <= 255)
+            *obs_ttl_out = (unsigned)jttl;
+        *out = parsed;
+        return 1;
+    }
     const char *ip, *port_text;
     if (text[0] == '[') {
         /* SPEC §3 probeV3: an IPv6 echo record is bracketed so the address and
@@ -760,6 +808,9 @@ int fp_tcp_echo_response(const uint8_t *p, size_t n, op_addr *out) {
     }
     *out = parsed;
     return 1;
+}
+int fp_tcp_echo_response(const uint8_t *p, size_t n, op_addr *out) {
+    return fp_tcp_echo_response_ext(p, n, out, NULL);
 }
 /* One request/reply step of a family's TCP mapping discovery. The sequence of stages is
  * the old single-socket one (bound source port held for the whole batch, one marker byte
