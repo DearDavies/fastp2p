@@ -259,9 +259,24 @@ static void peer_listener_port_conflict(void) {
     c->families_wanted = FAM_V4;
     for (int family = 0; family < OP_FAM_COUNT; ++family)
         c->listener[family] = c->udp_listener[family] = -1;
-    op_socket occupied = socket_bound(0, "0.0.0.0", 0, BIND_PEER_LISTENER);
-    assert(occupied >= 0 && !op_listen(occupied, 1));
-    uint16_t requested = socket_port(occupied);
+    op_socket occupied = -1;
+    uint16_t requested = 0;
+    for (uint16_t cand = 34100u; cand < 45000u; ++cand) {
+        op_socket uchk = socket_bound(1, "0.0.0.0", cand, BIND_PEER_LISTENER);
+        if (uchk < 0)
+            continue;
+        op_close(uchk);
+        occupied = socket_bound(0, "0.0.0.0", cand, BIND_PEER_LISTENER);
+        if (occupied >= 0 && !op_listen(occupied, 1)) {
+            requested = cand;
+            break;
+        }
+        if (occupied >= 0) {
+            op_close(occupied);
+            occupied = -1;
+        }
+    }
+    assert(occupied >= 0 && requested != 0);
     c->requested_public_port = requested;
     assert(!start_peer_listeners(c));
     assert(c->public_port >= PEER_PORT_MIN && c->public_port < PEER_PORT_MIN + PEER_PORT_COUNT);
@@ -8925,6 +8940,266 @@ static void v2_0_171_port_samples_telemetry_and_dedup(void) {
     free(c);
 }
 
+static void v2_0_172_telemetry_modulo_wide_pba_and_singleton_multiseq(void) {
+    /* 1. China Mobile NPU modulo-sharded CGNAT (111.34.74.70: ext_port % 8 == 3 IP-wide,
+     * ext_port % 32 == rem32 per socket) + witness enrichment of udpHashedPools. */
+    {
+        fastp2p_client *cm = calloc(1, sizeof(*cm));
+        fastp2p_client *peer = calloc(1, sizeof(*peer));
+        assert(cm && peer);
+        probe_fds_closed(cm);
+        probe_fds_closed(peer);
+        cm->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        cm->udp_dest_hashed = 1;
+        cm->udp_easy_escalated = 1;
+        strcpy(cm->ip[OP_FAM_V4], "111.34.74.70");
+
+        /* Case A: Only 2 sockets (udp_pool_witness + tunnel) happen to land on the SAME NPU queue
+         * (ext_port % 32 == 27). g_cap=8 must project gcd=32 safely onto IP-wide mod 8 == 3! */
+        static const uint16_t single_npu_w[8] = {
+            29371, 29403, 33563, 33595, 41755, 41787, 52123, 52155
+        };
+        uint64_t now_t = mono();
+        cm->udp_pool_witness_count = 8;
+        cm->udp_pool_witness_at = now_t;
+        for (unsigned i = 0; i < 8; ++i)
+            assert(!op_addr_from_text(&cm->udp_pool_witness_mapped[i], "111.34.74.70", single_npu_w[i]));
+
+        int ti = new_tunnel(cm, "cone-peer", 9721u, FASTP2P_TRANSPORT_QUIC, 1);
+        int pi = new_tunnel(peer, "cm-node", 9721u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(ti >= 0 && pi >= 0);
+        tunnel *tc = &cm->tunnels[ti];
+        tunnel *tp = &peer->tunnels[pi];
+        strcpy(tc->mode, "udppunch");
+        strcpy(tp->mode, "udppunch");
+        tc->family = tp->family = OP_FAM_V4;
+        tc->mapped_port = tc->mapped_ports[OP_FAM_V4] = 14971; /* 14971 % 32 == 27, % 8 == 3 */
+        strcpy(tc->mapped_ip, "111.34.74.70");
+        strcpy(tc->mapped_text[OP_FAM_V4], "111.34.74.70");
+        tc->probes[OP_FAM_V4].udp_ports[0] = 15003;
+
+        uint8_t mstep = 0, mrem = 0;
+        assert(detect_ip_mod_step(cm, tc, "111.34.74.70", 9u, &mstep, &mrem) == 1);
+        assert(mstep == 8u && mrem == 3u);
+
+        json_object *ann = json_object_new_object();
+        op_ju(ann, "coneNatPort", 14971);
+        assert(announce_sym_window(cm, tc, ann, OP_FAM_V4) == 2);
+        assert(op_integer(ann, "udpDestHashed") == 1);
+        assert(op_integer(ann, "udpModStep") == 8);
+        assert(op_integer(ann, "udpModRem") == 3);
+        /* Witness enrichment populates all 5 distinct subpool clusters (14971 + 4 witness clusters). */
+        assert(tc->own_udp_hashed_pool_count == 5u);
+
+        learn_sym_window_client(peer, tp, ann);
+        assert(tp->peer_udp_dest_hashed == 1);
+        assert(tp->peer_udp_mod_step == 8u && tp->peer_udp_mod_rem == 3u);
+        assert(tp->peer_udp_hashed_pool_count == 5u);
+
+        /* Across ALL 8 seed residues:
+         * - cone_dyadic_burst (2,016 slots/round) covers 3 * 2,016 = 6,048 strictly disjoint mod-8==3 ports across Rounds 0..2!
+         * - multiseq_hashed_burst (4,032 slots/round) covers 100% of all 8,064 mod-8==3 ports across Rounds 0..1! */
+        uint8_t *seen_cone = calloc(65536, 1);
+        uint8_t *seen_r01 = calloc(65536, 1);
+        assert(seen_cone && seen_r01);
+        for (unsigned sr = 0; sr < 8u; ++sr) {
+            memset(seen_cone, 0, 65536);
+            memset(seen_r01, 0, 65536);
+            tp->punch_seed = 0x13579b00u | sr;
+            for (unsigned rnd = 0u; rnd < 3u; ++rnd) {
+                tp->punch_round = rnd;
+                for (unsigned idx = 0; idx < UDP_DYADIC_COMB_TOTAL; ++idx) {
+                    uint16_t p = udp_dyadic_comb_port(tp, idx);
+                    assert(p >= 1024u && (p % 8u) == 3u);
+                    assert(!seen_cone[p]);
+                    seen_cone[p] = 1;
+                }
+            }
+            for (unsigned rnd = 0u; rnd < 2u; ++rnd) {
+                tp->punch_round = rnd;
+                for (unsigned idx = 0; idx < UDP_HASHED_MULTISEQ_TX_TOTAL; ++idx) {
+                    uint16_t p = udp_dyadic_comb_port(tp, idx);
+                    assert(p >= 1024u && (p % 8u) == 3u);
+                    assert(!seen_r01[p]);
+                    seen_r01[p] = 1;
+                }
+            }
+            unsigned total_valid = 0;
+            for (unsigned p = 1024u; p <= 65535u; ++p)
+                if ((p % 8u) == 3u) {
+                    assert(seen_r01[p] == 1);
+                    ++total_valid;
+                }
+            assert(total_valid == 8064u);
+        }
+        /* Round 3 hybrid fallback lifts modulo lock and visits other residues. */
+        tp->punch_seed = 0x13579b04u;
+        tp->punch_round = 3u;
+        unsigned non_rem3 = 0;
+        for (unsigned idx = 0; idx < 64u; ++idx)
+            if ((udp_dyadic_comb_port(tp, idx) % 8u) != 3u)
+                ++non_rem3;
+        assert(non_rem3 == 64u);
+
+        /* Unannounced mod-2 NAT (peer_udp_mod_step == 0): Round 2 flips parity relative to Round 0-1. */
+        tunnel un = {0};
+        un.punch_seed = 0x2468ace0u;
+        un.punch_round = 0u;
+        assert((udp_dyadic_comb_port(&un, 0u) & 1u) == 0u);
+        un.punch_round = 1u;
+        assert((udp_dyadic_comb_port(&un, 0u) & 1u) == 0u);
+        un.punch_round = 2u;
+        uint16_t p_r2 = udp_dyadic_comb_port(&un, 0u);
+        assert((p_r2 & 1u) == 1u);
+        un.punch_round = 3u;
+        uint16_t p_r3 = udp_dyadic_comb_port(&un, 0u);
+        assert((p_r3 & 1u) == 1u && (p_r3 & 3u) != (p_r2 & 3u));
+
+        free(seen_cone);
+        free(seen_r01);
+        json_object_put(ann);
+        close_tunnel(cm, ti, NULL);
+        close_tunnel(peer, pi, NULL);
+        free(cm);
+        free(peer);
+    }
+
+    /* 2. Wide binary-aligned single-block PBA (1024 & 4096) + 3x1024 Multi-PBA without socket throttling. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        probe_fds_closed(c);
+        c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        strcpy(c->ip[OP_FAM_V4], "171.35.158.240");
+
+        static const uint16_t p1024[10] = {
+            7180, 7265, 7390, 7511, 7640, 7772, 7895, 8010, 8112, 8188
+        };
+        for (unsigned i = 0; i < 10u; ++i)
+            tcp_pba_env_note(c, "171.35.158.240", p1024[i]);
+        c->udp_pool_witness_count = 8u;
+        for (unsigned i = 0; i < 8u; ++i)
+            assert(!op_addr_from_text(&c->udp_pool_witness_mapped[i], "171.35.158.240", p1024[i]));
+
+        uint16_t lo = 0, hi = 0;
+        int wwide = 0;
+        assert(tcp_pba_env_bounds(c, "171.35.158.240", 7200, &lo, &hi) == 1);
+        assert(lo == 7168u && hi == 8191u);
+        assert(udp_witness_pba_bounds(c, "171.35.158.240", 8180, &lo, &hi, &wwide) == 1);
+        assert(lo == 7168u && hi == 8191u && wwide == 0);
+
+        /* Non-binary-aligned 900-port span crossing 8192 boundary must NOT trigger false PBA! */
+        fastp2p_client *unaligned = calloc(1, sizeof(*unaligned));
+        assert(unaligned);
+        probe_fds_closed(unaligned);
+        for (unsigned i = 0; i < 10u; ++i)
+            tcp_pba_env_note(unaligned, "198.51.100.77", (uint16_t)(7800u + i * 100u));
+        assert(tcp_pba_env_bounds(unaligned, "198.51.100.77", 8000, &lo, &hi) == 0);
+        free(unaligned);
+
+        int ti = new_tunnel(c, "pba1k-peer", 9722u, FASTP2P_TRANSPORT_TCP, 1);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        t->family = OP_FAM_V4;
+        t->punch_role = TCP_PUNCH_AUTO;
+        t->peer_tcp_dependent = 1;
+        t->peer_tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+        strcpy(t->mapped_ip, "171.35.158.240");
+        t->mapped_port = 7300;
+        t->tcp_own_pba_lo = 7168u;
+        t->tcp_own_pba_hi = 8191u;
+        assert(tcp_own_pba_span(c, t) == 0u);
+        assert(udp_pba_is_compact(7168u, 8191u) == 0);
+
+        t->tcp_own_pba_lo = t->tcp_own_pba_hi = 0;
+        strcpy(t->mapped_ip, "203.0.113.5");
+        assert(!op_addr_from_text(&t->peer_addr, "203.0.113.5", 7500));
+        t->peer_pba_size = 1024u;
+        t->peer_tcp_last_port = 7500u;
+        t->remote_ports[OP_FAM_V4] = 8100u;
+        infer_peer_pba_from_size(t);
+        assert(t->peer_tcp_pba_lo == 7168u && t->peer_tcp_pba_hi == 8191u);
+        assert(tcp_peer_hashed_birthday_mode(c, t) == 1);
+
+        t->punch_seed = 0x55aa33ccu;
+        t->peer_tcp_pba_lo = 36864u;
+        t->peer_tcp_pba_hi = 40959u;
+        for (unsigned idx = 0; idx < 1024u; ++idx) {
+            uint16_t p = tcp_birthday_port(t, idx);
+            assert(p >= 36864u && p <= 40959u);
+        }
+        unsigned out_4k = 0;
+        for (unsigned idx = 1024u; idx < 1280u; ++idx) {
+            uint16_t p = tcp_birthday_port(t, idx);
+            if (p < 36864u || p > 40959u)
+                ++out_4k;
+        }
+        assert(out_4k > 220u);
+
+        /* 3x1024 TCP Multi-PBA (27.37.72.59: [2048..3071], [10240..11263], [11264..12287]). */
+        fastp2p_client *m3 = calloc(1, sizeof(*m3));
+        assert(m3);
+        probe_fds_closed(m3);
+        m3->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        static const uint16_t b3_ports[14] = {
+            2060, 2400, 2750, 3050,
+            10250, 10600, 10900, 11250,
+            11280, 11500, 11800, 12050, 12190, 12280
+        };
+        for (unsigned i = 0; i < 14u; ++i)
+            tcp_pba_env_note(m3, "27.37.72.59", b3_ports[i]);
+        int mti = new_tunnel(m3, "m3-peer", 9723u, FASTP2P_TRANSPORT_TCP, 1);
+        assert(mti >= 0);
+        tunnel *mt = &m3->tunnels[mti];
+        strcpy(mt->mapped_ip, "27.37.72.59");
+        mt->mapped_port = 2060;
+        mt->tcp_last_port = 12280;
+        uint16_t mlo[4], mhi[4];
+        assert(detect_tcp_multi_pba_blocks(m3, mt, mlo, mhi) == 3u);
+        assert(mlo[0] == 2048u && mhi[0] == 3071u);
+        assert(mlo[1] == 10240u && mhi[1] == 11263u);
+        assert(mlo[2] == 11264u && mhi[2] == 12287u);
+
+        close_tunnel(m3, mti, NULL);
+        free(m3);
+        close_tunnel(c, ti, NULL);
+        free(c);
+    }
+
+    /* 3. Singleton-tolerant <= 4-queue sequential rescue (220.168.84.254: {3, 3, 2, 1} across 4 queues). */
+    {
+        fastp2p_client *mq = calloc(1, sizeof(*mq));
+        assert(mq);
+        probe_fds_closed(mq);
+        mq->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        mq->nat[OP_FAM_V4].port = 6102;
+        mq->nat[OP_FAM_V4].second = 19402;
+        mq->nat[OP_FAM_V4].port2 = 6105;
+        assert(!op_addr_from_text(&mq->nat[OP_FAM_V4].observed, "220.168.84.254", 6102));
+
+        static const uint16_t w9[9] = {
+            6110, 6112, 6114, 19410, 19412, 19414, 38200, 38202, 54100
+        };
+        uint64_t t0 = mono();
+        mq->udp_pool_probe_fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(mq->udp_pool_probe_fd >= 0);
+        mq->udp_pool_probe_active = 1;
+        mq->udp_pool_probe_count = 9;
+        mq->udp_pool_probe_deadline = t0;
+        for (unsigned i = 0; i < 9u; ++i) {
+            char wip[32];
+            snprintf(wip, sizeof(wip), "52.24.176.%u", 10u + i);
+            assert(!op_addr_from_text(&mq->udp_pool_probe_targets[i], wip, 3478));
+            assert(!op_addr_from_text(&mq->udp_pool_probe_mapped[i], "220.168.84.254", w9[i]));
+            mq->udp_pool_probe_done[i] = 1;
+        }
+        udp_pool_probe_tick(mq, t0);
+        assert(mq->udp_dest_hashed == 0);
+        assert(mq->udp_multi_pool_seq == 1);
+        free(mq);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -9211,5 +9486,6 @@ int main(void) {
     v2_0_169_alignment_sidecar_isolation_and_lpm_cache();
     v2_0_170_onesided_pcp_reverse_sidecar_and_candidate_cleanup();
     v2_0_171_port_samples_telemetry_and_dedup();
+    v2_0_172_telemetry_modulo_wide_pba_and_singleton_multiseq();
     return 0;
 }
