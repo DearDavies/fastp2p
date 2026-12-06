@@ -55,7 +55,7 @@ static void swap_fields(uint8_t *a, uint8_t *b, size_t size) {
 
 int main(void) {
     const char text[] =
-        "{\"Subnet\":\"198.18.1.0/24\",\"Address\":\"" LOCAL "\","
+        "{\"Subnet\":\"198.18.1.0/24\",\"Address\":\"" LOCAL "\",\"DNS\":\"203.0.113.53\","
         "\"Peers\":[{\"Node\":\"wintun-test-peer\",\"Address\":\"" PEER "\",\"Routes\":[\"203.0.113.0/24\"]}]}";
     WSADATA winsock;
     if (WSAStartup(MAKEWORD(2, 2), &winsock))
@@ -75,6 +75,9 @@ int main(void) {
     CHECK(!error && fp_sdwan_active(&state));
     CHECK(address_exists(state.address) == 1);
     CHECK(route_exists(remote, 32) == 1 && route_exists(subnet, 24) == 1);
+    CHECK(state.dns == UINT32_C(0xcb007135) && state.dns_applied == 0);
+    CHECK(fp_sdwan_set_dns(&state, 1) == 1 && state.dns_applied == 1);
+    CHECK(fp_sdwan_set_dns(&state, 0) == 0 && state.dns_applied == 0);
 
     socket_handle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     CHECK(socket_handle != INVALID_SOCKET);

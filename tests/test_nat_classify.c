@@ -3798,6 +3798,105 @@ static void sdwan_parse_boundaries_and_rollback(void) {
             assert(fp_sdwan_is_permanent_route_error("exit 1: Network is down") == 0);
             assert(fp_sdwan_is_permanent_route_error("") == 0);
         }
+        /* SD-WAN DNS parsing, single-IP routes, self-skip, IgnoreDNS, and dynamic tunnel gating. */
+        {
+            fp_sdwan st;
+            char why[192] = "";
+            /* Valid DNS + Fake-IP 198.18.0.0/15 + bare single-IP route */
+            json_object *leaf = json_tokener_parse(
+                "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.2\",\"DNS\":\"192.168.60.2\","
+                "\"Peers\":[{\"Node\":\"home-router01\",\"Address\":\"10.3.2.1\","
+                "\"Routes\":[\"192.168.60.0/24\",\"198.18.0.0/15\",\"192.168.50.2\"]}]}");
+            assert(leaf);
+            assert(fp_sdwan_parse(&st, leaf, why, sizeof(why)) == 0);
+            assert(st.dns == UINT32_C(0xc0a83c02));
+            assert(st.dns_skipped_local == 0);
+            assert(fp_sdwan_owner(&st, UINT32_C(0xc0a83202)) == 0); /* 192.168.50.2/32 */
+            assert(fp_sdwan_owner(&st, UINT32_C(0xc6120105)) == 0); /* 198.18.1.5 */
+            json_object_put(leaf);
+
+            /* Self virtual IP DNS auto-skipped */
+            json_object *self_vip = json_tokener_parse(
+                "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.1\",\"DNS\":\"10.3.2.1\","
+                "\"Peers\":[{\"Node\":\"leaf-node01\",\"Address\":\"10.3.2.2\"}]}");
+            assert(self_vip);
+            assert(fp_sdwan_parse(&st, self_vip, why, sizeof(why)) == 0);
+            assert(st.dns == 0 && st.dns_skipped_local == 1);
+            json_object_put(self_vip);
+
+            /* LocalRoutes owning DNS auto-skipped */
+            json_object *self_lan = json_tokener_parse(
+                "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.1\",\"DNS\":\"192.168.60.2\","
+                "\"LocalRoutes\":[\"192.168.60.0/24\"],"
+                "\"Peers\":[{\"Node\":\"leaf-node01\",\"Address\":\"10.3.2.2\"}]}");
+            assert(self_lan);
+            assert(fp_sdwan_parse(&st, self_lan, why, sizeof(why)) == 0);
+            assert(st.dns == 0 && st.dns_skipped_local == 1);
+            json_object_put(self_lan);
+
+            /* IgnoreDNS opt-out */
+            json_object *ign = json_tokener_parse(
+                "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.2\",\"DNS\":\"192.168.60.2\","
+                "\"IgnoreDNS\":true,"
+                "\"Peers\":[{\"Node\":\"home-router01\",\"Address\":\"10.3.2.1\","
+                "\"Routes\":[\"192.168.60.0/24\"]}]}");
+            assert(ign);
+            assert(fp_sdwan_parse(&st, ign, why, sizeof(why)) == 0);
+            assert(st.ignore_dns == 1 && st.dns == 0);
+            json_object_put(ign);
+
+            /* Uncovered private DNS rejected */
+            json_object *uncov = json_tokener_parse(
+                "{\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.2\",\"DNS\":\"192.168.99.2\","
+                "\"Peers\":[{\"Node\":\"home-router01\",\"Address\":\"10.3.2.1\","
+                "\"Routes\":[\"192.168.60.0/24\"]}]}");
+            assert(uncov);
+            why[0] = '\0';
+            assert(fp_sdwan_parse(&st, uncov, why, sizeof(why)) != 0 && why[0] != '\0');
+            json_object_put(uncov);
+
+            /* Dynamic reachability gating via fastp2p_client_sdwan_dns_ready */
+            fastp2p_client *dc = calloc(1, sizeof(*dc));
+            assert(dc);
+            snprintf(dc->node, sizeof(dc->node), "leaf-node01");
+            json_object *dcfg = json_tokener_parse(
+                "{\"Mode\":\"central\",\"Center\":\"home-router01\","
+                "\"Subnet\":\"10.3.2.0/24\",\"Address\":\"10.3.2.2\",\"DNS\":\"192.168.60.2\","
+                "\"Peers\":[{\"Node\":\"home-router01\",\"Address\":\"10.3.2.1\","
+                "\"Routes\":[\"192.168.60.0/24\"]}]}");
+            assert(dcfg);
+            assert(fp_client_sdwan_config(dc, dcfg) == FASTP2P_OK);
+            assert(fastp2p_client_sdwan_dns_ready(dc) == 0);
+            dc->running = 1;
+            assert(fastp2p_client_sdwan_dns_ready(dc) == 0); /* TUN not active yet */
+#ifdef _WIN32
+            dc->sdwan->windows = (struct fp_sdwan_windows *)1;
+#else
+            dc->sdwan->fd = 42;
+#endif
+            assert(fastp2p_client_sdwan_dns_ready(dc) == 0); /* Tunnel not active yet */
+            int ai = dc->sdwan->peers[0].app_index;
+            assert(ai >= 0);
+            dc->apps[ai].synced = 1;
+            dc->apps[ai].tunnel_index = 0;
+            dc->tunnels[0].state = T_ACTIVE;
+            dc->tunnels[0].relay_link = -1;
+            dc->tunnels[0].keyed = 1;
+            dc->tunnels[0].key_acked = 1;
+            dc->tunnels[0].cert_checked = 1;
+            assert(fastp2p_client_sdwan_dns_ready(dc) == 1);
+            /* Disconnect tunnel -> DNS ready immediately drops to 0 */
+            dc->tunnels[0].state = 0;
+            assert(fastp2p_client_sdwan_dns_ready(dc) == 0);
+#ifdef _WIN32
+            dc->sdwan->windows = NULL;
+#else
+            dc->sdwan->fd = -1;
+#endif
+            free(dc->sdwan);
+            json_object_put(dcfg);
+            free(dc);
+        }
         c->running = 0;
         free(c->sdwan);
         c->sdwan = NULL;

@@ -241,16 +241,17 @@ public final class FastP2PService extends VpnService {
                 if (handle == 0) throw new IllegalArgumentException("接入配置无效");
                 vpnPending = false;
                 sdwanStatus = "";
+                SdwanTun.Plan plan = null;
                 boolean exportingSubnet = sdwan != null && sdwan.optJSONArray("LocalRoutes") != null
                         && sdwan.optJSONArray("LocalRoutes").length() > 0;
                 if (sdwan != null && sdwan.length() > 0) {
-                    SdwanTun.Plan plan = new SdwanTun.Plan(sdwan);
+                    plan = new SdwanTun.Plan(sdwan);
                     tun = SdwanTun.tryRoot(this, plan);
                     if (tun == null && !stopping.get()) {
                         vpnPending = VpnService.prepare(this) != null;
                         if (!vpnPending) {
                             try {
-                                tun = SdwanTun.vpn(this, new Builder(), plan);
+                                tun = SdwanTun.vpn(this, new Builder(), plan, false);
                             } catch (Exception error) {
                                 AppLog.warning(this, "VPN interface unavailable", error);
                             }
@@ -263,6 +264,7 @@ public final class FastP2PService extends VpnService {
                         else {
                             JSONObject vpnConfig = new JSONObject(sdwan.toString());
                             vpnConfig.remove("LocalRoutes");
+                            if (plan.dns == null) vpnConfig.remove("DNS");
                             nativeConfig.put("sdwan", vpnConfig);
                         }
                         handle = NativeClient.create(nativeConfig.toString().getBytes(StandardCharsets.UTF_8), token, ca, this);
@@ -288,6 +290,9 @@ public final class FastP2PService extends VpnService {
                 JSONObject network = enrollmentConfig.getJSONObject("network");
                 int portToSave = network.optInt("PublicIPPort") == 0 ? NativeClient.publicPort(handle) : 0;
                 long deadline = SystemClock.elapsedRealtime() + 30000;
+                boolean dnsMounted = false;
+                long dnsTransitionSince = 0;
+                long dnsRetryAfter = 0;
                 while (!stopping.get()) {
                     if (reconfigure.getAndSet(false) ||
                             (managedReloadAt != 0 && SystemClock.elapsedRealtime() >= managedReloadAt)) {
@@ -297,6 +302,47 @@ public final class FastP2PService extends VpnService {
                     int step = NativeClient.step(handle);
                     restart = step == NativeClient.STEP_RESTART_REQUESTED;
                     if (step != 0 && !restart) throw new IllegalStateException();
+                    if (!restart && tun != null && plan != null && plan.dns != null
+                            && (tun.root || plan.dnsRouted)) {
+                        long nowMs = SystemClock.elapsedRealtime();
+                        boolean wantDns = NativeClient.sdwanDnsReady(handle) == 1;
+                        if (wantDns != dnsMounted) {
+                            if (dnsTransitionSince == 0) {
+                                dnsTransitionSince = nowMs;
+                            } else if (nowMs - dnsTransitionSince >= (wantDns ? 1000L : 4000L)
+                                    && nowMs >= dnsRetryAfter) {
+                                dnsTransitionSince = 0;
+                                boolean switched = false;
+                                if (tun.root) {
+                                    switched = tun.setRootDns(wantDns);
+                                } else if (VpnService.prepare(this) == null) {
+                                    try {
+                                        SdwanTun next = SdwanTun.vpn(this, new Builder(), plan, wantDns);
+                                        if (next != null) {
+                                            if (NativeClient.replaceSdwanTun(handle, next.device.getFd()) == 0) {
+                                                tun.close();
+                                                tun = next;
+                                                switched = true;
+                                            } else {
+                                                next.close();
+                                            }
+                                        }
+                                    } catch (Exception error) {
+                                        AppLog.warning(this, "could not update VPN DNS state", error);
+                                    }
+                                }
+                                if (switched) {
+                                    dnsMounted = wantDns;
+                                    AppLog.info(this, wantDns ? "SD-WAN DNS mounted (" + plan.dns + ")"
+                                            : "SD-WAN DNS withdrawn");
+                                } else {
+                                    dnsRetryAfter = nowMs + 10000L;
+                                }
+                            }
+                        } else {
+                            dnsTransitionSince = 0;
+                        }
+                    }
                     if (state == 2 && (pending != null || portToSave != 0)) {
                         if (portToSave != 0) network.put("PublicIPPort", portToSave);
                         if (pending != null) { pending.commit(this, enrollmentConfig.toString()); pending = null; }

@@ -25,7 +25,8 @@ typedef struct fp_sdwan_windows {
     WCHAR directory[MAX_PATH];
     WCHAR dll[MAX_PATH];
     NET_LUID luid;
-    unsigned routes_installed;
+    GUID guid;
+    unsigned char route_installed[FP_SDWAN_MAX_ROUTES];
     int address_installed;
     WINTUN_CREATE_ADAPTER_FUNC *create_adapter;
     WINTUN_CLOSE_ADAPTER_FUNC *close_adapter;
@@ -241,7 +242,101 @@ static DWORD configure_link(fp_sdwan *state) {
         if (state->routes[i].owner == FP_SDWAN_LOCAL && state->routes[i].network != state->address)
             row.ForwardingEnabled = TRUE;
     row.SitePrefixLength = 0;
+    row.UseAutomaticMetric = TRUE;
+    row.Metric = 0;
     return SetIpInterfaceEntry(&row);
+}
+
+typedef struct fp_win_dns_interface_settings {
+    ULONG Version;
+    ULONG64 Flags;
+    PWSTR Domain;
+    PWSTR NameServer;
+    PWSTR SearchList;
+    ULONG RegistrationEnabled;
+    ULONG RegisterAdapterName;
+    ULONG EnableLLMNR;
+    ULONG QueryAdapterName;
+    PWSTR ProfileNameServer;
+} fp_win_dns_interface_settings;
+
+typedef DWORD(WINAPI *fp_set_iface_dns_fn)(GUID, const fp_win_dns_interface_settings *);
+typedef BOOL(WINAPI *fp_dns_flush_fn)(void);
+
+static DWORD win_set_interface_dns(GUID guid, const WCHAR *nameserver) {
+    int loaded = 0;
+    HMODULE iphlp = GetModuleHandleW(L"iphlpapi.dll");
+    if (!iphlp) {
+        iphlp = LoadLibraryExW(L"iphlpapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        loaded = iphlp != NULL;
+    }
+    if (!iphlp)
+        return ERROR_MOD_NOT_FOUND;
+    FARPROC proc = GetProcAddress(iphlp, "SetInterfaceDnsSettings");
+    DWORD err = ERROR_PROC_NOT_FOUND;
+    if (proc) {
+        fp_set_iface_dns_fn fn;
+        memcpy(&fn, &proc, sizeof(proc));
+        fp_win_dns_interface_settings cfg = {0};
+        cfg.Version = 1; /* DNS_INTERFACE_SETTINGS_VERSION1 */
+        cfg.Flags = 1ULL; /* DNS_SETTING_NAMESERVER */
+        cfg.NameServer = (PWSTR)(nameserver ? nameserver : L"");
+        err = fn(guid, &cfg);
+    }
+    if (loaded)
+        FreeLibrary(iphlp);
+    return err;
+}
+
+static void win_flush_dns_cache(void) {
+    HMODULE dnsapi = LoadLibraryExW(L"dnsapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dnsapi)
+        return;
+    FARPROC proc = GetProcAddress(dnsapi, "DnsFlushResolverCache");
+    if (proc) {
+        fp_dns_flush_fn fn;
+        memcpy(&fn, &proc, sizeof(proc));
+        (void)fn();
+    }
+    FreeLibrary(dnsapi);
+}
+
+static void win_set_interface_metric(NET_LUID luid, int prioritize) {
+    MIB_IPINTERFACE_ROW row;
+    InitializeIpInterfaceEntry(&row);
+    row.Family = AF_INET;
+    row.InterfaceLuid = luid;
+    if (GetIpInterfaceEntry(&row) != NO_ERROR)
+        return;
+    row.SitePrefixLength = 0;
+    if (prioritize) {
+        row.UseAutomaticMetric = FALSE;
+        row.Metric = 5;
+    } else {
+        row.UseAutomaticMetric = TRUE;
+        row.Metric = 0;
+    }
+    (void)SetIpInterfaceEntry(&row);
+}
+
+static int win_ip_is_local_self(const fp_sdwan *state) {
+    if (!state || !state->windows || !state->dns)
+        return 0;
+    PMIB_UNICASTIPADDRESS_TABLE table = NULL;
+    if (GetUnicastIpAddressTable(AF_INET, &table) != NO_ERROR || !table)
+        return 0;
+    int found = 0;
+    uint32_t target = htonl(state->dns);
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        if (table->Table[i].InterfaceLuid.Value == state->windows->luid.Value)
+            continue;
+        if (table->Table[i].Address.Ipv4.sin_addr.s_addr == target) {
+            found = 1;
+            break;
+        }
+    }
+    FreeMibTable(table);
+    return found;
 }
 
 static DWORD assign_address(fp_sdwan *state) {
@@ -265,25 +360,49 @@ static DWORD add_routes(fp_sdwan *state) {
     DWORD error = GetIpForwardTable2(AF_INET, &table);
     if (error)
         return error;
+    int dns_lpm = -1;
+    if (state->dns) {
+        for (unsigned i = 0; i < state->route_count; ++i) {
+            uint32_t mask = state->routes[i].bits ? (UINT32_MAX << (32 - state->routes[i].bits)) : 0;
+            if ((state->dns & mask) == state->routes[i].network) {
+                dns_lpm = (int)i;
+                break;
+            }
+        }
+    }
     for (unsigned i = 0; !error && i < state->route_count; ++i) {
         const fp_sdwan_route *route = &state->routes[i];
         if (route->owner >= 0) {
             MIB_IPFORWARD_ROW2 row = route_row(state, route);
+            int skip_local = 0;
             for (ULONG j = 0; j < table->NumEntries; ++j) {
                 const MIB_IPFORWARD_ROW2 *existing = &table->Table[j];
                 if (existing->DestinationPrefix.PrefixLength == route->bits &&
                     existing->DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr ==
                         row.DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr &&
                     existing->InterfaceLuid.Value != row.InterfaceLuid.Value) {
-                    error = ERROR_OBJECT_ALREADY_EXISTS;
-                    break;
+                    if (existing->Protocol == MIB_IPPROTO_LOCAL || existing->Loopback) {
+                        skip_local = 1;
+                    } else {
+                        error = ERROR_OBJECT_ALREADY_EXISTS;
+                        break;
+                    }
                 }
             }
-            if (!error)
+            if (!error && skip_local) {
+                if ((int)i == dns_lpm)
+                    state->dns_skipped_local = 1;
+                snprintf(state->nat_warning, sizeof(state->nat_warning),
+                         "SD-WAN skipped peer route %u.%u.%u.%u/%u (already on local LAN)",
+                         (unsigned)(route->network >> 24), (unsigned)((route->network >> 16) & 255),
+                         (unsigned)((route->network >> 8) & 255), (unsigned)(route->network & 255),
+                         route->bits);
+            } else if (!error) {
                 error = CreateIpForwardEntry2(&row);
+                if (!error)
+                    state->windows->route_installed[i] = 1;
+            }
         }
-        if (!error)
-            state->windows->routes_installed = i + 1;
     }
     FreeMibTable(table);
     return error;
@@ -306,6 +425,12 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     state->error[0] = '\0';
     state->nat_warning[0] = '\0';
     state->permanent_error = 0;
+    state->dns_applied = 0;
+    state->dns_backend = 0;
+    state->dns_down_at = 0;
+    state->dns_retry_at = 0;
+    if (state->dns)
+        state->dns_skipped_local = 0;
     if (state->windows)
         return "SD-WAN Wintun is already active";
     const char *unsupported = fp_sdwan_check();
@@ -333,12 +458,16 @@ const char *fp_sdwan_start(fp_sdwan *state) {
         return failure(state, "cannot create the Wintun adapter", err);
     }
     win->get_luid(win->adapter, &win->luid);
+    if (ConvertInterfaceLuidToGuid(&win->luid, &win->guid) != NO_ERROR)
+        win->guid = adapter_id;
     win->session = win->start_session(win->adapter, WINTUN_RING_CAPACITY);
     if (!win->session)
         return failure(state, "cannot start the Wintun packet session", GetLastError());
     error = configure_link(state);
     if (error)
         return failure(state, "cannot configure the Wintun interface", error);
+    /* Wipe any stale Registry NameServer left by an unclean shutdown before routes come up. */
+    (void)win_set_interface_dns(win->guid, L"");
     error = assign_address(state);
     if (error == ERROR_OBJECT_ALREADY_EXISTS) {
         state->permanent_error = 1;
@@ -364,10 +493,50 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     return NULL;
 }
 
+int fp_sdwan_set_dns(fp_sdwan *state, int enable) {
+    if (!state)
+        return -1;
+    if (!enable) {
+        if (state->windows) {
+            (void)win_set_interface_dns(state->windows->guid, L"");
+            if (state->dns_applied) {
+                win_set_interface_metric(state->windows->luid, 0);
+                win_flush_dns_cache();
+            }
+        }
+        state->dns_applied = 0;
+        state->dns_backend = 0;
+        return 0;
+    }
+    if (!fp_sdwan_active(state) || !state->dns || state->ignore_dns || state->dns_skipped_local)
+        return 0;
+    if (state->dns_applied)
+        return 1;
+    if (win_ip_is_local_self(state)) {
+        state->dns_skipped_local = 1;
+        return 0;
+    }
+    WCHAR ns[16];
+    if (swprintf(ns, 16, L"%u.%u.%u.%u", (unsigned)(state->dns >> 24),
+                 (unsigned)((state->dns >> 16) & 255), (unsigned)((state->dns >> 8) & 255),
+                 (unsigned)(state->dns & 255)) < 0)
+        return -1;
+    if (win_set_interface_dns(state->windows->guid, ns) != NO_ERROR)
+        return -1;
+    win_set_interface_metric(state->windows->luid, 1);
+    win_flush_dns_cache();
+    state->dns_backend = 1;
+    state->dns_applied = 1;
+    return 1;
+}
+
 void fp_sdwan_stop(fp_sdwan *state) {
+    if (!state)
+        return;
     fp_sdwan_windows *win = state->windows;
     if (!win)
         return;
+    (void)fp_sdwan_set_dns(state, 0);
     if (win->stop_event)
         SetEvent(win->stop_event);
     if (win->wait_thread) {
@@ -384,8 +553,8 @@ void fp_sdwan_stop(fp_sdwan *state) {
         win->stop_event = NULL;
     }
     win->read_event = NULL; /* Owned by Wintun session; do not CloseHandle. */
-    for (unsigned i = 0; i < win->routes_installed; ++i) {
-        if (state->routes[i].owner < 0)
+    for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        if (!win->route_installed[i] || state->routes[i].owner < 0)
             continue;
         MIB_IPFORWARD_ROW2 row = route_row(state, &state->routes[i]);
         (void)DeleteIpForwardEntry2(&row);

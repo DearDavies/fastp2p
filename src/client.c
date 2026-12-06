@@ -1978,13 +1978,13 @@ static const char *const FP_DEFAULT_STUN_SERVERS[] = {
     "stun.fastp2p.top:3478",
     "stun.hitv.com:3478",
     "stun.miwifi.com:3478",
-    "stun.tel2.co.uk:3478",
-    "stun.business-isp.nl:3478",
-    "stun.hicare.net:3478",
-    "stun.skydrone.aero:3478",
-    "stun.sonetel.com:3478",
-    "stun.sonetel.net:3478",
-    "stun.wtfismyip.com:3478",
+    "stun.bethesda.net:3478",
+    "stun.vadacom.co.nz:3478",
+    "stun.telnyx.com:3478",
+    "stun.voip.aebc.com:3478",
+    "stun.gmx.net:3478",
+    "stun.t-online.de:3478",
+    "stun.1-voip.com:3478",
     "stun.futurasp.es:3478",
 };
 /* The TCP mapping verdict compares destinations: the gateway's own probe ports are one address
@@ -1992,16 +1992,16 @@ static const char *const FP_DEFAULT_STUN_SERVERS[] = {
  * stable one even before anything is configured. */
 static const char *const FP_DEFAULT_TCP_MAPPING_POOL[] = {
     "stun.fastp2p.top:3478",
-    "stun.business-isp.nl:3478",
+    "stun.bethesda.net:3478",
+    "stun.voipia.net:3478",
     "stun.freeswitch.org:3478",
-    "stun.tel2.co.uk:3478",
-    "stun.skydrone.aero:3478",
+    "stun.telnyx.com:3478",
+    "stun.moonlight-stream.org:3478",
     "stun.sonetel.com:3478",
-    "stun.sonetel.net:3478",
-    "stun.hot-chilli.net:3478",
-    "stun.lovense.com:3478",
-    "stun.zentauron.de:3478",
-    "stun.tula.nu:3478",
+    "stun.dcalling.de:3478",
+    "stun.vomessen.de:3478",
+    "stun.framasoft.org:3478",
+    "stun.wia.cz:3478",
 };
 
 /* Adopt new TCP mapping servers at runtime. Only the parse happens here: the
@@ -17868,6 +17868,23 @@ static void nat_stun_start(fastp2p_client *c, uint64_t now) {
  * when it has one, and the peer listener passes replies over when the probe borrowed
  * it, which is the case whenever a listener owns public_port. Returns 1 when the
  * datagram was a matching reply. */
+static int stun_v4_routable(const op_addr *a) {
+    if (!a || op_addr_family(a) != AF_INET)
+        return 0;
+    uint32_t ip = ntohl(a->u.in.sin_addr.s_addr);
+    unsigned b0 = ip >> 24, b1 = (ip >> 16) & 255u;
+    if (b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 224)
+        return 0;
+    if (b0 == 100 && b1 >= 64 && b1 <= 127)
+        return 0;
+    if (b0 == 169 && b1 == 254)
+        return 0;
+    if (b0 == 172 && b1 >= 16 && b1 <= 31)
+        return 0;
+    if (b0 == 192 && b1 == 168)
+        return 0;
+    return 1;
+}
 static int nat_stun_input(fastp2p_client *c, const uint8_t *data, size_t length,
                           const op_addr *from, uint64_t now) {
     nat_stun *s = &c->stun;
@@ -17875,9 +17892,11 @@ static int nat_stun_input(fastp2p_client *c, const uint8_t *data, size_t length,
     if (!fp_stun_response(data, length, s->tid, &mapped) || !mapped.valid)
         return 0;
     if (s->phase == 1) {
-        if (mapped.has_alternate && op_addr_family(&mapped.alternate) == AF_INET) {
+        if (mapped.has_alternate && op_addr_family(&mapped.alternate) == AF_INET &&
+            (!stun_v4_routable(&s->addr[s->server]) || stun_v4_routable(&mapped.alternate))) {
             /* Only the address or port actually offered by the server can be
-             * used to interpret a missing filtering reply. */
+             * used to interpret a missing filtering reply; ignore cloud-NAT
+             * servers that advertise an RFC1918 VPC address as OTHER-ADDRESS. */
             s->ip_supported |= !same_ip(&mapped.alternate, &s->addr[s->server]);
             s->port_supported |= op_addr_port(&mapped.alternate) != op_addr_port(&s->addr[s->server]);
         }
@@ -19684,12 +19703,103 @@ int fastp2p_client_attach_sdwan_tun(fastp2p_client *c, int fd) {
     return fp_sdwan_attach(c->sdwan, fd) ? FASTP2P_EINVAL : FASTP2P_OK;
 }
 
+int fastp2p_client_replace_sdwan_tun(fastp2p_client *c, int fd) {
+    if (!c || c->in_callback)
+        return FASTP2P_ESTATE;
+    return fp_sdwan_replace(c->sdwan, fd) ? FASTP2P_EINVAL : FASTP2P_OK;
+}
+
+static int sdwan_dns_reachable(const fastp2p_client *c) {
+    if (!c || !c->running || c->stopping)
+        return 0;
+    const fp_sdwan *state = c->sdwan;
+    if (!state || !fp_sdwan_active(state) || !state->dns ||
+        state->ignore_dns || state->dns_skipped_local)
+        return 0;
+    int owner = fp_sdwan_owner((fp_sdwan *)state, state->dns);
+    if (owner == FP_SDWAN_LOCAL)
+        return 0;
+    if (owner >= 0) {
+        int hop = (state->central && state->center_index != FP_SDWAN_LOCAL)
+                      ? state->center_index : owner;
+        if (hop < 0 || (unsigned)hop >= state->peer_count)
+            return 0;
+        int ai = state->peers[hop].app_index;
+        if (ai < 0 || ai >= NA)
+            return 0;
+        const app *a = &c->apps[ai];
+        return a->used && a->synced && a->tunnel_index >= 0 &&
+               tunnel_ready(&c->tunnels[a->tunnel_index]);
+    }
+    if (fp_sdwan_private_or_overlay_ipv4(state->dns))
+        return 0;
+    for (unsigned i = 0; i < state->peer_count; ++i) {
+        int ai = state->peers[i].app_index;
+        if (ai >= 0 && ai < NA && c->apps[ai].used && c->apps[ai].synced &&
+            c->apps[ai].tunnel_index >= 0 && tunnel_ready(&c->tunnels[c->apps[ai].tunnel_index]))
+            return 1;
+    }
+    return 0;
+}
+
+int fastp2p_client_sdwan_dns_ready(const fastp2p_client *c) {
+    return sdwan_dns_reachable(c) ? 1 : 0;
+}
+
+static void sync_sdwan_dns(fastp2p_client *c, uint64_t now) {
+#if !defined(__ANDROID__)
+    fp_sdwan *state = c->sdwan;
+    if (!state || !state->dns || state->ignore_dns)
+        return;
+    if (sdwan_dns_reachable(c)) {
+        state->dns_down_at = 0;
+        if (!state->dns_applied && !state->dns_skipped_local && now >= state->dns_retry_at) {
+            int rc = fp_sdwan_set_dns(state, 1);
+            if (rc == 1) {
+                state->dns_retry_at = 0;
+                char note[128];
+#if defined(__linux__)
+                const char *mode = state->dns_backend == 2 ? ", backup resolv.conf" : ", secondary resolvectl";
+#else
+                const char *mode = "";
+#endif
+                snprintf(note, sizeof(note), "SD-WAN DNS enabled (%u.%u.%u.%u%s)",
+                         (unsigned)(state->dns >> 24), (unsigned)((state->dns >> 16) & 255),
+                         (unsigned)((state->dns >> 8) & 255), (unsigned)(state->dns & 255), mode);
+                emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, note);
+            } else if (state->dns_skipped_local) {
+                emit(c, FASTP2P_EVENT_TUNNEL, 0, 0,
+                     "SD-WAN DNS skipped (DNS address belongs to local interface/LAN)");
+            } else if (rc < 0) {
+                state->dns_retry_at = now + 30 * NS;
+                emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO,
+                     "SD-WAN DNS could not be applied on this host; retrying later");
+            }
+        }
+    } else if (state->dns_applied) {
+        if (!state->dns_down_at) {
+            state->dns_down_at = now ? now : 1;
+        } else if (now >= state->dns_down_at + 3 * NS) {
+            state->dns_down_at = 0;
+            (void)fp_sdwan_set_dns(state, 0);
+            emit(c, FASTP2P_EVENT_TUNNEL, 0, 0,
+                 "SD-WAN DNS withdrawn (peer tunnel disconnected)");
+        }
+    } else {
+        state->dns_down_at = 0;
+    }
+#else
+    (void)c;
+    (void)now;
+#endif
+}
+
 static void tick_sdwan(fastp2p_client *c) {
     fp_sdwan *state = c->sdwan;
     if (!state)
         return;
+    uint64_t now = mono();
     if (!fp_sdwan_active(state)) {
-        uint64_t now = mono();
         if (c->sdwan_retry_at && now >= c->sdwan_retry_at) {
             state->wakeup = client_sdwan_wakeup;
             state->wakeup_user = c;
@@ -19726,6 +19836,7 @@ static void tick_sdwan(fastp2p_client *c) {
         }
         return;
     }
+    sync_sdwan_dns(c, now);
     int drained = 0;
     for (int i = 0; i < 128; ++i) {
         uint8_t frame[4 + FP_SDWAN_MTU];

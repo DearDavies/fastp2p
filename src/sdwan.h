@@ -49,6 +49,13 @@ typedef struct {
     uint32_t address;
     uint32_t subnet;
     unsigned subnet_bits;
+    uint32_t dns;
+    int ignore_dns;
+    int dns_applied;       /* 1 = DNS currently mounted on OS */
+    int dns_skipped_local; /* 1 = skipped because DNS is on local NIC/LAN */
+    int dns_backend;       /* Linux: 1=resolvectl, 2=/etc/resolv.conf */
+    uint64_t dns_down_at;
+    uint64_t dns_retry_at;
     fp_sdwan_peer peers[FP_SDWAN_MAX_PEERS];
     unsigned peer_count;
     fp_sdwan_route routes[FP_SDWAN_MAX_ROUTES];
@@ -62,6 +69,7 @@ typedef struct {
 /* Returns 0 on success; callers allocate the optional configuration. */
 int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_len);
 int fp_sdwan_owner(fp_sdwan *state, uint32_t address);
+int fp_sdwan_private_or_overlay_ipv4(uint32_t address);
 int fp_sdwan_ipv4(const uint8_t *packet, size_t length, uint32_t *source, uint32_t *destination);
 void fp_sdwan_clamp_tcp_mss(uint8_t *packet, size_t length, uint16_t max_mss);
 /* Pure helpers exposed for cross-platform unit tests. */
@@ -82,6 +90,10 @@ const char *fp_sdwan_check(void);
 const char *fp_sdwan_check_capability(void);
 const char *fp_sdwan_start(fp_sdwan *state);
 int fp_sdwan_attach(fp_sdwan *state, int fd);
+int fp_sdwan_replace(fp_sdwan *state, int fd);
+/* Enables (1) or withdraws (0) the configured SD-WAN DNS on the OS.
+ * Returns 1 when mounted, 0 when skipped/withdrawn, -1 on failure. */
+int fp_sdwan_set_dns(fp_sdwan *state, int enable);
 void fp_sdwan_stop(fp_sdwan *state);
 int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]);
 void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length);

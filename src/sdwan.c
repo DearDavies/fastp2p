@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include "fastp2p.h"
 #include "sdwan.h"
 #include "platform.h"
@@ -39,6 +40,25 @@ static int parse_prefix(const char *text, uint32_t *network, unsigned *width) {
         return -1;
     *width = value;
     return 0;
+}
+
+static int parse_route_prefix(const char *text, uint32_t *network, unsigned *width) {
+    if (!text)
+        return -1;
+    if (strchr(text, '/'))
+        return parse_prefix(text, network, width);
+    if (parse_address(text, network))
+        return -1;
+    *width = 32;
+    return 0;
+}
+
+int fp_sdwan_private_or_overlay_ipv4(uint32_t address) {
+    return (address >> 24) == 10u ||
+           (address & UINT32_C(0xfff00000)) == UINT32_C(0xac100000) ||
+           (address >> 16) == UINT32_C(0xc0a8) ||
+           (address & UINT32_C(0xffc00000)) == UINT32_C(0x64400000) ||
+           (address & UINT32_C(0xfffe0000)) == UINT32_C(0xc6120000);
 }
 
 static const char *string_value(json_object *value) {
@@ -84,7 +104,7 @@ static int add_routes(fp_sdwan *state, json_object *object, const char *field, i
         const char *text = string_value(json_object_array_get_idx(routes, i));
         uint32_t network;
         unsigned bits;
-        if (!text || parse_prefix(text, &network, &bits))
+        if (!text || parse_route_prefix(text, &network, &bits))
             return -1;
         uint32_t common = prefix_mask(bits < subnet_bits ? bits : subnet_bits);
         if ((network & common) == (subnet & common) || add_route(state, network, bits, owner))
@@ -139,6 +159,16 @@ int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_l
             return sdwan_reject(why, why_len, "sdwan Relay must be allow or forbid");
         state->no_relay = !strcmp(relay, "forbid");
     }
+    const char *ignore_env = getenv("FASTP2P_SDWAN_IGNORE_DNS");
+    if (ignore_env &&
+        (!strcmp(ignore_env, "1") || !strcmp(ignore_env, "true") || !strcmp(ignore_env, "TRUE")))
+        state->ignore_dns = 1;
+    if (json_object_object_get_ex(config, "IgnoreDNS", &value)) {
+        if (!json_object_is_type(value, json_type_boolean))
+            return sdwan_reject(why, why_len, "sdwan IgnoreDNS must be a boolean");
+        if (json_object_get_boolean(value))
+            state->ignore_dns = 1;
+    }
     const char *pool = "10.3.2.0/24";
     uint32_t subnet;
     unsigned bits;
@@ -192,6 +222,39 @@ int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_l
         state->peers[i].app_index = -1;
     }
     state->peer_count = (unsigned)json_object_array_length(peers);
+    if (json_object_object_get_ex(config, "DNS", &value) && value &&
+        !json_object_is_type(value, json_type_null)) {
+        const char *dns_text = NULL;
+        if (json_object_is_type(value, json_type_string)) {
+            dns_text = string_value(value);
+            if (!dns_text)
+                return sdwan_reject(why, why_len, "sdwan DNS is not a valid IPv4 address");
+        } else if (json_object_is_type(value, json_type_array)) {
+            size_t dlen = json_object_array_length(value);
+            if (dlen > 1)
+                return sdwan_reject(why, why_len, "sdwan DNS supports at most one IPv4 address");
+            if (dlen == 1) {
+                dns_text = string_value(json_object_array_get_idx(value, 0));
+                if (!dns_text)
+                    return sdwan_reject(why, why_len, "sdwan DNS is not a valid IPv4 address");
+            }
+        } else {
+            return sdwan_reject(why, why_len, "sdwan DNS must be an IPv4 string");
+        }
+        if (dns_text && *dns_text) {
+            uint32_t dns_ip = 0;
+            if (parse_address(dns_text, &dns_ip))
+                return sdwan_reject(why, why_len, "sdwan DNS is not a valid IPv4 address");
+            if (dns_ip == state->address || fp_sdwan_owner(state, dns_ip) == FP_SDWAN_LOCAL) {
+                state->dns_skipped_local = 1;
+            } else {
+                if (fp_sdwan_private_or_overlay_ipv4(dns_ip) && fp_sdwan_owner(state, dns_ip) < 0)
+                    return sdwan_reject(why, why_len, "sdwan private DNS is not covered by any peer route");
+                if (!state->ignore_dns)
+                    state->dns = dns_ip;
+            }
+        }
+    }
     return 0;
 }
 
@@ -364,6 +427,88 @@ static int sdwan_has_local_routes(const fp_sdwan *state) {
     return 0;
 }
 
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
+#include <ifaddrs.h>
+#include <net/if.h>
+
+static void sdwan_ipv4_text(char text[16], uint32_t address) {
+    snprintf(text, 16, "%u.%u.%u.%u", (unsigned)(address >> 24),
+             (unsigned)((address >> 16) & 255), (unsigned)((address >> 8) & 255),
+             (unsigned)(address & 255));
+}
+
+static int sdwan_dns_lpm_route(const fp_sdwan *state) {
+    if (!state || !state->dns)
+        return -1;
+    for (unsigned i = 0; i < state->route_count; ++i) {
+        if ((state->dns & prefix_mask(state->routes[i].bits)) == state->routes[i].network)
+            return (int)i;
+    }
+    return -1;
+}
+
+static unsigned posix_mask_bits(uint32_t mask) {
+    unsigned bits = 0;
+    while (mask & UINT32_C(0x80000000)) {
+        ++bits;
+        mask <<= 1;
+    }
+    return mask ? 0 : bits;
+}
+
+static int posix_ip_is_local_self(uint32_t ip, const char *skip_if) {
+    struct ifaddrs *ifap = NULL;
+    if (!ip || getifaddrs(&ifap) != 0 || !ifap)
+        return 0;
+    int found = 0;
+    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+            continue;
+        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
+            continue;
+        if (skip_if && *skip_if && ifa->ifa_name && !strcmp(ifa->ifa_name, skip_if))
+            continue;
+        uint32_t addr = ntohl(((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+        if (addr == ip) {
+            found = 1;
+            break;
+        }
+    }
+    freeifaddrs(ifap);
+    return found;
+}
+
+static int posix_route_on_local_lan(uint32_t network, unsigned bits, const char *skip_if) {
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || !ifap)
+        return 0;
+    int found = 0;
+    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+            continue;
+        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
+            continue;
+        if (skip_if && *skip_if && ifa->ifa_name && !strcmp(ifa->ifa_name, skip_if))
+            continue;
+        uint32_t addr = ntohl(((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+        if (bits == 32 && addr == network) {
+            found = 1;
+            break;
+        }
+        if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+            uint32_t mask = ntohl(((const struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
+            unsigned mbits = posix_mask_bits(mask);
+            if (mbits > 0 && mbits == bits && (addr & mask) == network) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    freeifaddrs(ifap);
+    return found;
+}
+#endif
+
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <errno.h>
 #include <fcntl.h>
@@ -398,6 +543,131 @@ static const char *nft_command(void) {
 static const char *iptables_command(void) {
     static const char *const paths[] = {"/usr/sbin/iptables", "/sbin/iptables", "/usr/bin/iptables", "/bin/iptables"};
     return find_tool(paths, sizeof(paths) / sizeof(paths[0]));
+}
+
+static const char *resolvectl_command(void) {
+    static const char *const paths[] = {"/usr/bin/resolvectl", "/bin/resolvectl"};
+    return find_tool(paths, sizeof(paths) / sizeof(paths[0]));
+}
+
+#define FP_RESOLV_TAG "# fastp2p-sdwan"
+
+static void linux_resolv_conf_clean(void) {
+    int fd = open("/etc/resolv.conf", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    char buf[16384];
+    size_t used = 0;
+    while (used + 1 < sizeof(buf)) {
+        ssize_t n = read(fd, buf + used, sizeof(buf) - 1 - used);
+        if (n <= 0)
+            break;
+        used += (size_t)n;
+    }
+    close(fd);
+    buf[used] = '\0';
+    if (!strstr(buf, FP_RESOLV_TAG))
+        return;
+    char out[16384];
+    size_t out_len = 0;
+    const char *p = buf;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p + 1) : strlen(p);
+        int tagged = 0;
+        if (len >= sizeof(FP_RESOLV_TAG) - 1) {
+            for (size_t k = 0; k + sizeof(FP_RESOLV_TAG) - 1 <= len; ++k) {
+                if (!memcmp(p + k, FP_RESOLV_TAG, sizeof(FP_RESOLV_TAG) - 1)) {
+                    tagged = 1;
+                    break;
+                }
+            }
+        }
+        if (!tagged && out_len + len < sizeof(out)) {
+            memcpy(out + out_len, p, len);
+            out_len += len;
+        }
+        p += len;
+    }
+    int wfd = open("/etc/resolv.conf", O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (wfd >= 0) {
+        size_t off = 0;
+        while (off < out_len) {
+            ssize_t w = write(wfd, out + off, out_len - off);
+            if (w <= 0)
+                break;
+            off += (size_t)w;
+        }
+        close(wfd);
+    }
+}
+
+static int linux_resolv_conf_append_backup(const char *dns_ip) {
+    int fd = open("/etc/resolv.conf", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    char buf[15360];
+    size_t used = 0;
+    while (used + 1 < sizeof(buf)) {
+        ssize_t n = read(fd, buf + used, sizeof(buf) - 1 - used);
+        if (n <= 0)
+            break;
+        used += (size_t)n;
+    }
+    close(fd);
+    buf[used] = '\0';
+    char out[16384];
+    size_t out_len = 0;
+    unsigned existing_ns = 0;
+    const char *p = buf;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p + 1) : strlen(p);
+        int tagged = 0;
+        for (size_t k = 0; k + sizeof(FP_RESOLV_TAG) - 1 <= len; ++k) {
+            if (!memcmp(p + k, FP_RESOLV_TAG, sizeof(FP_RESOLV_TAG) - 1)) {
+                tagged = 1;
+                break;
+            }
+        }
+        if (!tagged) {
+            const char *s = p;
+            const char *end = p + len;
+            while (s < end && (*s == ' ' || *s == '\t'))
+                ++s;
+            if ((size_t)(end - s) > 11 && !memcmp(s, "nameserver", 10) &&
+                (s[10] == ' ' || s[10] == '\t'))
+                ++existing_ns;
+            if (out_len + len < sizeof(out) - 96) {
+                memcpy(out + out_len, p, len);
+                out_len += len;
+            }
+        }
+        p += len;
+    }
+    /* Never take the primary slot: only append as a secondary/fallback nameserver. */
+    if (!existing_ns)
+        return -1;
+    if (out_len > 0 && out[out_len - 1] != '\n')
+        out[out_len++] = '\n';
+    int n = snprintf(out + out_len, sizeof(out) - out_len, "nameserver %s %s\n", dns_ip, FP_RESOLV_TAG);
+    if (n <= 0 || (size_t)n >= sizeof(out) - out_len)
+        return -1;
+    out_len += (size_t)n;
+    int wfd = open("/etc/resolv.conf", O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (wfd < 0)
+        return -1;
+    size_t off = 0;
+    while (off < out_len) {
+        ssize_t w = write(wfd, out + off, out_len - off);
+        if (w <= 0) {
+            close(wfd);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    close(wfd);
+    return 0;
 }
 
 static int run_cmd_capture(const char *path, char *const *arguments, char *err, size_t err_len) {
@@ -464,7 +734,6 @@ static int run_cmd_capture(const char *path, char *const *arguments, char *err, 
 static void linux_cleanup_nat(fp_sdwan *state);
 
 static void linux_enable_forwarding_and_nat(fp_sdwan *state) {
-    state->nat_warning[0] = '\0';
     int fd = open("/proc/sys/net/ipv4/ip_forward", O_WRONLY | O_CLOEXEC);
     if (fd >= 0) {
         (void)write(fd, "1\n", 2);
@@ -617,6 +886,13 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     state->error[0] = '\0';
     state->nat_warning[0] = '\0';
     state->permanent_error = 0;
+    state->dns_applied = 0;
+    state->dns_backend = 0;
+    state->dns_down_at = 0;
+    state->dns_retry_at = 0;
+    if (state->dns)
+        state->dns_skipped_local = 0;
+    linux_resolv_conf_clean();
     const char *ip = ip_command();
     if (!ip) {
         state->permanent_error = 1;
@@ -644,11 +920,19 @@ const char *fp_sdwan_start(fp_sdwan *state) {
                  "SD-WAN could not configure %s (%s)", TUN_NAME, detail[0] ? detail : "ip failed");
         return state->error;
     }
+    int dns_lpm = sdwan_dns_lpm_route(state);
     for (unsigned i = 0; i < state->route_count; ++i) {
         const fp_sdwan_route *route = &state->routes[i];
         if (route->owner < 0)
             continue;
         cidr(address, route->network, route->bits);
+        if (posix_route_on_local_lan(route->network, route->bits, TUN_NAME)) {
+            if ((int)i == dns_lpm)
+                state->dns_skipped_local = 1;
+            snprintf(state->nat_warning, sizeof(state->nat_warning),
+                     "SD-WAN skipped peer route %s (already on local LAN)", address);
+            continue;
+        }
         char *add[] = {"ip", "-4", "route", "add", address, "dev", TUN_NAME, "proto", "static", NULL};
         if (run_cmd_capture(ip, add, detail, sizeof(detail))) {
             fp_sdwan_stop(state);
@@ -664,7 +948,56 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     return NULL;
 }
 
+int fp_sdwan_set_dns(fp_sdwan *state, int enable) {
+    if (!state)
+        return -1;
+    if (!enable) {
+        if (state->dns_backend == 1) {
+            const char *rctl = resolvectl_command();
+            if (rctl && state->ifname[0]) {
+                char *rev[] = {"resolvectl", "revert", state->ifname, NULL};
+                (void)run_cmd_capture(rctl, rev, NULL, 0);
+            }
+        } else if (state->dns_backend == 2) {
+            linux_resolv_conf_clean();
+        }
+        state->dns_backend = 0;
+        state->dns_applied = 0;
+        return 0;
+    }
+    if (!fp_sdwan_active(state) || !state->dns || state->ignore_dns || state->dns_skipped_local)
+        return 0;
+    if (state->dns_applied)
+        return 1;
+    if (posix_ip_is_local_self(state->dns, state->ifname)) {
+        state->dns_skipped_local = 1;
+        return 0;
+    }
+    char ip_txt[16];
+    sdwan_ipv4_text(ip_txt, state->dns);
+    const char *rctl = resolvectl_command();
+    if (rctl && state->ifname[0]) {
+        /* Secondary/fallback DNS only: do NOT set '~.' routing domain so primary NIC keeps priority. */
+        char *cmd[] = {"resolvectl", "dns", state->ifname, ip_txt, NULL};
+        if (!run_cmd_capture(rctl, cmd, NULL, 0)) {
+            state->dns_backend = 1;
+            state->dns_applied = 1;
+            return 1;
+        }
+    }
+    if (!linux_resolv_conf_append_backup(ip_txt)) {
+        state->dns_backend = 2;
+        state->dns_applied = 1;
+        return 1;
+    }
+    return -1;
+}
+
 void fp_sdwan_stop(fp_sdwan *state) {
+    if (!state)
+        return;
+    (void)fp_sdwan_set_dns(state, 0);
+    linux_resolv_conf_clean();
     linux_cleanup_nat(state);
     if (state->fd >= 0)
         close(state->fd);
@@ -689,6 +1022,11 @@ const char *fp_sdwan_check_capability(void) {
 }
 const char *fp_sdwan_start(fp_sdwan *state) {
     return state->fd >= 0 ? NULL : fp_sdwan_check();
+}
+int fp_sdwan_set_dns(fp_sdwan *state, int enable) {
+    (void)state;
+    (void)enable;
+    return 0;
 }
 void fp_sdwan_stop(fp_sdwan *state) {
     if (state->fd >= 0)
@@ -927,7 +1265,6 @@ static int macos_route_interface(uint32_t network, unsigned bits, char out_if[IF
 }
 
 static void macos_enable_pf_nat(fp_sdwan *state) {
-    state->nat_warning[0] = '\0';
     if (!state || !state->subnet || !state->subnet_bits)
         return;
     if (access("/sbin/pfctl", X_OK)) {
@@ -1034,10 +1371,38 @@ const char *fp_sdwan_check(void) {
     return NULL;
 }
 
+static void macos_flush_dns_cache(void) {
+    if (!access("/usr/bin/dscacheutil", X_OK)) {
+        char *flush[] = {"dscacheutil", "-flushcache", NULL};
+        (void)run_cmd("/usr/bin/dscacheutil", flush, NULL, 0);
+    }
+    if (!access("/usr/bin/killall", X_OK)) {
+        char *hup[] = {"killall", "-HUP", "mDNSResponder", NULL};
+        (void)run_cmd("/usr/bin/killall", hup, NULL, 0);
+    }
+}
+
+static void macos_scutil_remove_dns(int flush) {
+    if (!access("/usr/sbin/scutil", X_OK)) {
+        char *argv[] = {"scutil", NULL};
+        (void)run_cmd_io("/usr/sbin/scutil", argv,
+                         "remove State:/Network/Service/com.fastp2p.sdwan/DNS\nquit\n", NULL, 0);
+        if (flush)
+            macos_flush_dns_cache();
+    }
+}
+
 const char *fp_sdwan_start(fp_sdwan *state) {
     state->error[0] = '\0';
     state->nat_warning[0] = '\0';
     state->permanent_error = 0;
+    state->dns_applied = 0;
+    state->dns_backend = 0;
+    state->dns_down_at = 0;
+    state->dns_retry_at = 0;
+    if (state->dns)
+        state->dns_skipped_local = 0;
+    macos_scutil_remove_dns(0);
     if (access("/sbin/ifconfig", X_OK) || access("/sbin/route", X_OK)) {
         state->permanent_error = 1;
         return "SD-WAN requires /sbin/ifconfig and /sbin/route";
@@ -1063,11 +1428,20 @@ const char *fp_sdwan_start(fp_sdwan *state) {
                  "SD-WAN could not configure %s (%s)", ifname, detail[0] ? detail : "ifconfig failed");
         return state->error;
     }
+    int dns_lpm = sdwan_dns_lpm_route(state);
     for (unsigned i = 0; i < state->route_count; ++i) {
         const fp_sdwan_route *route = &state->routes[i];
         if (route->owner < 0)
             continue;
         char target[19];
+        if (posix_route_on_local_lan(route->network, route->bits, ifname)) {
+            if ((int)i == dns_lpm)
+                state->dns_skipped_local = 1;
+            cidr(target, route->network, route->bits);
+            snprintf(state->nat_warning, sizeof(state->nat_warning),
+                     "SD-WAN skipped peer route %s (already on local LAN)", target);
+            continue;
+        }
         if (route->bits == 32) {
             ipv4_text(target, route->network);
             char *add[] = {"route", "-n", "add", "-host", target, "-interface", ifname, NULL};
@@ -1102,7 +1476,49 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     return NULL;
 }
 
+int fp_sdwan_set_dns(fp_sdwan *state, int enable) {
+    if (!state)
+        return -1;
+    if (!enable) {
+        if (state->dns_applied)
+            macos_scutil_remove_dns(1);
+        state->dns_applied = 0;
+        state->dns_backend = 0;
+        return 0;
+    }
+    if (!fp_sdwan_active(state) || !state->dns || state->ignore_dns || state->dns_skipped_local)
+        return 0;
+    if (state->dns_applied)
+        return 1;
+    if (posix_ip_is_local_self(state->dns, state->ifname)) {
+        state->dns_skipped_local = 1;
+        return 0;
+    }
+    if (access("/usr/sbin/scutil", X_OK))
+        return -1;
+    char ip_txt[16], script[256];
+    sdwan_ipv4_text(ip_txt, state->dns);
+    snprintf(script, sizeof(script),
+             "d.init\n"
+             "d.add ServerAddresses * %s\n"
+             "d.add SupplementalMatchDomains * \"\"\n"
+             "set State:/Network/Service/com.fastp2p.sdwan/DNS\n"
+             "quit\n",
+             ip_txt);
+    char *argv[] = {"scutil", NULL};
+    if (run_cmd_io("/usr/sbin/scutil", argv, script, NULL, 0))
+        return -1;
+    macos_flush_dns_cache();
+    state->dns_backend = 1;
+    state->dns_applied = 1;
+    return 1;
+}
+
 void fp_sdwan_stop(fp_sdwan *state) {
+    if (!state)
+        return;
+    (void)fp_sdwan_set_dns(state, 0);
+    macos_scutil_remove_dns(0);
     macos_cleanup_pf_nat(state);
     if (state->fd >= 0)
         close(state->fd);
@@ -1147,6 +1563,11 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     return fp_sdwan_check();
 }
 void fp_sdwan_stop(fp_sdwan *state) { (void)state; }
+int fp_sdwan_set_dns(fp_sdwan *state, int enable) {
+    (void)state;
+    (void)enable;
+    return 0;
+}
 int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
     (void)state;
     (void)packet;
@@ -1168,6 +1589,28 @@ int fp_sdwan_attach(fp_sdwan *state, int fd) {
         return -1;
     state->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     return state->fd >= 0 ? 0 : -1;
+#else
+    (void)state;
+    (void)fd;
+    return -1;
+#endif
+}
+
+int fp_sdwan_replace(fp_sdwan *state, int fd) {
+#ifdef __ANDROID__
+    if (!state || fd < 0)
+        return -1;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK))
+        return -1;
+    int next = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (next < 0)
+        return -1;
+    if (state->fd >= 0)
+        close(state->fd);
+    state->fd = next;
+    state->read_errors = 0;
+    return 0;
 #else
     (void)state;
     (void)fd;

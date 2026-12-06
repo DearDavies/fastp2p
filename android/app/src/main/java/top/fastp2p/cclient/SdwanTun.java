@@ -13,7 +13,11 @@ import android.system.StructPollfd;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
 import java.util.ArrayList;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -35,21 +39,134 @@ final class SdwanTun implements AutoCloseable {
 
     static final class Plan {
         final String address;
+        final String dns;
+        final boolean dnsRouted;
         final List<String> routes = new ArrayList<>();
         Plan(JSONObject config) throws Exception {
             address = ipv4(config.getString("Address"));
+            long selfIp = ipv4Bits(address);
+            List<Long> localIps = new ArrayList<>();
+            List<String> localLanPrefixes = localPhysicalPrefixes(localIps);
+            List<String> localRoutes = new ArrayList<>();
+            JSONArray ownNets = config.optJSONArray("LocalRoutes");
+            if (ownNets != null) {
+                for (int i = 0; i < ownNets.length(); ++i)
+                    localRoutes.add(prefixOrIp(ownNets.getString(i)));
+            }
+            List<String> skippedRoutes = new ArrayList<>();
             JSONArray peers = config.getJSONArray("Peers");
             if (peers.length() == 0 || peers.length() > 32) throw new IllegalArgumentException("对端节点数量无效");
             for (int i = 0; i < peers.length(); ++i) {
                 JSONObject peer = peers.getJSONObject(i);
                 routes.add(ipv4(peer.getString("Address")) + "/32");
                 JSONArray networks = peer.optJSONArray("Routes");
-                if (networks != null)
-                    for (int j = 0; j < networks.length(); ++j)
-                        routes.add(prefix(networks.getString(j)));
+                if (networks != null) {
+                    for (int j = 0; j < networks.length(); ++j) {
+                        String cidr = prefixOrIp(networks.getString(j));
+                        if (localLanPrefixes.contains(cidr) || isLocalHostRoute(cidr, localIps)) {
+                            skippedRoutes.add(cidr);
+                            continue;
+                        }
+                        routes.add(cidr);
+                    }
+                }
             }
             if (routes.size() > 127) throw new IllegalArgumentException("路由数量过多");
+            String parsedDns = null;
+            boolean routed = false;
+            if (!config.optBoolean("IgnoreDNS", false) && config.has("DNS") && !config.isNull("DNS")) {
+                Object rawObj = config.get("DNS");
+                String rawDns = null;
+                if (rawObj instanceof String) {
+                    rawDns = ((String) rawObj).trim();
+                } else if (rawObj instanceof JSONArray) {
+                    JSONArray arr = (JSONArray) rawObj;
+                    if (arr.length() > 1) throw new IllegalArgumentException("组网 DNS 仅支持单个 IPv4");
+                    if (arr.length() == 1) rawDns = arr.getString(0).trim();
+                } else {
+                    throw new IllegalArgumentException("组网 DNS 格式无效");
+                }
+                if (rawDns != null && !rawDns.isEmpty()) {
+                    String checked = ipv4(rawDns);
+                    long dnsIp = ipv4Bits(checked);
+                    boolean ownedLocally = (dnsIp == selfIp) || localIps.contains(dnsIp)
+                            || bestBits(localRoutes, dnsIp) >= 0;
+                    int routeBits = bestBits(routes, dnsIp);
+                    int skippedBits = bestBits(skippedRoutes, dnsIp);
+                    if (!ownedLocally && (skippedBits < 0 || routeBits > skippedBits)) {
+                        parsedDns = checked;
+                        routed = routeBits >= 0;
+                    }
+                }
+            }
+            dns = parsedDns;
+            dnsRouted = routed;
         }
+    }
+
+    static long ipv4Bits(String text) {
+        String[] parts = ipv4(text).split("\\.");
+        return ((Long.parseLong(parts[0]) << 24)
+                | (Long.parseLong(parts[1]) << 16)
+                | (Long.parseLong(parts[2]) << 8)
+                | Long.parseLong(parts[3])) & 0xffffffffL;
+    }
+
+    static long prefixMask(int bits) {
+        return bits <= 0 ? 0L : (0xffffffffL << (32 - bits)) & 0xffffffffL;
+    }
+
+    static boolean prefixCovers(String cidr, long ip) {
+        int slash = cidr.indexOf('/');
+        long net = ipv4Bits(cidr.substring(0, slash));
+        int bits = Integer.parseInt(cidr.substring(slash + 1));
+        long mask = prefixMask(bits);
+        return (ip & mask) == (net & mask);
+    }
+
+    private static int bestBits(List<String> prefixes, long ip) {
+        int best = -1;
+        for (String cidr : prefixes) {
+            if (prefixCovers(cidr, ip)) {
+                int bits = Integer.parseInt(cidr.substring(cidr.indexOf('/') + 1));
+                if (bits > best) best = bits;
+            }
+        }
+        return best;
+    }
+
+    private static boolean isLocalHostRoute(String cidr, List<Long> localIps) {
+        if (!cidr.endsWith("/32")) return false;
+        long ip = ipv4Bits(cidr.substring(0, cidr.length() - 3));
+        return localIps.contains(ip);
+    }
+
+    private static List<String> localPhysicalPrefixes(List<Long> localIpsOut) {
+        List<String> prefixes = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
+            while (ifs != null && ifs.hasMoreElements()) {
+                NetworkInterface nif = ifs.nextElement();
+                if (!nif.isUp() || nif.isLoopback()) continue;
+                String name = nif.getName();
+                if (name != null && (name.startsWith("tun") || name.startsWith("ppp")
+                        || name.equals("fastp2p0"))) continue;
+                for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                    if (!(ia.getAddress() instanceof Inet4Address)) continue;
+                    String host = ia.getAddress().getHostAddress();
+                    if (host == null) continue;
+                    long ip = ipv4Bits(host);
+                    localIpsOut.add(ip);
+                    int plen = ia.getNetworkPrefixLength();
+                    if (plen >= 1 && plen <= 32) {
+                        long net = ip & prefixMask(plen);
+                        prefixes.add(((net >>> 24) & 255) + "." + ((net >>> 16) & 255) + "."
+                                + ((net >>> 8) & 255) + "." + (net & 255) + "/" + plen);
+                    }
+                }
+            }
+        } catch (Throwable ignored) { }
+        return prefixes;
     }
 
     static String ipv4(String text) {
@@ -68,7 +185,16 @@ final class SdwanTun implements AutoCloseable {
         return text;
     }
 
+    static String prefixOrIp(String text) {
+        return text.indexOf('/') < 0 ? ipv4(text) + "/32" : prefix(text);
+    }
+
     static SdwanTun vpn(VpnService service, VpnService.Builder builder, Plan plan) throws Exception {
+        return vpn(service, builder, plan, false);
+    }
+
+    static SdwanTun vpn(VpnService service, VpnService.Builder builder, Plan plan, boolean withDns)
+            throws Exception {
         builder.setSession("FastP2P SD-WAN").setMtu(1280)
                 .addAddress(plan.address, 32).allowFamily(OsConstants.AF_INET6)
                 .addDisallowedApplication(service.getPackageName());
@@ -76,6 +202,8 @@ final class SdwanTun implements AutoCloseable {
             int slash = route.indexOf('/');
             builder.addRoute(route.substring(0, slash), Integer.parseInt(route.substring(slash + 1)));
         }
+        if (withDns && plan.dns != null && plan.dnsRouted)
+            builder.addDnsServer(plan.dns);
         ParcelFileDescriptor fd = builder.establish();
         return fd == null ? null : new SdwanTun(fd, null, null);
     }
@@ -91,7 +219,8 @@ final class SdwanTun implements AutoCloseable {
         String apk = shellWord(context.getApplicationInfo().sourceDir);
         String command = "CLASSPATH=" + apk + " exec /system/bin/app_process64 /system/bin "
                 + RootTunBridge.class.getName() + " " + apk + " " + shellWord(Build.SUPPORTED_64_BIT_ABIS[0])
-                + " " + shellWord(name) + " " + android.os.Process.myUid() + " " + shellWord(plan.address);
+                + " " + shellWord(name) + " " + android.os.Process.myUid() + " " + shellWord(plan.address)
+                + " " + shellWord(plan.dns != null ? plan.dns : "-");
         for (String route : plan.routes) command += " " + shellWord(route);
         Process process = null;
         LocalSocket connection = null;
@@ -140,6 +269,17 @@ final class SdwanTun implements AutoCloseable {
         } catch (InterruptedException error) {
             if (socket == null) process.destroyForcibly();
             Thread.currentThread().interrupt();
+        }
+    }
+
+    boolean setRootDns(boolean enable) {
+        if (!root || socket == null) return false;
+        try {
+            socket.getOutputStream().write(enable ? 2 : 3);
+            socket.getOutputStream().flush();
+            return true;
+        } catch (IOException error) {
+            return false;
         }
     }
 

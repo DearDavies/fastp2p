@@ -159,6 +159,22 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_attachSdwanTun(
     return b ? fastp2p_client_attach_sdwan_tun(b->client, fd) : FASTP2P_EINVAL;
 }
 
+JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_replaceSdwanTun(
+    JNIEnv *env, jclass cls, jlong handle, jint fd) {
+    (void)env;
+    (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    return b ? fastp2p_client_replace_sdwan_tun(b->client, fd) : FASTP2P_EINVAL;
+}
+
+JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_sdwanDnsReady(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    return b ? fastp2p_client_sdwan_dns_ready(b->client) : 0;
+}
+
 /* Bind the configuration channel. It has to happen before start(): the login frame advertises
  * configPush from the presence of a handler, and the gateway only pushes to clients that
  * advertised it - so registering after start (or not at all) leaves the node on the witness

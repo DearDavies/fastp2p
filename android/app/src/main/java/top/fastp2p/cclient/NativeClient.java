@@ -7,6 +7,8 @@ final class NativeClient {
     static native long create(byte[] jsonUtf8, String decimalToken, String caPath, Object listener);
     static native int start(long handle);
     static native int attachSdwanTun(long handle, int fd);
+    static native int replaceSdwanTun(long handle, int fd);
+    static native int sdwanDnsReady(long handle);
     static native int enableConfigPush(long handle);
     // Called only during onGatewayConfig; returning success from that callback commits the plan.
     static native int prepareGatewayRules(long handle, byte[] jsonUtf8);
