@@ -56,6 +56,8 @@ typedef struct {
     int dns_backend;       /* Linux: 1=resolvectl, 2=/etc/resolv.conf */
     uint64_t dns_down_at;
     uint64_t dns_retry_at;
+    uint64_t route_heal_at;
+    unsigned char route_skipped[FP_SDWAN_MAX_ROUTES];
     fp_sdwan_peer peers[FP_SDWAN_MAX_PEERS];
     unsigned peer_count;
     fp_sdwan_route routes[FP_SDWAN_MAX_ROUTES];
@@ -94,6 +96,7 @@ int fp_sdwan_replace(fp_sdwan *state, int fd);
 /* Enables (1) or withdraws (0) the configured SD-WAN DNS on the OS.
  * Returns 1 when mounted, 0 when skipped/withdrawn, -1 on failure. */
 int fp_sdwan_set_dns(fp_sdwan *state, int enable);
+int fp_sdwan_heal(fp_sdwan *state);
 void fp_sdwan_stop(fp_sdwan *state);
 int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]);
 void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length);

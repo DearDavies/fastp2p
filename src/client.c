@@ -19836,6 +19836,14 @@ static void tick_sdwan(fastp2p_client *c) {
         }
         return;
     }
+    if (!state->route_heal_at) {
+        state->route_heal_at = now + 2 * NS;
+    } else if (now >= state->route_heal_at) {
+        state->route_heal_at = now + 5 * NS;
+        if (fp_sdwan_heal(state) > 0)
+            emit(c, FASTP2P_EVENT_TUNNEL, 0, 0,
+                 "SD-WAN restored missing Linux interface address or routes");
+    }
     sync_sdwan_dns(c, now);
     int drained = 0;
     for (int i = 0; i < 128; ++i) {

@@ -890,6 +890,8 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     state->dns_backend = 0;
     state->dns_down_at = 0;
     state->dns_retry_at = 0;
+    state->route_heal_at = 0;
+    memset(state->route_skipped, 0, sizeof(state->route_skipped));
     if (state->dns)
         state->dns_skipped_local = 0;
     linux_resolv_conf_clean();
@@ -927,6 +929,8 @@ const char *fp_sdwan_start(fp_sdwan *state) {
             continue;
         cidr(address, route->network, route->bits);
         if (posix_route_on_local_lan(route->network, route->bits, TUN_NAME)) {
+            if (i < FP_SDWAN_MAX_ROUTES)
+                state->route_skipped[i] = 1;
             if ((int)i == dns_lpm)
                 state->dns_skipped_local = 1;
             snprintf(state->nat_warning, sizeof(state->nat_warning),
@@ -991,6 +995,102 @@ int fp_sdwan_set_dns(fp_sdwan *state, int enable) {
         return 1;
     }
     return -1;
+}
+
+static int linux_tun_has_address(const char *ifname, uint32_t expected_ip) {
+    struct ifaddrs *ifap = NULL;
+    if (!ifname || !*ifname || !expected_ip || getifaddrs(&ifap) != 0 || !ifap)
+        return 0;
+    int found = 0;
+    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || strcmp(ifa->ifa_name, ifname))
+            continue;
+        if (!(ifa->ifa_flags & IFF_UP) || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+            continue;
+        uint32_t addr = ntohl(((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+        if (addr == expected_ip) {
+            found = 1;
+            break;
+        }
+    }
+    freeifaddrs(ifap);
+    return found;
+}
+
+int fp_sdwan_heal(fp_sdwan *state) {
+    if (!state || state->fd < 0 || !state->ifname[0])
+        return 0;
+    int addr_ok = linux_tun_has_address(state->ifname, state->address);
+    unsigned char present[FP_SDWAN_MAX_ROUTES] = {0};
+    unsigned needed = 0, found = 0;
+    for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        if (state->routes[i].owner >= 0 && !state->route_skipped[i])
+            ++needed;
+    }
+    if (needed > 0) {
+        FILE *fp = fopen("/proc/net/route", "re");
+        if (!fp)
+            return 0;
+        char line[256];
+        if (fgets(line, sizeof(line), fp)) {
+            while (fgets(line, sizeof(line), fp)) {
+                char ifn[32] = "";
+                unsigned long dst_hex = 0, gw_hex = 0, flags = 0, mask_hex = 0;
+                int ref = 0, use = 0, metric = 0;
+                if (sscanf(line, "%31s %lx %lx %lx %d %d %d %lx",
+                           ifn, &dst_hex, &gw_hex, &flags, &ref, &use, &metric, &mask_hex) != 8)
+                    continue;
+                if (!(flags & 1u) || strcmp(ifn, state->ifname))
+                    continue;
+                uint32_t net = ntohl((uint32_t)dst_hex);
+                uint32_t mask = ntohl((uint32_t)mask_hex);
+                unsigned mbits = posix_mask_bits(mask);
+                if (!mbits && mask != 0)
+                    continue;
+                for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+                    if (state->routes[i].owner < 0 || state->route_skipped[i] || present[i])
+                        continue;
+                    if (state->routes[i].bits == mbits && state->routes[i].network == net) {
+                        present[i] = 1;
+                        ++found;
+                    }
+                }
+            }
+        }
+        fclose(fp);
+    }
+    if (addr_ok && found == needed)
+        return 0;
+    const char *ip = ip_command();
+    if (!ip)
+        return 0;
+    char address[19], mtu[8];
+    unsigned restored = 0;
+    if (!addr_ok) {
+        cidr(address, state->address, 32);
+        snprintf(mtu, sizeof(mtu), "%u", FP_SDWAN_MTU);
+        char *link[] = {"ip", "link", "set", "dev", state->ifname, "mtu", mtu, "up", NULL};
+        char *assign[] = {"ip", "-4", "address", "replace", address, "dev", state->ifname, NULL};
+        if (!run_cmd_capture(ip, link, NULL, 0) && !run_cmd_capture(ip, assign, NULL, 0))
+            ++restored;
+    }
+    int dns_lpm = sdwan_dns_lpm_route(state);
+    for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        const fp_sdwan_route *route = &state->routes[i];
+        if (route->owner < 0 || state->route_skipped[i] || present[i])
+            continue;
+        if (posix_route_on_local_lan(route->network, route->bits, state->ifname)) {
+            state->route_skipped[i] = 1;
+            if ((int)i == dns_lpm)
+                state->dns_skipped_local = 1;
+            continue;
+        }
+        cidr(address, route->network, route->bits);
+        char *rep[] = {"ip", "-4", "route", "replace", address, "dev", state->ifname, "proto", "static", NULL};
+        if (!run_cmd_capture(ip, rep, NULL, 0))
+            ++restored;
+    }
+    return restored > 0 ? 1 : 0;
 }
 
 void fp_sdwan_stop(fp_sdwan *state) {
@@ -1400,6 +1500,8 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     state->dns_backend = 0;
     state->dns_down_at = 0;
     state->dns_retry_at = 0;
+    state->route_heal_at = 0;
+    memset(state->route_skipped, 0, sizeof(state->route_skipped));
     if (state->dns)
         state->dns_skipped_local = 0;
     macos_scutil_remove_dns(0);
@@ -1617,3 +1719,10 @@ int fp_sdwan_replace(fp_sdwan *state, int fd) {
     return -1;
 #endif
 }
+
+#if !(defined(__linux__) && !defined(__ANDROID__))
+int fp_sdwan_heal(fp_sdwan *state) {
+    (void)state;
+    return 0;
+}
+#endif
