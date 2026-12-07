@@ -3630,6 +3630,44 @@ static int public_v4_no_nat_ip(const fastp2p_client *c, char out[OP_ADDR_TEXT]) 
     return 0;
 }
 
+static int local_v6_is_gua(const char *text) {
+    struct in6_addr a6;
+    if (!text || !*text || inet_pton(AF_INET6, text, &a6) != 1)
+        return 0;
+    /* 2000::/3 Global Unicast Address (excludes ::1, ::, fe80::/10, fc00::/7, ff00::/8). */
+    return (a6.s6_addr[0] & 0xE0u) == 0x20u;
+}
+
+static int probe_synth_gua_v6(fastp2p_client *c, tunnel *t) {
+    if (!c || !t || t->lan || t->relay_wait)
+        return 0;
+    if (!local_v6_is_gua(c->local_ip[OP_FAM_V6]))
+        return 0;
+    /* Only synthesize when no NAT66 address rewrite has been observed. */
+    if (c->ip[OP_FAM_V6][0] && address_of_family(c->ip[OP_FAM_V6], OP_FAM_V6) &&
+        strcmp(c->ip[OP_FAM_V6], c->local_ip[OP_FAM_V6]) != 0)
+        return 0;
+    nat_probe *p = &t->probes[OP_FAM_V6];
+    uint16_t lp = p->local_port;
+    if (!lp && p->fd >= 0)
+        lp = socket_port(p->fd);
+    if (!lp)
+        return 0;
+    if (t->transport == FASTP2P_TRANSPORT_TCP) {
+        /* Close the SYN_SENT probe socket; tcp_punch_listen binds an AF_INET6
+         * listener on p->local_port once OP_FAM_V6 is chosen. */
+        probe_close(p);
+        p->fd = -1;
+    } else {
+        probe_close_aux(p);
+    }
+    p->local_port = lp;
+    p->mapped_port = lp;
+    address_copy(p->mapped_ip, c->local_ip[OP_FAM_V6]);
+    p->state = PROBE_DONE;
+    return 1;
+}
+
 static int probe_synth_public_v4(fastp2p_client *c, tunnel *t) {
     if (!c || !t || t->transport != FASTP2P_TRANSPORT_QUIC || t->lan || t->relay_wait ||
         strcmp(t->mode, "udppunch"))
@@ -3725,7 +3763,8 @@ static int start_probe(fastp2p_client *c, int index) {
         if (family == OP_FAM_V6 && gateway_has(c, OP_FAM_V4)) {
             if (!t->initiator && !t->peer_ready[OP_FAM_V6])
                 continue;
-            if (c->gw_v6_probe_dead_until && mono() < c->gw_v6_probe_dead_until)
+            if (c->gw_v6_probe_dead_until && mono() < c->gw_v6_probe_dead_until &&
+                (t->prefer_ipv4 || !local_v6_is_gua(c->local_ip[OP_FAM_V6])))
                 continue;
         }
         if (!gateway_has(c, family))
@@ -3768,7 +3807,8 @@ static int start_probe(fastp2p_client *c, int index) {
         t->probes[family].local_port = socket_port(fd);
         t->probes[family].response_len = 0;
         t->probes[family].last_rx = mono();
-        t->probes[family].deadline = mono() + (family == OP_FAM_V4 ? 5 * NS : 1200 * MS);
+        t->probes[family].deadline =
+            mono() + (family == OP_FAM_V4 ? 5 * NS : (!t->prefer_ipv4 ? 2000 * MS : 1200 * MS));
         op_addr peer = c->gateway_addr[family];
         op_addr_set_port(&peer, UDP_MAPPING_PROBE_PORT);
         if (t->transport == FASTP2P_TRANSPORT_QUIC) {
@@ -3936,14 +3976,22 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
         int other_ok = other_family_answered(t, family) &&
                        !(t->peer_no_v6 && family == OP_FAM_V4);
         if (other_ok) {
-            uint64_t budget = family == OP_FAM_V4 ? 5 * NS : 1200 * MS;
+            uint64_t budget =
+                family == OP_FAM_V4 ? 5 * NS : (!t->prefer_ipv4 ? 2000 * MS : 1200 * MS);
             uint64_t started_at = p->deadline > budget ? p->deadline - budget : 0;
-            uint64_t fast_cap = started_at + (family == OP_FAM_V6 ? 600 * MS : 1200 * MS);
+            uint64_t cap_ms = (family == OP_FAM_V6)
+                                  ? (!t->prefer_ipv4 ? 1500 * MS : 600 * MS)
+                                  : 1200 * MS;
+            uint64_t fast_cap = started_at + cap_ms;
             if (fast_cap < probe_deadline)
                 probe_deadline = fast_cap;
         }
         if (now > probe_deadline) {
             if (family == OP_FAM_V4 && probe_synth_public_v4(c, t)) {
+                ++answered;
+                continue;
+            }
+            if (family == OP_FAM_V6 && probe_synth_gua_v6(c, t)) {
                 ++answered;
                 continue;
             }
@@ -3958,7 +4006,7 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
                      "preferred mapping probe timed out; publishing the other family");
             if (family == OP_FAM_V6 && t->probes[OP_FAM_V4].state == PROBE_DONE &&
                 t->probes[OP_FAM_V4].mapped_port)
-                c->gw_v6_probe_dead_until = now + 120 * NS;
+                c->gw_v6_probe_dead_until = now + 10 * NS;
             probe_close(p);
             p->fd = -1;
             p->state = PROBE_FREE; /* advisory only: drop it and keep going */
@@ -3968,6 +4016,11 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
         if (p->state == PROBE_CONNECT) {
             int rv = connect_ready(p->fd);
             if (rv < 0) {
+                if (family == OP_FAM_V6 && probe_synth_gua_v6(c, t)) {
+                    ++answered;
+                    --pending;
+                    continue;
+                }
                 if (required_family_failed(c, index, family, "TCP NAT connection failed"))
                     return -1;
                 probe_close(p);
@@ -4062,7 +4115,9 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
                 p->state = PROBE_DONE;
                 ++answered;
                 --pending;
-            } else if (!p->mapped_port && now >= p->last_rx + 250 * MS && gateway_has(c, family)) {
+            } else if (!p->mapped_port &&
+                       now >= p->last_rx + (family == OP_FAM_V6 ? 120 * MS : 250 * MS) &&
+                       gateway_has(c, family)) {
                 op_addr gw_peer = c->gateway_addr[family];
                 op_addr_set_port(&gw_peer, UDP_MAPPING_PROBE_PORT);
                 (void)udp_probe_packet(p->fd, &gw_peer);
@@ -11899,13 +11954,15 @@ static void apply_rule(fastp2p_client *c, json_object *j) {
     }
     /* Re-applying a rule (edit, re-enable, or a fresh RULE_SYNC) replaces the
      * one with the same identity rather than being rejected as a duplicate. */
-    if (src && src <= 65535 && *protocol)
+    if (src && src <= 65535 && *protocol) {
+        c->gw_v6_probe_dead_until = 0;
         for (int i = 0; i < NA; ++i)
             if (c->apps[i].used && c->apps[i].local && c->apps[i].port == src &&
                 rule_protocol(c, i, protocol)) {
                 remove_rule(c, i);
                 break;
             }
+    }
     if (src && src <= 65535 && !strcmp(protocol, "socks5")) {
             /* A SOCKS5 exit has no fixed destination: the target is chosen by each
              * client request and resolved at the peer. The console still picks the
@@ -12350,20 +12407,17 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                 else if (req_pref == 6)
                     t->prefer_ipv4 = 0;
                 if (v4_ok && !v6_ok) {
-                    t->peer_no_v6 = 1;
+                    if (req_pref != 4)
+                        t->peer_no_v6 = 1;
                     t->ipv4_only = 1;
                     for (int ai = 0; ai < NA; ++ai)
                         if (c->apps[ai].used && !strcmp(c->apps[ai].peer, from))
                             c->apps[ai].peer_v4_cap = 1;
                 } else if (v6_ok && !v4_ok) {
-                    t->peer_no_v4 = 1;
                     t->ipv6_only = 1;
                     for (int ai = 0; ai < NA; ++ai)
-                        if (c->apps[ai].used && !strcmp(c->apps[ai].peer, from)) {
+                        if (c->apps[ai].used && !strcmp(c->apps[ai].peer, from))
                             c->apps[ai].peer_v6_cap = 1;
-                            if (c->apps[ai].peer_v4_cap == 0)
-                                c->apps[ai].peer_v4_cap = -1;
-                        }
                 } else if (v6_ok) {
                     for (int ai = 0; ai < NA; ++ai)
                         if (c->apps[ai].used && !strcmp(c->apps[ai].peer, from)) {
@@ -22169,23 +22223,27 @@ static void sdwan_reconcile_apps_inplace(fastp2p_client *c, fp_sdwan *state) {
                 c->apps[s].relay_empty_streak = 0;
                 c->apps[s].relay_cooldown_until = 0;
                 if (old_transport != state->transport || old_prefer_v4 != want_prefer_v4) {
-                    int cycle_tunnel = 0;
-                    int ti = c->apps[s].tunnel_index;
-                    if (ti >= 0 && ti < NT && c->tunnels[ti].state) {
-                        const tunnel *t = &c->tunnels[ti];
-                        if (old_transport != state->transport && t->transport != state->transport) {
-                            cycle_tunnel = 1;
-                        } else if (old_prefer_v4 != want_prefer_v4 && !t->lan && !t->relay_wait) {
-                            int want_fam = want_prefer_v4 ? OP_FAM_V4 : OP_FAM_V6;
-                            int local_can = want_fam == OP_FAM_V4
-                                                ? (!c->families_wanted || family_wanted(c, OP_FAM_V4))
-                                                : address_of_family(c->local_ip[OP_FAM_V6], OP_FAM_V6);
-                            int peer_can = want_fam == OP_FAM_V4
-                                               ? (c->apps[s].peer_v4_cap >= 0 && !t->peer_no_v4)
-                                               : (c->apps[s].peer_v6_cap >= 0 && !t->peer_no_v6);
-                            if (t->family != want_fam && local_can && peer_can)
-                                cycle_tunnel = 1;
-                        }
+                    c->gw_v6_probe_dead_until = 0;
+                    int want_fam = want_prefer_v4 ? OP_FAM_V4 : OP_FAM_V6;
+                    int local_can = want_fam == OP_FAM_V4
+                                        ? (!c->families_wanted || family_wanted(c, OP_FAM_V4))
+                                        : address_of_family(c->local_ip[OP_FAM_V6], OP_FAM_V6);
+                    int peer_can = want_fam == OP_FAM_V4
+                                       ? (c->apps[s].peer_v4_cap >= 0)
+                                       : (c->apps[s].peer_v6_cap >= 0);
+                    for (int k = 0; k < NT; ++k) {
+                        if (!c->tunnels[k].state || c->tunnels[k].relay_link >= 0 ||
+                            strcmp(c->tunnels[k].peer, want_peer) != 0)
+                            continue;
+                        const tunnel *t = &c->tunnels[k];
+                        int cycle_k = 0;
+                        if (old_transport != state->transport && t->transport != state->transport)
+                            cycle_k = 1;
+                        else if (old_prefer_v4 != want_prefer_v4 && !t->lan && !t->relay_wait &&
+                                 t->family != want_fam && local_can && peer_can)
+                            cycle_k = 1;
+                        if (cycle_k)
+                            close_tunnel(c, k, "SD-WAN transport or preferred family changed");
                     }
                     c->apps[s].ipv4_retry = 0;
                     c->apps[s].ipv6_retry = 0;
@@ -22193,8 +22251,7 @@ static void sdwan_reconcile_apps_inplace(fastp2p_client *c, fp_sdwan *state) {
                     c->apps[s].udp_reverse6_retry = 0;
                     c->apps[s].sdwan_tcp_fallback = 0;
                     c->apps[s].attempts = 0;
-                    if (cycle_tunnel)
-                        close_tunnel(c, ti, "SD-WAN transport or preferred family changed");
+                    c->apps[s].fail_rounds = 0;
                 }
                 if (c->apps[s].tunnel_index < 0 && c->apps[s].retry > mono())
                     c->apps[s].retry = mono();
