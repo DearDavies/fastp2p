@@ -9372,6 +9372,67 @@ static void v2_0_175_multiblade_preserving_relay_recovery_and_offline_fast_close
     }
 }
 
+static void v2_0_176_no_nat_tcp_direct_port_and_eaddrnotavail_rotation(void) {
+    /* 1. Level-6 public host with active c->listener must keep tcpDirectPort == c->public_port. */
+    {
+        op_socket tcp_lst = socket_bound(0, "127.0.0.1", 0, 1);
+        assert(tcp_lst >= 0 && op_listen(tcp_lst, 4) == 0);
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        probe_fds_closed(c);
+        strcpy(c->node, "xrwhkserver");
+        c->node_id = op_node_id(c->node);
+        c->ws = (struct lws *)c;
+        c->running = 1;
+        c->families_wanted = c->gateway_families = FAM_V4;
+        strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+        strcpy(c->ip[OP_FAM_V4], "85.189.40.130");
+        c->public_port = 6559;
+        c->listener[OP_FAM_V4] = tcp_lst;
+        c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_STABLE;
+        nat_filter_record(&c->udp_filter, 6, mono());
+        assert(tcp_nat_level(c) == 6);
+
+        int ti = new_tunnel(c, "xrwgxserver", 9760u, FASTP2P_TRANSPORT_TCP, 0);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        t->server = 1;
+        strcpy(t->mode, "tcppunch");
+        t->tcp_v2 = 1;
+        t->family = OP_FAM_V4;
+        strcpy(t->mapped_text[OP_FAM_V4], "85.189.40.130");
+        t->mapped_ports[OP_FAM_V4] = 38833;
+        t->mapped_port = 38833;
+        t->tcp_direct_port = c->public_port;
+        assert(!tunnel_learn_peer(t, "36.140.165.200", 42931));
+
+        probe_complete(c, ti);
+        assert(t->tcp_direct_port == 6559);
+
+        /* 2. EADDRINUSE / EADDRNOTAVAIL on pinned dial_port must forget punch_ports and rotate local_port. */
+        op_socket blocker = socket_bound(0, "127.0.0.1", 0, BIND_DEFAULT);
+        assert(blocker >= 0 && op_listen(blocker, 4) == 0);
+        uint16_t busy_port = socket_port(blocker);
+        assert(busy_port > 0);
+        punch_port_note(c, "xrwgxserver", busy_port);
+        assert(punch_port_get(c, "xrwgxserver") == busy_port);
+        t->state = T_TCP_CONNECT;
+        t->local_port = busy_port;
+        t->mapped_port = busy_port;
+        t->punch_role = TCP_PUNCH_AUTO;
+        tcp_punch_dial(c, ti, mono());
+        assert(punch_port_get(c, "xrwgxserver") == 0);
+        assert(t->local_port == 0);
+
+        op_close(blocker);
+        close_tunnel(c, ti, NULL);
+        op_close(tcp_lst);
+        c->listener[OP_FAM_V4] = -1;
+        op_buffer_clear(&c->ws_tx);
+        free(c);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -9668,5 +9729,6 @@ int main(void) {
     v2_0_171_port_samples_telemetry_and_dedup();
     v2_0_172_telemetry_modulo_wide_pba_and_singleton_multiseq();
     v2_0_175_multiblade_preserving_relay_recovery_and_offline_fast_close();
+    v2_0_176_no_nat_tcp_direct_port_and_eaddrnotavail_rotation();
     return 0;
 }

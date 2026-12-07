@@ -639,7 +639,7 @@ typedef struct {
     op_socket *array;
     unsigned array_count, array_slots, array_width;
     uint64_t array_until;
-    uint8_t array_syn_recv_ext;
+    uint8_t array_syn_recv_ext, fd_syn_recv_ext;
     /* Opener-side spray sockets kept in SYN_SENT. Closing them right after the SYN
      * left nothing to answer the peer's simultaneous-open SYN-ACK: the kernel sent an
      * RST and the peer saw its array socket connect and die in the same instant.
@@ -2653,6 +2653,7 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
         if (c->udp_easy_fail_streak < 16u)
             ++c->udp_easy_fail_streak;
     }
+    int was_state = t->state;
     t->state = T_FREE;
     for (int i = 0; i < NO; ++i)
         if (c->overlays[i].used && c->overlays[i].tunnel_index == index)
@@ -2715,8 +2716,14 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
     if (t->quic)
         opq_free(t->quic);
     probe_socket_close(t);
-    if (t->fd >= 0)
+    if (t->fd >= 0) {
+        if (t->transport == FASTP2P_TRANSPORT_TCP &&
+            (was_state == T_TCP_CONNECT || was_state == T_TCP_DIRECT_CONNECT)) {
+            struct linger lg = {1, 0};
+            (void)op_setsockopt(t->fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        }
         op_close(t->fd);
+    }
     if (!c->stopping && c->ws && c->public_port && c->listener[OP_FAM_V4] >= 0) {
         if (c->udp_listener[OP_FAM_V4] < 0)
             c->udp_listener[OP_FAM_V4] = socket_bound(1, NULL, c->public_port, BIND_PEER_LISTENER);
@@ -6963,6 +6970,8 @@ static void probe_complete(fastp2p_client *c, int index) {
                 int tcp_level = tcp_nat_level(c);
                 if (tcp_level == 2 || tcp_level == 3 || tcp_level == 4 || tcp_level == 7)
                     t->tcp_direct_port = 0;
+                else if (tcp_level == 6 && c->listener[OP_FAM_V4] >= 0 && c->public_port)
+                    t->tcp_direct_port = c->public_port;
                 else if (t->mapped_port)
                     /* Without UPnP the only port the peer can reach is the one the
                      * carrier NAT actually allocated: a CGNAT rewrites the source
@@ -8667,8 +8676,15 @@ static void tcp_punch_failed(fastp2p_client *c, int index, uint64_t now) {
                  t->listen_fd >= 0 ? "up" : "down");
         emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
     }
-    if (t->fd >= 0) op_close(t->fd);
+    if (t->fd >= 0) {
+        if (t->fd_syn_recv_ext) {
+            struct linger lg = {1, 0};
+            (void)op_setsockopt(t->fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        }
+        op_close(t->fd);
+    }
     t->fd = -1;
+    t->fd_syn_recv_ext = 0;
     if (t->punch_role == TCP_PUNCH_DIALER) {
         /* The peer owns the window: keep dialling its stable port for as long as
          * it listens, instead of spending the round guessing its mapping. */
@@ -9507,6 +9523,7 @@ static void tcp_punch_dial(fastp2p_client *c, int index, uint64_t now) {
         op_close(t->fd);
         t->fd = -1;
     }
+    t->fd_syn_recv_ext = 0;
     uint16_t dial_port = keep_lan_listener ? 0 : tcp_punch_dial_local_port(t);
     int dial_family = t->family >= 0 ? t->family : OP_FAM_V4;
     t->fd = socket_bound(0, tunnel_source_text(c, t, dial_family), dial_port, 1);
@@ -9540,6 +9557,11 @@ static void tcp_punch_dial(fastp2p_client *c, int index, uint64_t now) {
         snprintf(note, sizeof(note), "TCP punch dial to %s failed: %s", target,
                  saved ? strerror(saved) : "socket unavailable");
         emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
+        if (dial_port && (saved == EADDRNOTAVAIL || saved == EADDRINUSE)) {
+            punch_port_forget(c, t->peer);
+            t->local_port = 0;
+        }
+        errno = saved;
         tcp_punch_failed(c, index, now);
     }
 }
@@ -15691,9 +15713,17 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
          * closes must count as success. */
         int rv = t->fd >= 0 ? connect_ready(t->fd) : 0;
         if (rv == 0 && t->tcp_v2 && t->fd >= 0 && now >= t->tcp_attempt_deadline) {
-            errno = ETIMEDOUT;
-            tcp_punch_failed(c, ti, now);
-            if (!t->state) return;
+            int hs = tcp_socket_handshake_state(t->fd);
+            if (hs == 2) {
+                rv = 1;
+            } else if (hs == 1 && !t->fd_syn_recv_ext) {
+                t->fd_syn_recv_ext = 1;
+                t->tcp_attempt_deadline = now + 1200 * MS;
+            } else {
+                errno = ETIMEDOUT;
+                tcp_punch_failed(c, ti, now);
+                if (!t->state) return;
+            }
         }
         if (rv < 0) {
             if (t->tcp_v2) {
