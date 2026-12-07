@@ -44,6 +44,63 @@ static int decimal_token(const char *s, uint64_t *value) {
     *value = (uint64_t)v;
     return FASTP2P_OK;
 }
+static int parse_rule_transport_pref(json_object *entry, const char *transport, int fallback_tcp,
+                                     fastp2p_transport *out_transport, int *out_prefer_v4) {
+    int is_tcp = fallback_tcp;
+    int prefer_v4 = 0;
+    int explicit_fam = 0;
+    if (transport && *transport) {
+        if (!strcmp(transport, "quic")) {
+            is_tcp = 0;
+        } else if (!strcmp(transport, "quic-v6") || !strcmp(transport, "quic_v6")) {
+            is_tcp = 0;
+            prefer_v4 = 0;
+            explicit_fam = 1;
+        } else if (!strcmp(transport, "quic-v4") || !strcmp(transport, "quic_v4")) {
+            is_tcp = 0;
+            prefer_v4 = 1;
+            explicit_fam = 1;
+        } else if (!strcmp(transport, "tcp")) {
+            is_tcp = 1;
+        } else if (!strcmp(transport, "tcp-v6") || !strcmp(transport, "tcp_v6")) {
+            is_tcp = 1;
+            prefer_v4 = 0;
+            explicit_fam = 1;
+        } else if (!strcmp(transport, "tcp-v4") || !strcmp(transport, "tcp_v4")) {
+            is_tcp = 1;
+            prefer_v4 = 1;
+            explicit_fam = 1;
+        } else {
+            return FASTP2P_EINVAL;
+        }
+    }
+    const char *keys[2] = {"PreferFamily", "preferFamily"};
+    for (int i = 0; i < 2; ++i) {
+        json_object *pf_val = NULL;
+        if (entry && json_object_object_get_ex(entry, keys[i], &pf_val) && pf_val &&
+            !json_object_is_type(pf_val, json_type_null)) {
+            if (!json_object_is_type(pf_val, json_type_string))
+                return FASTP2P_EINVAL;
+            const char *pf = json_object_get_string(pf_val);
+            if ((size_t)json_object_get_string_len(pf_val) != strlen(pf))
+                return FASTP2P_EINVAL;
+            if (*pf) {
+                if (!strcmp(pf, "ipv4") || !strcmp(pf, "v4")) {
+                    if (!explicit_fam)
+                        prefer_v4 = 1;
+                } else if (!strcmp(pf, "ipv6") || !strcmp(pf, "v6")) {
+                    if (!explicit_fam)
+                        prefer_v4 = 0;
+                } else {
+                    return FASTP2P_EINVAL;
+                }
+            }
+        }
+    }
+    *out_transport = is_tcp ? FASTP2P_TRANSPORT_TCP : FASTP2P_TRANSPORT_QUIC;
+    *out_prefer_v4 = prefer_v4;
+    return FASTP2P_OK;
+}
 static int create_json(const char *text, const char *token_text, const char *ca,
                        fastp2p_event_fn callback, void *user, fastp2p_client **out, int validate) {
     if (!out)
@@ -179,8 +236,11 @@ static int create_json(const char *text, const char *token_text, const char *ca,
             continue;
         uint64_t local = op_integer(a, "SrcPort"), dst = op_integer(a, "DstPort");
         const char *transport = op_string(a, "UnderlayProtocol"), *bind_ip = op_string(a, "BindIP");
+        fastp2p_transport parsed_transport = FASTP2P_TRANSPORT_QUIC;
+        int prefer_v4 = 0;
         if (!local || local > 65535 || !dst || dst > 65535 ||
-            (*transport && strcmp(transport, "tcp") && strcmp(transport, "quic"))) {
+            parse_rule_transport_pref(a, transport, (op_integer(a, "PunchPriority") & 2) != 0,
+                                      &parsed_transport, &prefer_v4)) {
             rv = FASTP2P_EINVAL;
             break;
         }
@@ -192,12 +252,12 @@ static int create_json(const char *text, const char *token_text, const char *ca,
                           .destination_host = op_string(a, "DstHost"),
                           .destination_port = (uint16_t)dst,
                           .protocol = op_string(a, "Protocol"),
-                          .transport = (*transport ? !strcmp(transport, "tcp")
-                                                   : (op_integer(a, "PunchPriority") & 2) != 0)
-                                           ? FASTP2P_TRANSPORT_TCP
-                                           : FASTP2P_TRANSPORT_QUIC,
+                          .transport = parsed_transport,
                           .relay_node = op_string(a, "RelayNode")};
-        rv = fastp2p_client_add_forward(*out, &f, NULL);
+        uint64_t rule_id = 0;
+        rv = fastp2p_client_add_forward(*out, &f, &rule_id);
+        if (!rv && prefer_v4)
+            fp_client_set_rule_prefer_ipv4(*out, rule_id, 1);
     }
     json_object *proxies = op_get(root, "socks5");
     if (!rv && proxies && !json_object_is_type(proxies, json_type_array))
@@ -227,8 +287,10 @@ static int create_json(const char *text, const char *token_text, const char *ca,
             continue;
         const char *transport = op_string(p, "UnderlayProtocol"), *bind_ip = op_string(p, "BindIP");
         uint64_t port = op_integer(p, "SrcPort");
+        fastp2p_transport parsed_transport = FASTP2P_TRANSPORT_QUIC;
+        int prefer_v4 = 0;
         if (!port || port > 65535 ||
-            (*transport && strcmp(transport, "tcp") && strcmp(transport, "quic"))) {
+            parse_rule_transport_pref(p, transport, 0, &parsed_transport, &prefer_v4)) {
             rv = FASTP2P_EINVAL;
             break;
         }
@@ -245,8 +307,7 @@ static int create_json(const char *text, const char *token_text, const char *ca,
                              .bind_ip = *bind_ip ? bind_ip : NULL,
                              .local_port = (uint16_t)port,
                              .peer_node = op_string(p, "PeerNode"),
-                             .transport = !strcmp(transport, "tcp") ? FASTP2P_TRANSPORT_TCP
-                                                                    : FASTP2P_TRANSPORT_QUIC,
+                             .transport = parsed_transport,
                              .username = op_string(p, "Username"),
                              .password = password,
                              .relay_node = op_string(p,"RelayNode"),
@@ -255,7 +316,10 @@ static int create_json(const char *text, const char *token_text, const char *ca,
                               * back as "auto" on every reload and the client kept asking for
                               * a relay the operator had already refused. */
                              .no_relay = (op_flag(p,"NoRelay") || op_flag(p,"noRelay")) ? 1 : 0};
-        rv = fastp2p_client_add_socks5(*out, &proxy, NULL);
+        uint64_t rule_id = 0;
+        rv = fastp2p_client_add_socks5(*out, &proxy, &rule_id);
+        if (!rv && prefer_v4)
+            fp_client_set_rule_prefer_ipv4(*out, rule_id, 1);
     }
     json_object *sdwan;
     if (!rv && json_object_object_get_ex(root, "sdwan", &sdwan) && sdwan)

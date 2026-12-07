@@ -42,6 +42,7 @@ typedef struct {
     /* Transport for every rule this section creates: FASTP2P_TRANSPORT_QUIC (UDP punch
      * plus QUIC) unless the operator asks for TCP hole punching instead. */
     int transport;
+    int prefer_ipv4;
     /* Operator chose to forbid the relay for this overlay: the branches keep retrying
      * direct rounds instead of asking the gateway for a relay node. */
     int no_relay;

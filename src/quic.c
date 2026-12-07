@@ -430,6 +430,11 @@ opq *opq_dial_listener(op_socket fd, const struct sockaddr *peer, op_socklen pee
 opq *opq_accept_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len) {
     return create(fd, peer, peer_len, 1, 1, NULL, NULL);
 }
+int opq_is_initial(const uint8_t *packet, size_t length) {
+    ngtcp2_pkt_hd first;
+    return length >= 1200 && ngtcp2_pkt_decode_hd_long(&first, packet, length) >= 0 &&
+           first.version == NGTCP2_PROTO_VER_V1 && first.type == NGTCP2_PKT_INITIAL;
+}
 int opq_initial_tunnel_id(const uint8_t *packet, size_t length, uint8_t id[OPQ_DIRECT_ID_LEN]) {
     ngtcp2_pkt_hd first;
     if (length < 1200 || ngtcp2_pkt_decode_hd_long(&first, packet, length) < 0 ||

@@ -382,6 +382,8 @@ int op_addr_from_text(op_addr *out, const char *text, uint16_t port) {
     return -1;
 }
 int op_addr_text(const op_addr *a, char *out, size_t capacity) {
+    if (out && capacity > 0)
+        out[0] = 0;
     if (!a || !out || capacity < 5)
         return -1;
     if (a->u.sa.sa_family == AF_INET && a->len >= (op_socklen)sizeof(a->u.in))

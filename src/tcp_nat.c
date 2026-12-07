@@ -415,6 +415,11 @@ void fp_tcp_nat_close(fp_tcp_nat *s) {
 static void family_begin(fp_tcp_family *k, const op_addr *gateway, int index,
                          const fp_stun_server *servers, unsigned count, int have_worker) {
     k->samples = k->destinations = 0;
+    k->collected = 0;
+    k->addr_only_dep = 0;
+    k->source_port = 0;
+    memset(k->local_ports, 0, sizeof(k->local_ports));
+    memset(k->mapped, 0, sizeof(k->mapped));
     k->next_cycle = 0;
     k->type = FP_NAT_UNKNOWN;
     k->prepared = 0;
@@ -950,41 +955,49 @@ fp_tcp_family *fp_tcp_punch_sample_start(const fp_tcp_family *catalog, const op_
 int fp_tcp_punch_sample_step(fp_tcp_family *sample, uint64_t now, unsigned *mapping, uint16_t *port) {
     if (!family_step(sample, OP_FAM_V4, now))
         return 0;
-    if (sample->destinations < 3)
+    if (sample->samples < 2 || sample->destinations < 2)
         return 1;
-    int step = (int)op_addr_port(&sample->mapped[1]) - op_addr_port(&sample->mapped[0]);
-    int strict_ok = (step >= -1 && step <= 1);
-    for (unsigned i = 1; strict_ok && i < sample->samples; ++i) {
-        if (!op_addr_equal(&sample->mapped[i], &sample->mapped[0]) ||
-            (int)op_addr_port(&sample->mapped[i]) - op_addr_port(&sample->mapped[i - 1]) != step)
-            strict_ok = 0;
+    if (sample->destinations >= 3) {
+        int step = (int)op_addr_port(&sample->mapped[1]) - op_addr_port(&sample->mapped[0]);
+        int strict_ok = (step >= -1 && step <= 1);
+        for (unsigned i = 1; strict_ok && i < sample->samples; ++i) {
+            if (!op_addr_equal(&sample->mapped[i], &sample->mapped[0]) ||
+                (int)op_addr_port(&sample->mapped[i]) - op_addr_port(&sample->mapped[i - 1]) != step)
+                strict_ok = 0;
+        }
+        if (strict_ok) {
+            *mapping = step == 0 ? FP_TCP_MAP_STABLE : step > 0 ? FP_TCP_MAP_INCREMENT : FP_TCP_MAP_DECREMENT;
+            *port = op_addr_port(&sample->mapped[sample->samples - 1]);
+            return 1;
+        }
     }
-    if (strict_ok) {
-        *mapping = step == 0 ? FP_TCP_MAP_STABLE : step > 0 ? FP_TCP_MAP_INCREMENT : FP_TCP_MAP_DECREMENT;
-        *port = op_addr_port(&sample->mapped[sample->samples - 1]);
-        return 1;
-    }
-    /* Quasi-cone carrier NAT (e.g. mobile 5G preserving ~73% of ports with
-     * occasional 5-tuple collisions): when >= 2/3 of samples map to the exact
-     * same external (IP, port), treat as STABLE. */
-    if (sample->samples >= 3) {
-        unsigned best = 0;
+    /* In-round Majority Vote (Mode) across all returned ports (covering quasi-cone
+     * carrier NATs, multi-WAN port-preserving NATs, and single-point TIME_WAIT
+     * collisions on the gateway probe). Equal vote counts prefer port == local_port. */
+    {
+        unsigned best = 0, valid = 0;
         uint16_t best_port = 0;
         unsigned limit = sample->samples < FP_TCP_PROBE_MAX ? sample->samples : FP_TCP_PROBE_MAX;
         for (unsigned i = 0; i < limit; ++i) {
             uint16_t pi = op_addr_port(&sample->mapped[i]);
-            if (!pi) continue;
+            if (!sample->mapped[i].len || !pi)
+                continue;
+            ++valid;
             unsigned cnt = 0;
             for (unsigned j = 0; j < limit; ++j)
-                if (op_addr_port(&sample->mapped[j]) == pi &&
-                    op_addr_equal(&sample->mapped[j], &sample->mapped[i]))
+                if (sample->mapped[j].len && op_addr_port(&sample->mapped[j]) == pi)
                     ++cnt;
-            if (cnt > best) {
+            if (cnt > best ||
+                (cnt == best && sample->source_port && pi == sample->source_port &&
+                 best_port != sample->source_port)) {
                 best = cnt;
                 best_port = pi;
             }
         }
-        if (best >= 2 && best * 3u >= limit * 2u && best_port) {
+        if (best_port &&
+            ((valid >= 3 && best >= 2 && best * 3u >= valid * 2u) ||
+             (valid >= 2 && sample->source_port && best_port == sample->source_port &&
+              best * 2u >= valid))) {
             *mapping = FP_TCP_MAP_STABLE;
             *port = best_port;
         }

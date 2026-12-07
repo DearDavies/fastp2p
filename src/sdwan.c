@@ -146,12 +146,46 @@ int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_l
         }
     }
     state->transport = FASTP2P_TRANSPORT_QUIC;
+    state->prefer_ipv4 = 0;
+    int explicit_family = 0;
     if (json_object_object_get_ex(config, "Transport", &value)) {
         const char *transport = string_value(value);
-        if (!transport ||
-            (strcmp(transport, "quic") && strcmp(transport, "udp") && strcmp(transport, "tcp")))
+        if (!transport)
             return sdwan_reject(why, why_len, "sdwan Transport must be quic, udp or tcp");
-        state->transport = strcmp(transport, "tcp") ? FASTP2P_TRANSPORT_QUIC : FASTP2P_TRANSPORT_TCP;
+        if (!strcmp(transport, "quic") || !strcmp(transport, "udp")) {
+            state->transport = FASTP2P_TRANSPORT_QUIC;
+        } else if (!strcmp(transport, "quic-v6") || !strcmp(transport, "quic_v6") ||
+                   !strcmp(transport, "udp-v6") || !strcmp(transport, "udp_v6")) {
+            state->transport = FASTP2P_TRANSPORT_QUIC;
+            state->prefer_ipv4 = 0;
+            explicit_family = 1;
+        } else if (!strcmp(transport, "quic-v4") || !strcmp(transport, "quic_v4") ||
+                   !strcmp(transport, "udp-v4") || !strcmp(transport, "udp_v4")) {
+            state->transport = FASTP2P_TRANSPORT_QUIC;
+            state->prefer_ipv4 = 1;
+            explicit_family = 1;
+        } else if (!strcmp(transport, "tcp")) {
+            state->transport = FASTP2P_TRANSPORT_TCP;
+        } else if (!strcmp(transport, "tcp-v6") || !strcmp(transport, "tcp_v6")) {
+            state->transport = FASTP2P_TRANSPORT_TCP;
+            state->prefer_ipv4 = 0;
+            explicit_family = 1;
+        } else if (!strcmp(transport, "tcp-v4") || !strcmp(transport, "tcp_v4")) {
+            state->transport = FASTP2P_TRANSPORT_TCP;
+            state->prefer_ipv4 = 1;
+            explicit_family = 1;
+        } else {
+            return sdwan_reject(why, why_len, "sdwan Transport must be quic, udp or tcp");
+        }
+    }
+    if (json_object_object_get_ex(config, "PreferFamily", &value) && value &&
+        !json_object_is_type(value, json_type_null)) {
+        const char *pref = string_value(value);
+        if (!pref || (*pref && strcmp(pref, "ipv4") && strcmp(pref, "v4") &&
+                      strcmp(pref, "ipv6") && strcmp(pref, "v6")))
+            return sdwan_reject(why, why_len, "sdwan PreferFamily must be ipv4 or ipv6");
+        if (*pref && !explicit_family)
+            state->prefer_ipv4 = (!strcmp(pref, "ipv4") || !strcmp(pref, "v4")) ? 1 : 0;
     }
     if (json_object_object_get_ex(config, "Relay", &value)) {
         const char *relay = string_value(value);
