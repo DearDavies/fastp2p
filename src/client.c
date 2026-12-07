@@ -9557,7 +9557,7 @@ static void tcp_punch_dial(fastp2p_client *c, int index, uint64_t now) {
         snprintf(note, sizeof(note), "TCP punch dial to %s failed: %s", target,
                  saved ? strerror(saved) : "socket unavailable");
         emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
-        if (dial_port && (saved == EADDRNOTAVAIL || saved == EADDRINUSE)) {
+        if (dial_port && (saved == EADDRNOTAVAIL || saved == EADDRINUSE || saved == EACCES)) {
             punch_port_forget(c, t->peer);
             t->local_port = 0;
         }

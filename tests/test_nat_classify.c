@@ -9409,8 +9409,8 @@ static void v2_0_176_no_nat_tcp_direct_port_and_eaddrnotavail_rotation(void) {
         probe_complete(c, ti);
         assert(t->tcp_direct_port == 6559);
 
-        /* 2. EADDRINUSE / EADDRNOTAVAIL on pinned dial_port must forget punch_ports and rotate local_port. */
-        op_socket blocker = socket_bound(0, "127.0.0.1", 0, BIND_DEFAULT);
+        /* 2. EADDRINUSE / EADDRNOTAVAIL / EACCES on pinned dial_port must forget punch_ports and rotate local_port. */
+        op_socket blocker = socket_bound(0, "127.0.0.1", 0, BIND_PEER_LISTENER);
         assert(blocker >= 0 && op_listen(blocker, 4) == 0);
         uint16_t busy_port = socket_port(blocker);
         assert(busy_port > 0);
