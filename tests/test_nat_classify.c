@@ -9433,6 +9433,253 @@ static void v2_0_176_no_nat_tcp_direct_port_and_eaddrnotavail_rotation(void) {
     }
 }
 
+static void v2_0_177_dual_stack_wss_offline_backoff_and_monotone_multiseq_pba(void) {
+    /* 1. Dual-stack WSS: when IPv6 TCP accepts and resets TLS (curl 35), client must
+     *    immediately pin single-family IPv4 (CURL_IPRESOLVE_V4) in 50 ms without burning
+     *    reconnect_attempt, and dial 127.0.0.1 instead of looping on [::1]. */
+    {
+        op_socket v6_lst = socket_bound(0, "::1", 0, 1);
+        if (v6_lst >= 0 && op_listen(v6_lst, 4) == 0) {
+            uint16_t port = socket_port(v6_lst);
+            op_socket v4_lst = port ? socket_bound(0, "127.0.0.1", port, 1) : -1;
+            if (v4_lst >= 0 && op_listen(v4_lst, 4) == 0) {
+                fastp2p_client *c = calloc(1, sizeof(*c));
+                assert(c);
+                probe_fds_closed(c);
+                c->multi = curl_multi_init();
+                assert(c->multi);
+                c->running = 1;
+                strcpy(c->node, "OnePlus_Ace6");
+                c->node_id = op_node_id(c->node);
+                c->token = 12345;
+                strcpy(c->host, "nonexistent.fastp2p.invalid");
+                c->tls_host = "fastp2p.top";
+                c->port = port;
+                c->gateway_families = FAM_BOTH;
+                c->families_wanted = FAM_BOTH;
+                strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+                strcpy(c->local_ip[OP_FAM_V6], "::1");
+                assert(!op_addr_from_text(&c->gateway_addr[OP_FAM_V4], "127.0.0.1", port));
+                assert(!op_addr_from_text(&c->gateway_addr[OP_FAM_V6], "::1", port));
+
+                connect_gateway(c);
+                assert(c->ws != NULL && c->gateway_dual == 1 && c->gateway_family_mode == 0);
+                uint64_t deadline = mono() + 3 * NS;
+                int v6_rst_sent = 0;
+                while (c->ws && mono() < deadline) {
+                    service_gateway(c);
+                    op_socket acc6 = op_accept(v6_lst, NULL, NULL);
+                    if (acc6 >= 0) {
+                        struct linger lg = {1, 0};
+                        setsockopt(acc6, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof(lg));
+                        op_close(acc6);
+                        v6_rst_sent = 1;
+                    }
+                    op_socket acc4 = op_accept(v4_lst, NULL, NULL);
+                    if (acc4 >= 0) {
+                        struct linger lg = {1, 0};
+                        setsockopt(acc4, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof(lg));
+                        op_close(acc4);
+                    }
+                }
+                assert(c->ws == NULL);
+                if (v6_rst_sent) {
+                    assert(c->gateway_family_mode == 1);
+                    assert(c->reconnect_attempt == 0);
+                    assert(c->reconnect_at <= mono() + 200 * MS);
+
+                    /* Second attempt MUST dial 127.0.0.1 exclusively (zero IPv6 SYN). */
+                    connect_gateway(c);
+                    assert(c->ws != NULL);
+                    int v4_hit = 0, v6_hit = 0;
+                    deadline = mono() + 3 * NS;
+                    while (c->ws && mono() < deadline) {
+                        service_gateway(c);
+                        op_socket acc6 = op_accept(v6_lst, NULL, NULL);
+                        if (acc6 >= 0) {
+                            v6_hit = 1;
+                            op_close(acc6);
+                        }
+                        op_socket acc4 = op_accept(v4_lst, NULL, NULL);
+                        if (acc4 >= 0) {
+                            v4_hit = 1;
+                            struct linger lg = {1, 0};
+                            setsockopt(acc4, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof(lg));
+                            op_close(acc4);
+                        }
+                    }
+                    assert(v4_hit == 1 && v6_hit == 0);
+                    /* Since forced IPv4 also failed before login_ok, next mode rotates to 2 (IPv6). */
+                    assert(c->gateway_family_mode == 2);
+                }
+                close_gateway(c);
+                curl_multi_cleanup(c->multi);
+                op_buffer_clear(&c->ws_tx);
+                op_buffer_clear(&c->ws_rx);
+                free(c);
+            }
+            if (v4_lst >= 0)
+                op_close(v4_lst);
+        }
+        if (v6_lst >= 0)
+            op_close(v6_lst);
+    }
+
+    /* 2. "peer offline" must NOT burn QUIC attempts, flip IPv6->IPv4, or trigger SD-WAN TCP fallback;
+     *    and FP_NAT_DEPENDENT must keep all 3 pre-relay QUIC rounds while allowing post-exhaustion TCP bonus. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        probe_fds_closed(c);
+        c->running = 1;
+        c->state = FASTP2P_ONLINE;
+        c->login_ok = c->report_ok = 1;
+        c->ws = (CURL *)c;
+        c->ws_connected = 1;
+        c->families_wanted = c->gateway_families = FAM_BOTH;
+        strcpy(c->local_ip[OP_FAM_V4], "127.0.0.1");
+        strcpy(c->ip[OP_FAM_V4], "111.33.208.69");
+        assert(!op_addr_from_text(&c->gateway_addr[OP_FAM_V4], "127.0.0.1", 27183));
+        c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_STABLE;
+
+        app *a = &c->apps[0];
+        a->used = 1;
+        a->local = 1;
+        a->sdwan = 1;
+        a->no_relay = 1;
+        a->peer_lookup_state = 2;
+        a->fd = -1;
+        a->tunnel_index = -1;
+        a->transport = FASTP2P_TRANSPORT_QUIC;
+        strcpy(a->peer, "OnePlus_Ace6");
+
+        for (int round = 0; round < 5; ++round) {
+            a->punch_since = mono() - 30 * NS;
+            int ti = app_tunnel(c, a, a->peer, FASTP2P_TRANSPORT_QUIC);
+            assert(ti >= 0);
+            a->tunnel_index = ti;
+            ++a->attempts;
+            c->tunnels[ti].state = T_REPLY;
+            c->tunnels[ti].attempted_ipv6 = 1;
+            const char *offline_err = "{\"error\":1,\"detail\":\"peer offline\",\"peer\":\"OnePlus_Ace6\"}";
+            control_message(c, 3, 0, (const uint8_t *)offline_err, strlen(offline_err));
+            assert(c->tunnels[ti].state == T_FREE);
+            assert(a->attempts == 0);
+            assert(a->sdwan_tcp_fallback == 0);
+            assert(a->punch_since == 0);
+            assert(a->ipv4_retry == 0);
+            assert(a->fail_rounds == (unsigned)(round + 1));
+        }
+
+        /* FP_NAT_DEPENDENT keeps 3rd pre-relay round as QUIC (attempts == 2, sdwan_tcp_fallback == 0),
+         * and only tries TCP on the additive post-3-QUIC-rounds bonus slot (sdwan_tcp_fallback == 1). */
+        c->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        a->attempts = 2;
+        a->sdwan_tcp_fallback = 0;
+        a->retry = 0;
+        tick_apps(c, mono());
+        int active_ti = -1;
+        for (int k = 0; k < NT; ++k)
+            if (c->tunnels[k].state != T_FREE)
+                active_ti = k;
+        assert(active_ti >= 0);
+        assert(c->tunnels[active_ti].transport == FASTP2P_TRANSPORT_QUIC);
+        close_tunnel(c, active_ti, NULL);
+
+        a->attempts = 0;
+        a->sdwan_tcp_fallback = 1;
+        a->retry = 0;
+        tick_apps(c, mono());
+        active_ti = -1;
+        for (int k = 0; k < NT; ++k)
+            if (c->tunnels[k].state != T_FREE)
+                active_ti = k;
+        assert(active_ti >= 0);
+        assert(c->tunnels[active_ti].transport == FASTP2P_TRANSPORT_TCP);
+        close_tunnel(c, active_ti, NULL);
+
+        op_buffer_clear(&c->ws_tx);
+        free(c);
+    }
+
+    /* 3. Beijing Unicom Multi-PBA (125.35.210.237: 64-port blocks [4800..4863] & [16448..16511])
+     *    under udp_multi_pool_seq=1 must publish udpMultiPba AND expand birthday spray as a
+     *    100% strict monotone superset (S_old subset-of S_new, 0 ports lost). */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        probe_fds_closed(c);
+        c->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        c->udp_multi_pool_seq = 1;
+        strcpy(c->ip[OP_FAM_V4], "125.35.210.237");
+        assert(!op_addr_from_text(&c->nat[OP_FAM_V4].observed, "125.35.210.237", 16475));
+        c->nat[OP_FAM_V4].port = 16475;
+        c->nat[OP_FAM_V4].second = 16477;
+        c->nat[OP_FAM_V4].port2 = 4802;
+
+        static const uint16_t u_ports[14] = {
+            16469, 16470, 16471, 16472, 16476, 16478, 16480,
+            16481, 16483, 16484, 4800, 4801, 4807, 4812
+        };
+        c->udp_pool_witness_count = 14u;
+        for (unsigned i = 0; i < 14u; ++i)
+            assert(!op_addr_from_text(&c->udp_pool_witness_mapped[i], "125.35.210.237", u_ports[i]));
+
+        static const uint16_t t_ports[6] = {16456, 16458, 16460, 16464, 4858, 4861};
+        fp_tcp_family *tk = &c->tcp_nat.family[OP_FAM_V4];
+        tk->type = FP_NAT_DEPENDENT;
+        tk->samples = 6u;
+        for (unsigned i = 0; i < 6u; ++i)
+            assert(!op_addr_from_text(&tk->mapped[i], "125.35.210.237", t_ports[i]));
+
+        int ti = new_tunnel(c, "DESKTOP-MACO-L", 9177u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(ti >= 0);
+        tunnel *t = &c->tunnels[ti];
+        strcpy(t->mapped_ip, "125.35.210.237");
+        t->mapped_port = 16505;
+        uint16_t lo[4] = {0}, hi[4] = {0};
+        assert(detect_udp_multi_pba_blocks(c, t, lo, hi) == 2u);
+        assert(lo[0] == 4800u && hi[0] == 4863u);
+        assert(lo[1] == 16448u && hi[1] == 16511u);
+
+        json_object *j = json_object_new_object();
+        assert(announce_sym_window(c, t, j, OP_FAM_V4) == 2);
+        assert(json_object_object_get(j, "udpMultiPba") != NULL);
+
+        /* Verify strict monotone superset on peer's birthday spray: S_old subset-of S_new. */
+        tunnel peer_old = {0}, peer_new = {0};
+        peer_old.punch_seed = peer_new.punch_seed = 0x51a729c3u;
+        peer_old.initiator = peer_new.initiator = 0;
+        peer_old.punch_round = peer_new.punch_round = 0;
+        learn_sym_window_client(NULL, &peer_new, j);
+        assert(peer_new.peer_udp_multi_pba_count == 2u);
+
+        uint8_t seen_new[65536];
+        memset(seen_new, 0, sizeof(seen_new));
+        unsigned old_total = UDP_BIRTHDAY_SPRAY_ROUNDS * UDP_BIRTHDAY_SLOTS_PER_PASS;
+        unsigned new_total = (UDP_BIRTHDAY_SPRAY_ROUNDS + 1u) * UDP_BIRTHDAY_SLOTS_PER_PASS;
+        for (unsigned idx = 0; idx < new_total; ++idx) {
+            uint16_t p = udp_birthday_port(&peer_new, idx);
+            seen_new[p] = 1;
+        }
+        /* Every single port of both 64-port PBA blocks [4800..4863] and [16448..16511] is covered. */
+        for (uint16_t p = 4800u; p <= 4863u; ++p)
+            assert(seen_new[p] == 1);
+        for (uint16_t p = 16448u; p <= 16511u; ++p)
+            assert(seen_new[p] == 1);
+        /* Every single port sprayed without udpMultiPba (S_old) is STILL sprayed (0 loss). */
+        for (unsigned idx = 0; idx < old_total; ++idx) {
+            uint16_t p_old = udp_birthday_port(&peer_old, idx);
+            assert(seen_new[p_old] == 1);
+        }
+
+        json_object_put(j);
+        close_tunnel(c, ti, NULL);
+        op_buffer_clear(&c->ws_tx);
+        free(c);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -9730,5 +9977,6 @@ int main(void) {
     v2_0_172_telemetry_modulo_wide_pba_and_singleton_multiseq();
     v2_0_175_multiblade_preserving_relay_recovery_and_offline_fast_close();
     v2_0_176_no_nat_tcp_direct_port_and_eaddrnotavail_rotation();
+    v2_0_177_dual_stack_wss_offline_backoff_and_monotone_multiseq_pba();
     return 0;
 }
