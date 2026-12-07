@@ -9299,6 +9299,79 @@ static void v2_0_172_telemetry_modulo_wide_pba_and_singleton_multiseq(void) {
     }
 }
 
+static void v2_0_175_multiblade_preserving_relay_recovery_and_offline_fast_close(void) {
+    /* 1. Port-preserving dual-WAN blade pool must keep rate == 0 across socket rotations. */
+    {
+        tcp_blade blades[TCP_POOL_ADDR_MAX];
+        unsigned bcount = 0;
+        memset(blades, 0, sizeof(blades));
+        op_addr r1[2], r2[2];
+        assert(!op_addr_from_text(&r1[0], "222.88.236.140", 56951));
+        assert(!op_addr_from_text(&r1[1], "218.29.41.53", 56951));
+        tcp_blades_update_ex(blades, &bcount, r1, 2, 56951, 100 * NS);
+        assert(bcount == 2 && blades[0].rate == 0 && blades[1].rate == 0);
+
+        assert(!op_addr_from_text(&r2[0], "222.88.236.140", 59572));
+        assert(!op_addr_from_text(&r2[1], "218.29.41.53", 59572));
+        tcp_blades_update_ex(blades, &bcount, r2, 2, 59572, 110 * NS);
+        assert(bcount == 2);
+        assert(blades[0].port == 59572 && blades[0].rate == 0);
+        assert(blades[1].port == 59572 && blades[1].rate == 0);
+    }
+
+    /* 2. Empty relay offer ("no relay node available") must reset direct attempts & set cooldown. */
+    {
+        fastp2p_client *c = calloc(1, sizeof(*c));
+        assert(c);
+        for (int i = 0; i < NT; ++i)
+            c->tunnels[i].fd = c->tunnels[i].listen_fd = c->tunnels[i].alternate_fd =
+                c->tunnels[i].cgn_sidecar_fd = c->tunnels[i].cgn_udp_sidecar_fd = -1;
+        app *a = &c->apps[0];
+        a->used = 1;
+        a->local = 1;
+        a->sdwan = 1;
+        a->fd = -1;
+        a->tunnel_index = -1;
+        a->transport = FASTP2P_TRANSPORT_QUIC;
+        strcpy(a->peer, "DESKTOP-OSH7143");
+        a->attempts = PUBLIC_PUNCH_ROUNDS;
+        a->relay_requested = 1;
+
+        const char *empty_relay = "{\"relay\":\"\"}";
+        control_message(c, 5, 1, (const uint8_t *)empty_relay, strlen(empty_relay));
+        assert(a->relay_requested == 0);
+        assert(a->attempts == 0);
+        assert(a->sdwan_tcp_fallback == 1);
+        assert(a->relay_empty_streak == 1);
+        assert(a->relay_cooldown_until > mono());
+
+        /* 3. "peer offline" 3/0 frame must immediately close a hanging T_REPLY initiator tunnel. */
+        int ti = new_tunnel(c, "offline-peer", 777, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(ti >= 0);
+        c->tunnels[ti].state = T_REPLY;
+        c->tunnels[ti].deadline = mono() + 12 * NS;
+        const char *offline_err = "{\"error\":1,\"detail\":\"peer offline\",\"peer\":\"offline-peer\"}";
+        control_message(c, 3, 0, (const uint8_t *)offline_err, strlen(offline_err));
+        assert(c->tunnels[ti].state == T_FREE);
+
+        /* 4. Cross-WAN identical optical-modem LAN IP (192.168.1.30) & IPv6-login STUN IPv4 must NOT match LAN punch. */
+        snprintf(c->ip[OP_FAM_V4], OP_ADDR_TEXT, "120.231.108.104");
+        snprintf(c->local_ip[OP_FAM_V4], OP_ADDR_TEXT, "192.168.1.30");
+        snprintf(a->peer_lan, OP_ADDR_TEXT, "192.168.1.30");
+        op_addr remote_pub;
+        assert(!op_addr_from_text(&remote_pub, "120.228.160.26", 0));
+        a->peer_observed_ipv4 = observed_ipv4(&remote_pub);
+        assert(lan_punch_possible(c, a) == LAN_NONE);
+
+        c->ip[OP_FAM_V4][0] = '\0';
+        assert(!op_addr_from_text(&c->nat[OP_FAM_V4].observed, "221.234.183.149", 40000));
+        snprintf(a->peer_lan, OP_ADDR_TEXT, "192.168.1.3");
+        assert(lan_punch_possible(c, a) == LAN_NONE);
+
+        free(c);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -9343,7 +9416,9 @@ int main(void) {
      * needs a second *address* to answer and the TCP mapping test cannot classify a
      * destination-dependent mapping from the gateway's single probe address. */
     {
-        fastp2p_client probes = {0};
+        fastp2p_client *probes_ptr = calloc(1, sizeof(*probes_ptr));
+        assert(probes_ptr);
+        #define probes (*probes_ptr)
         assert(fp_client_tcp_nat_config(&probes, NULL) == FASTP2P_OK);
         /* The built-in witnesses have to be spread over several networks: one outside
          * address cannot show the set a carrier allocates from, and the pool a
@@ -9394,6 +9469,8 @@ int main(void) {
             assert(fp_client_stun_config(&probes, many) == FASTP2P_EINVAL);
             json_object_put(many);
         }
+        #undef probes
+        free(probes_ptr);
     }
     /* Dense start: the first half second decides a cone-to-cone punch. */
     assert(punch_interval(0) == 50 * MS);
@@ -9405,7 +9482,9 @@ int main(void) {
     /* NAT1..NAT4 come from the mapping result plus the public STUN verdict.
      * A symmetric mapping is NAT4 whatever STUN would say, and a cone mapping is
      * only NAT1 when a *different address* actually answered. */
-    fastp2p_client levels = {0};
+    fastp2p_client *levels_ptr = calloc(1, sizeof(*levels_ptr));
+    assert(levels_ptr);
+    #define levels (*levels_ptr)
     levels.nat[OP_FAM_V4].type = NAT_UNKNOWN;
     assert(nat_level(&levels) == 0);
     levels.nat[OP_FAM_V4].type = NAT_CONE;
@@ -9447,6 +9526,8 @@ int main(void) {
     nat_filter_record(&levels.udp_filter, 0, mono());
     nat_filter_record(&levels.tcp_filter, 0, mono());
     assert(nat_level(&levels) == 5 && tcp_nat_level(&levels) == 0);
+    #undef levels
+    free(levels_ptr);
 
     assert(nat_classify(40000, 40000, 0) == NAT_CONE);    assert(nat_classify(40000, 40001, 0) == NAT_HARD_SYM);
     assert(nat_classify(40000, 40001, 40000) == NAT_CONE);
@@ -9586,5 +9667,6 @@ int main(void) {
     v2_0_170_onesided_pcp_reverse_sidecar_and_candidate_cleanup();
     v2_0_171_port_samples_telemetry_and_dedup();
     v2_0_172_telemetry_modulo_wide_pba_and_singleton_multiseq();
+    v2_0_175_multiblade_preserving_relay_recovery_and_offline_fast_close();
     return 0;
 }

@@ -76,66 +76,54 @@ int fp_firewall_commands(const char *backend, unsigned port, int udp, const char
     if (!out || !length)
         return -1;
     out[0] = 0;
+#if !defined(_WIN32)
     char line[256];
+#endif
 #if !defined(__linux__) || defined(__ANDROID__)
     /* Only the Linux netfilter rendering has two front ends. */
     (void)backend;
 #endif
 #if defined(_WIN32)
-    /* One idempotent pass: remove only our own leftovers, then create what is missing.
-     * A restart that changes nothing must not touch the policy at all - a delete-and-add
-     * cycle on every start churns the rule store and wakes products that watch the
-     * firewall, which then re-ask their own whitelist questions because they saw a change
-     * they cannot attribute. */
+    /* One idempotent PowerShell invocation (instead of 3 serial powershell.exe cold starts):
+     * remove only our own leftovers, then create any missing port, program, or TUN rule. */
     {
         char udp_want[48] = "";
         if (udp)
             snprintf(udp_want, sizeof(udp_want), ",'FastP2P UDP %u'", port);
         const char *protocols = udp ? "'TCP','UDP'" : "'TCP'";
-        char script[1024];
-        snprintf(script, sizeof(script),
-                 "powershell.exe -NoProfile -NonInteractive -Command \""
-                 "$want=@('FastP2P TCP %u'%s,'FastP2P program'); "
-                 "Get-NetFirewallRule -DisplayName 'FastP2P *' -ErrorAction SilentlyContinue | "
-                 "Where-Object { $want -notcontains $_.DisplayName -and "
-                 "$_.DisplayName -notlike 'FastP2P overlay*' } | "
-                 "Remove-NetFirewallRule -ErrorAction SilentlyContinue; "
-                 "foreach ($p in @(%s)) { $n='FastP2P ' + $p + ' %u'; "
-                 "if (-not (Get-NetFirewallRule -DisplayName $n -ErrorAction SilentlyContinue)) { "
-                 "New-NetFirewallRule -DisplayName $n -Direction Inbound -Protocol $p "
-                 "-LocalPort %u -Action Allow -Profile Any | Out-Null } }\" || exit /b 1",
-                 port, udp_want, protocols, port, port);
-        if (append(out, length, script))
-            return -1;
-    }
-    {
-        /* The punch dials and listens on ephemeral ports, so a rule that only names the
-         * service port blocks every hole-punch packet that arrives. Allow the program
-         * itself: the ports are chosen by the OS and cannot be known here. */
-        char exe[512];
+        char exe[512] = "";
+        char prog_part[1024] = "";
         if (current_executable(exe, sizeof(exe)) == 0 && exe[0]) {
-            char script[1400];
-            snprintf(script, sizeof(script),
-                     "powershell.exe -NoProfile -NonInteractive -Command \""
-                     "if (-not (Get-NetFirewallRule -DisplayName 'FastP2P program' "
-                     "-ErrorAction SilentlyContinue)) { New-NetFirewallRule "
-                     "-DisplayName 'FastP2P program' -Direction Inbound "
-                     "-Program '%s' -Action Allow -Profile Any | Out-Null }\" || exit /b 1",
+            snprintf(prog_part, sizeof(prog_part),
+                     "if (-not ($existing -contains 'FastP2P program')) { "
+                     "New-NetFirewallRule -DisplayName 'FastP2P program' -Direction Inbound "
+                     "-Program '%s' -Action Allow -Profile Any | Out-Null }; ",
                      exe);
-            if (append(out, length, script))
-                return -1;
         }
-    }
-    if (tun && *tun) {
-        char script[512];
-        snprintf(script, sizeof(script),
-                 "powershell.exe -NoProfile -NonInteractive -Command \""
-                 "if (-not (Get-NetFirewallRule -DisplayName 'FastP2P overlay (%s)' "
-                 "-ErrorAction SilentlyContinue)) { New-NetFirewallRule "
-                 "-DisplayName 'FastP2P overlay (%s)' -Direction Inbound "
-                 "-InterfaceAlias '%s' -Action Allow -Profile Any | Out-Null }\" || exit /b 1",
-                 tun, tun, tun);
-        if (append(out, length, script))
+        char tun_part[512] = "";
+        if (tun && *tun) {
+            snprintf(tun_part, sizeof(tun_part),
+                     "if (-not ($existing -contains 'FastP2P overlay (%s)')) { "
+                     "New-NetFirewallRule -DisplayName 'FastP2P overlay (%s)' -Direction Inbound "
+                     "-InterfaceAlias '%s' -Action Allow -Profile Any | Out-Null }; ",
+                     tun, tun, tun);
+        }
+        char script[2560];
+        int n = snprintf(script, sizeof(script),
+                         "powershell.exe -NoProfile -NonInteractive -Command \""
+                         "$want=@('FastP2P TCP %u'%s,'FastP2P program'); "
+                         "$rules=@(Get-NetFirewallRule -DisplayName 'FastP2P *' -ErrorAction SilentlyContinue); "
+                         "$rules | Where-Object { $want -notcontains $_.DisplayName -and "
+                         "$_.DisplayName -notlike 'FastP2P overlay*' } | "
+                         "Remove-NetFirewallRule -ErrorAction SilentlyContinue; "
+                         "$existing=@($rules | ForEach-Object { $_.DisplayName }); "
+                         "foreach ($p in @(%s)) { $n='FastP2P ' + $p + ' %u'; "
+                         "if (-not ($existing -contains $n)) { "
+                         "New-NetFirewallRule -DisplayName $n -Direction Inbound -Protocol $p "
+                         "-LocalPort %u -Action Allow -Profile Any | Out-Null } }; "
+                         "%s%s\" || exit /b 1",
+                         port, udp_want, protocols, port, port, prog_part, tun_part);
+        if (n < 0 || (size_t)n >= sizeof(script) || append(out, length, script))
             return -1;
     }
 #elif defined(__APPLE__)
@@ -314,6 +302,77 @@ static int run_command_blob(const char *commands) {
     _wremove(path);
     return status;
 }
+
+/* Sub-millisecond read-only check against Windows Defender Firewall's rule store so restarts
+ * and hot-upgrades skip spawning powershell.exe + NetSecurity (~35 s) when rules already match. */
+static int win_firewall_rules_satisfied(unsigned port, int udp, const char *tun) {
+    HKEY key = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules",
+                      0, KEY_READ, &key) != ERROR_SUCCESS)
+        return 0;
+    char exe[512] = "";
+    int want_prog = (current_executable(exe, sizeof(exe)) == 0 && exe[0]);
+    char tcp_tag[80], udp_tag[80], port_tag[48], tun_tag[128], app_tag[600];
+    snprintf(tcp_tag, sizeof(tcp_tag), "|Name=FastP2P TCP %u|", port);
+    snprintf(udp_tag, sizeof(udp_tag), "|Name=FastP2P UDP %u|", port);
+    snprintf(port_tag, sizeof(port_tag), "|LPort=%u|", port);
+    tun_tag[0] = 0;
+    if (tun && *tun)
+        snprintf(tun_tag, sizeof(tun_tag), "|Name=FastP2P overlay (%s)|", tun);
+    app_tag[0] = 0;
+    if (want_prog)
+        snprintf(app_tag, sizeof(app_tag), "|App=%s|", exe);
+
+    int ok_tcp = 0, ok_udp = !udp, ok_prog = !want_prog, ok_tun = !(tun && *tun), stale = 0;
+    for (DWORD idx = 0; !stale; ++idx) {
+        wchar_t val_name[256];
+        BYTE data_buf[4096];
+        DWORD name_len = ARRAYSIZE(val_name), type = 0, data_len = sizeof(data_buf) - sizeof(wchar_t);
+        LONG rc = RegEnumValueW(key, idx, val_name, &name_len, NULL, &type, data_buf, &data_len);
+        if (rc == ERROR_NO_MORE_ITEMS)
+            break;
+        if (rc != ERROR_SUCCESS || type != REG_SZ)
+            continue;
+        ((wchar_t *)data_buf)[data_len / sizeof(wchar_t)] = 0;
+        char utf8[2048];
+        int conv = WideCharToMultiByte(CP_UTF8, 0, (const wchar_t *)data_buf, -1,
+                                       utf8, sizeof(utf8), NULL, NULL);
+        if (conv <= 0)
+            continue;
+        const char *nm = strstr(utf8, "|Name=FastP2P ");
+        if (!nm)
+            continue;
+        int active_allow = strstr(utf8, "|Active=TRUE|") && strstr(utf8, "|Action=Allow|") &&
+                           strstr(utf8, "|Dir=In|");
+        if (strstr(utf8, tcp_tag)) {
+            if (active_allow && strstr(utf8, port_tag))
+                ok_tcp = 1;
+            else
+                stale = 1;
+        } else if (udp && strstr(utf8, udp_tag)) {
+            if (active_allow && strstr(utf8, port_tag))
+                ok_udp = 1;
+            else
+                stale = 1;
+        } else if (strstr(utf8, "|Name=FastP2P program|")) {
+            const char *app_pos = strstr(utf8, "|App=");
+            if (active_allow && want_prog && app_pos &&
+                _strnicmp(app_pos, app_tag, strlen(app_tag)) == 0)
+                ok_prog = 1;
+            else
+                stale = 1;
+        } else if (strstr(utf8, "|Name=FastP2P overlay")) {
+            if (tun_tag[0] && strstr(utf8, tun_tag) && active_allow)
+                ok_tun = 1;
+        } else {
+            /* Leftover rule from an older port or disabled UDP listener: let PowerShell prune it. */
+            stale = 1;
+        }
+    }
+    RegCloseKey(key);
+    return !stale && ok_tcp && ok_udp && ok_prog && ok_tun;
+}
 #endif
 
 /* Run every rendered rule and count what happened. A refused rule does not stop the
@@ -322,7 +381,7 @@ static int run_command_blob(const char *commands) {
  * port is still open. */
 static void run_rules(const char *commands, unsigned *ran, unsigned *done, unsigned *failed,
                       int *first_failure) {
-    char scratch[2048];
+    char scratch[4096];
     size_t used = 0;
     *ran = *done = *failed = 0;
     *first_failure = 0;
@@ -382,7 +441,14 @@ int fp_firewall_open(unsigned port, int udp, const char *tun, char *detail,
         how = "nft";
     }
 #endif
-    char commands[2048];
+    char commands[4096];
+#if defined(_WIN32)
+    if (win_firewall_rules_satisfied(port, udp, tun)) {
+        if (detail && detail_length)
+            snprintf(detail, detail_length, "allowed (%s)", how);
+        return FP_FIREWALL_OK;
+    }
+#endif
     if (fp_firewall_commands(backend, port, udp, tun, commands, sizeof(commands)))
         return FP_FIREWALL_ABSENT;
 #if defined(_WIN32)
