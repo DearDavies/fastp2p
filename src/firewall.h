@@ -33,4 +33,10 @@ int fp_firewall_commands(const char *backend, unsigned port, int udp, const char
 int fp_firewall_open(unsigned port, int udp, const char *tun,
                      char *detail, size_t detail_length);
 
+/* Sub-millisecond non-blocking probe on Windows: returns >= 0 (an FP_FIREWALL_*
+ * verdict) when rules already match in the registry or the process is unprivileged,
+ * or -1 when rule creation/cleanup must run on a background worker. */
+int fp_firewall_try_fast(unsigned port, int udp, const char *tun,
+                         char *detail, size_t detail_length);
+
 #endif

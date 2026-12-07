@@ -1726,3 +1726,13 @@ int fp_sdwan_heal(fp_sdwan *state) {
     return 0;
 }
 #endif
+
+#ifndef _WIN32
+int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const char **error_out) {
+    (void)old_state;
+    (void)new_state;
+    if (error_out)
+        *error_out = NULL;
+    return 0;
+}
+#endif

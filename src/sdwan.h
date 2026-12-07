@@ -97,6 +97,7 @@ int fp_sdwan_replace(fp_sdwan *state, int fd);
  * Returns 1 when mounted, 0 when skipped/withdrawn, -1 on failure. */
 int fp_sdwan_set_dns(fp_sdwan *state, int enable);
 int fp_sdwan_heal(fp_sdwan *state);
+int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const char **error_out);
 void fp_sdwan_stop(fp_sdwan *state);
 int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]);
 void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length);

@@ -26,8 +26,11 @@ typedef struct fp_sdwan_windows {
     WCHAR dll[MAX_PATH];
     NET_LUID luid;
     GUID guid;
+    void (*wakeup)(void *user);
+    void *wakeup_user;
     unsigned char route_installed[FP_SDWAN_MAX_ROUTES];
     int address_installed;
+    int forwarding_enabled;
     WINTUN_CREATE_ADAPTER_FUNC *create_adapter;
     WINTUN_CLOSE_ADAPTER_FUNC *close_adapter;
     WINTUN_GET_ADAPTER_LUID_FUNC *get_luid;
@@ -41,8 +44,7 @@ typedef struct fp_sdwan_windows {
 } fp_sdwan_windows;
 
 static unsigned __stdcall wintun_wait_worker(void *arg) {
-    fp_sdwan *state = arg;
-    fp_sdwan_windows *win = state->windows;
+    fp_sdwan_windows *win = arg;
     HANDLE arm_handles[2] = {win->armed_event, win->stop_event};
     HANDLE read_handles[2] = {win->read_event, win->stop_event};
     for (;;) {
@@ -50,8 +52,10 @@ static unsigned __stdcall wintun_wait_worker(void *arg) {
             break;
         if (WaitForMultipleObjects(2, read_handles, FALSE, INFINITE) != WAIT_OBJECT_0)
             break;
-        if (state->wakeup)
-            state->wakeup(state->wakeup_user);
+        void (*cb)(void *) = win->wakeup;
+        void *cb_user = win->wakeup_user;
+        if (cb)
+            cb(cb_user);
     }
     return 0;
 }
@@ -237,10 +241,14 @@ static DWORD configure_link(fp_sdwan *state) {
     if (error)
         return error;
     row.NlMtu = FP_SDWAN_MTU;
+    int want_fwd = 0;
     /* Forward through the virtual interface when this node exports a subnet. */
     for (unsigned i = 0; i < state->route_count; ++i)
-        if (state->routes[i].owner == FP_SDWAN_LOCAL && state->routes[i].network != state->address)
+        if (state->routes[i].owner == FP_SDWAN_LOCAL && state->routes[i].network != state->address) {
             row.ForwardingEnabled = TRUE;
+            want_fwd = 1;
+        }
+    state->windows->forwarding_enabled = want_fwd;
     row.SitePrefixLength = 0;
     row.UseAutomaticMetric = TRUE;
     row.Metric = 0;
@@ -483,14 +491,166 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     }
     if (error)
         return failure(state, "cannot install the Windows routes", error);
+    win->wakeup = state->wakeup;
+    win->wakeup_user = state->wakeup_user;
     win->read_event = win->get_read_wait_event ? win->get_read_wait_event(win->session) : NULL;
     if (win->read_event && state->wakeup) {
         win->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
         win->armed_event = CreateEventW(NULL, FALSE, TRUE, NULL);
         if (win->stop_event && win->armed_event)
-            win->wait_thread = (HANDLE)_beginthreadex(NULL, 0, wintun_wait_worker, state, 0, NULL);
+            win->wait_thread = (HANDLE)_beginthreadex(NULL, 0, wintun_wait_worker, win, 0, NULL);
     }
     return NULL;
+}
+
+int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const char **error_out) {
+    if (error_out)
+        *error_out = NULL;
+    if (!old_state || !new_state || !fp_sdwan_active(old_state))
+        return 0;
+    if (old_state->address != new_state->address ||
+        old_state->subnet != new_state->subnet ||
+        old_state->subnet_bits != new_state->subnet_bits)
+        return 0;
+    fp_sdwan_windows *win = old_state->windows;
+    if (!win || !win->adapter || !win->session)
+        return 0;
+
+    PMIB_IPFORWARD_TABLE2 table = NULL;
+    DWORD error = GetIpForwardTable2(AF_INET, &table);
+    if (error || !table) {
+        snprintf(new_state->error, sizeof(new_state->error),
+                 "SD-WAN cannot read Windows routes (Windows error %lu)", (unsigned long)error);
+        if (error_out)
+            *error_out = new_state->error;
+        return 1;
+    }
+
+    int dns_lpm = -1;
+    if (new_state->dns) {
+        for (unsigned i = 0; i < new_state->route_count; ++i) {
+            uint32_t mask = new_state->routes[i].bits ? (UINT32_MAX << (32 - new_state->routes[i].bits)) : 0;
+            if ((new_state->dns & mask) == new_state->routes[i].network) {
+                dns_lpm = (int)i;
+                break;
+            }
+        }
+    }
+
+    unsigned char skip_local[FP_SDWAN_MAX_ROUTES] = {0};
+    unsigned char already_on_win[FP_SDWAN_MAX_ROUTES] = {0};
+    for (unsigned i = 0; i < new_state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        const fp_sdwan_route *nr = &new_state->routes[i];
+        if (nr->owner < 0)
+            continue;
+        for (unsigned k = 0; k < old_state->route_count && k < FP_SDWAN_MAX_ROUTES; ++k) {
+            if (win->route_installed[k] && old_state->routes[k].owner >= 0 &&
+                old_state->routes[k].network == nr->network &&
+                old_state->routes[k].bits == nr->bits) {
+                already_on_win[i] = 1;
+                break;
+            }
+        }
+        if (already_on_win[i])
+            continue;
+        uint32_t net_be = htonl(nr->network);
+        for (ULONG j = 0; j < table->NumEntries; ++j) {
+            const MIB_IPFORWARD_ROW2 *existing = &table->Table[j];
+            if (existing->DestinationPrefix.PrefixLength == nr->bits &&
+                existing->DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr == net_be &&
+                existing->InterfaceLuid.Value != win->luid.Value) {
+                if (existing->Protocol == MIB_IPPROTO_LOCAL || existing->Loopback) {
+                    skip_local[i] = 1;
+                } else {
+                    FreeMibTable(table);
+                    new_state->permanent_error = 1;
+                    snprintf(new_state->error, sizeof(new_state->error),
+                             "SD-WAN route conflicts with an existing Windows route (Windows error %lu)",
+                             (unsigned long)ERROR_OBJECT_ALREADY_EXISTS);
+                    if (error_out)
+                        *error_out = new_state->error;
+                    return 1;
+                }
+            }
+        }
+    }
+    FreeMibTable(table);
+
+    /* Remove routes that were installed on old_state but are absent in new_state. */
+    for (unsigned k = 0; k < old_state->route_count && k < FP_SDWAN_MAX_ROUTES; ++k) {
+        if (!win->route_installed[k] || old_state->routes[k].owner < 0)
+            continue;
+        int keep = 0;
+        for (unsigned i = 0; i < new_state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+            if (new_state->routes[i].owner >= 0 &&
+                new_state->routes[i].network == old_state->routes[k].network &&
+                new_state->routes[i].bits == old_state->routes[k].bits) {
+                keep = 1;
+                break;
+            }
+        }
+        if (!keep) {
+            MIB_IPFORWARD_ROW2 del_row = route_row(old_state, &old_state->routes[k]);
+            (void)DeleteIpForwardEntry2(&del_row);
+            win->route_installed[k] = 0;
+        }
+    }
+
+    int dns_changed = (old_state->dns != new_state->dns) ||
+                      (old_state->ignore_dns != new_state->ignore_dns);
+    if (dns_changed && old_state->dns_applied)
+        (void)fp_sdwan_set_dns(old_state, 0);
+
+    /* Transfer live Wintun handle ownership to new_state without touching NDIS/session. */
+    old_state->windows = NULL;
+    new_state->windows = win;
+    win->wakeup = new_state->wakeup;
+    win->wakeup_user = new_state->wakeup_user;
+    if (old_state->ifname[0] && !new_state->ifname[0])
+        snprintf(new_state->ifname, sizeof(new_state->ifname), "%s", old_state->ifname);
+    new_state->rx_from_peer = old_state->rx_from_peer;
+    new_state->rx_packets = old_state->rx_packets;
+    new_state->tx_packets = old_state->tx_packets;
+    if (!dns_changed) {
+        new_state->dns_applied = old_state->dns_applied;
+        new_state->dns_backend = old_state->dns_backend;
+        new_state->dns_skipped_local = old_state->dns_skipped_local;
+    }
+
+    unsigned char next_installed[FP_SDWAN_MAX_ROUTES] = {0};
+    for (unsigned i = 0; i < new_state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        const fp_sdwan_route *nr = &new_state->routes[i];
+        if (nr->owner < 0)
+            continue;
+        if (already_on_win[i]) {
+            next_installed[i] = 1;
+            continue;
+        }
+        if (skip_local[i]) {
+            if ((int)i == dns_lpm)
+                new_state->dns_skipped_local = 1;
+            snprintf(new_state->nat_warning, sizeof(new_state->nat_warning),
+                     "SD-WAN skipped peer route %u.%u.%u.%u/%u (already on local LAN)",
+                     (unsigned)(nr->network >> 24), (unsigned)((nr->network >> 16) & 255),
+                     (unsigned)((nr->network >> 8) & 255), (unsigned)(nr->network & 255),
+                     nr->bits);
+            continue;
+        }
+        MIB_IPFORWARD_ROW2 add_row = route_row(new_state, nr);
+        DWORD rc = CreateIpForwardEntry2(&add_row);
+        if (rc == NO_ERROR || rc == ERROR_OBJECT_ALREADY_EXISTS)
+            next_installed[i] = 1;
+    }
+    memcpy(win->route_installed, next_installed, sizeof(win->route_installed));
+
+    int want_fwd = 0;
+    for (unsigned i = 0; i < new_state->route_count; ++i)
+        if (new_state->routes[i].owner == FP_SDWAN_LOCAL &&
+            new_state->routes[i].network != new_state->address)
+            want_fwd = 1;
+    if (want_fwd != win->forwarding_enabled)
+        (void)configure_link(new_state);
+    return 1;
 }
 
 int fp_sdwan_set_dns(fp_sdwan *state, int enable) {
