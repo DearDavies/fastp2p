@@ -13047,6 +13047,147 @@ static void v2_0_188_high_drift_4queue_udp_wrap_and_pba64_udp_tail_rollover(void
     }
 }
 
+static void v2_0_189_symseq_stale_base_guard_pba64_ring_wrap_and_tcp_46s_rate(void) {
+    /* 1. High-drift symSeqQueues stale symBase guard:
+     *    When a 4-queue high-drift peer (e.g. 58.220.188.10 at 1,350 ports/s) publishes
+     *    T_WAIT_PORT symBase=16375 alongside fresher T_UDP_SAMPLE symSeqQueues
+     *    [16925, 29400, 41200, 58100] (+550 ports ahead on Q0), learn_udp_window must NOT
+     *    prepend stale 16375 ahead of symSeqQueues and push High-Card Q3 (58100) out of
+     *    udp_collect_sorted_seq_queues's 4-slot window! */
+    {
+        tunnel t;
+        memset(&t, 0, sizeof(t));
+        json_object *j = json_object_new_object();
+        op_ju(j, "coneNatPort", 16375u);
+        op_ju(j, "symBase", 16375u);
+        op_ju(j, "symCount", 128u);
+        op_ju(j, "symUp", 1u);
+        op_ju(j, "symSplit", 1u);
+        op_ju(j, "symDualSeq", 1u);
+        op_ju(j, "symSeqAlt", 29400u);
+        op_ju(j, "symRate", 1350u);
+        json_object *sq = json_object_new_array();
+        json_object_array_add(sq, json_object_new_int(16925));
+        json_object_array_add(sq, json_object_new_int(29400));
+        json_object_array_add(sq, json_object_new_int(41200));
+        json_object_array_add(sq, json_object_new_int(58100));
+        json_object_object_add(j, "symSeqQueues", sq);
+
+        learn_sym_window(&t, j);
+        json_object_put(j);
+
+        assert(t.peer_udp_seq_q_count == 4u);
+        uint16_t sorted_q[4] = {0};
+        unsigned qn = udp_collect_sorted_seq_queues(t.peer_udp_seq_q, t.peer_udp_seq_q_count,
+                                                    t.sym_base, t.sym_seq_alt, sorted_q);
+        assert(qn == 4u);
+        assert(sorted_q[0] == 16925u);
+        assert(sorted_q[1] == 29400u);
+        assert(sorted_q[2] == 41200u);
+        assert(sorted_q[3] == 58100u);
+    }
+
+    /* 2. PBA-64 in-block ring wrap-around preservation:
+     *    When a 64-port PBA block [19136..19199] wraps around during T_UDP_SAMPLE
+     *    (pre-rollover mapped=19190, aux={19191,19192,19193}; post-burn probes={19199, 19138}),
+     *    subpool_mode == 3 and announce_sym_window must publish wrapped tip1=19138 (61 fresh
+     *    ports left), NOT stale pre-rollover 19193! */
+    {
+        fastp2p_client *cb = calloc(1, sizeof(*cb));
+        assert(cb);
+        strcpy(cb->local_ip[OP_FAM_V4], "127.0.0.1");
+        cb->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        cb->udp_pool_witness_count = 16u;
+        for (unsigned i = 0; i < 16u; ++i) {
+            assert(!op_addr_from_text(&cb->udp_pool_witnesses[i], "127.0.0.1", (uint16_t)(34478u + i)));
+            assert(!op_addr_from_text(&cb->udp_pool_witness_mapped[i], "119.133.120.143",
+                                      (uint16_t)(19140u + i)));
+        }
+        tunnel *t = &cb->tunnels[0];
+        memset(t, 0, sizeof(*t));
+        t->fd = t->listen_fd = t->alternate_fd = t->cgn_sidecar_fd = t->cgn_udp_sidecar_fd = -1;
+        t->udp_sample.fd = -1;
+        t->state = T_UDP_SAMPLE;
+        t->transport = FASTP2P_TRANSPORT_QUIC;
+        strcpy(t->mode, "udppunch");
+        strcpy(t->peer, "ecouldpc");
+        strcpy(t->mapped_ip, "119.133.120.143");
+        t->mapped_port = t->mapped_ports[OP_FAM_V4] = 19190u;
+        t->probes[OP_FAM_V4].udp_ports[0] = 19190u;
+        t->probes[OP_FAM_V4].udp_aux_ports[0] = 19191u;
+        t->probes[OP_FAM_V4].udp_aux_ports[1] = 19192u;
+        t->probes[OP_FAM_V4].udp_aux_ports[2] = 19193u;
+
+        uint64_t now = 8000ull * NS;
+        t->deadline = now;
+        t->udp_sample.subpool_mode = 3;
+        t->udp_sample.blade_count = 2u;
+        t->udp_sample.answered_blades = 2u;
+        t->udp_sample.blade_done[0] = 1u;
+        t->udp_sample.blade_done[1] = 1u;
+        assert(!op_addr_from_text(&t->udp_sample.blade_mapped[0], "119.133.120.143", 19199u));
+        assert(!op_addr_from_text(&t->udp_sample.blade_mapped[1], "119.133.120.143", 19138u));
+        udp_blade_sample_tick(cb, 0, now);
+
+        assert(t->udp_own_pba_tip1 == 19138u && t->udp_own_pba_tip2 == 0u);
+        json_object *pub = json_object_new_object();
+        (void)announce_sym_window(cb, t, pub, OP_FAM_V4);
+        assert(op_integer(pub, "udpPbaLo") == 19136u);
+        assert(op_integer(pub, "udpPbaHi") == 19199u);
+        assert(op_integer(pub, "udpPbaTip1") == 19138u);
+        assert(op_integer(pub, "udpPbaTip2") == 0u);
+        json_object_put(pub);
+        close_tunnel(cb, 0, NULL);
+        free(cb);
+    }
+
+    /* 3. Dual-card 4-queue TCP inter-round rate learning across 46s dialer rounds:
+     *    When a 4-queue dual-card TCP dialer opens 16 * 512 = 8,192 array sockets over a
+     *    30s round (+16s pause = 46s total) while background drift is 160 ports/s
+     *    (fwd = 4,096 + 7,360 = 11,456 > 8,192), tcp_dq_remember_and_fill must match the
+     *    prior High-Card slot, learn c->tcp_dq_rate (~160/s), and backfill the 4th span! */
+    {
+        fastp2p_client *ec = calloc(1, sizeof(*ec));
+        assert(ec);
+        uint64_t t0 = 9000ull * NS;
+        strcpy(ec->tcp_dq_ip, "58.220.188.10");
+        ec->tcp_dq_half = 2;
+        ec->tcp_dq_port[0] = 2000u;
+        ec->tcp_dq_port[1] = 24000u;
+        ec->tcp_dq_port[2] = 40000u;
+        ec->tcp_dq_port[3] = 54000u;
+        for (unsigned i = 0; i < 4u; ++i)
+            ec->tcp_dq_at[i] = t0;
+        ec->tcp_prev_self_syns = 8192u; /* 16 rotations * 512 array sockets */
+
+        tunnel *t = &ec->tunnels[0];
+        memset(t, 0, sizeof(*t));
+        t->fd = t->listen_fd = t->alternate_fd = t->cgn_sidecar_fd = t->cgn_udp_sidecar_fd = -1;
+        t->transport = FASTP2P_TRANSPORT_TCP;
+        strcpy(t->mapped_ip, "58.220.188.10");
+        assert(!op_addr_from_text(&t->pool_addrs[0], "58.220.188.10", 0));
+        t->pool_addr_count = 1u;
+        t->pool_dir = 1;
+        /* Round 2 samples Q0 (+7,360 bg), Q1 (+7,360 bg), and High-Card Q2 (+7,360 bg + 4,096 self = +11,456),
+         * while High-Card Q3 was missed by the 6 random subpool probes and must be backfilled. */
+        uint16_t tips[3] = {9360u, 20616u, 51456u}; /* 24000+7360 wraps mod 31744 -> 1024 + (30336)%31744 */
+        tips[1] = tcp_dq_project_port(24000u, 7360, 2);
+        t->pool_span_count = 3u;
+        for (unsigned s = 0; s < 3u; ++s) {
+            t->pool_lo[s] = (uint16_t)(tips[s] - TCP_DUAL_QUEUE_BACK_PAD);
+            t->pool_hi[s] = (uint16_t)(tips[s] + TCP_DUAL_QUEUE_FWD_PAD);
+        }
+
+        uint64_t t1 = t0 + 46ull * NS;
+        tcp_dq_remember_and_fill(ec, t, t1);
+
+        assert(ec->tcp_dq_rate >= 130u && ec->tcp_dq_rate <= 260u);
+        assert(t->pool_span_count == 4u);
+        assert(t->pool_lo[3] >= 32768u);
+        free(ec);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -13356,5 +13497,6 @@ int main(void) {
     high_hit_rate_witness_pba64_straddle_and_30w_4subpool_multiseq();
     v2_0_187_priv_probe_round_cap_pba64_rollover_and_dual_card_tcp_rate();
     v2_0_188_high_drift_4queue_udp_wrap_and_pba64_udp_tail_rollover();
+    v2_0_189_symseq_stale_base_guard_pba64_ring_wrap_and_tcp_46s_rate();
     return 0;
 }
