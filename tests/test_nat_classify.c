@@ -12938,6 +12938,115 @@ static void v2_0_187_priv_probe_round_cap_pba64_rollover_and_dual_card_tcp_rate(
     }
 }
 
+static void v2_0_188_high_drift_4queue_udp_wrap_and_pba64_udp_tail_rollover(void) {
+    /* 1. High-drift (1,250 ports/sec) dual-card 4-queue UDP wrap-around (> 16,000 ports
+     *    over 25s, e.g. +31,250 mod 32,768 on High Card): dq_find_slot_match MUST preserve
+     *    a 1-to-1 bijection across all 4 queues (2 Low + 2 High) instead of rejecting
+     *    Q2's wrap-around (fwd = 31,250 > 16,000) and collapsing Q3 onto Q2's slot! */
+    {
+        uint64_t t0 = 6000ull * NS;
+        uint16_t ports[4] = {3640u, 28216u, 39344u, 52344u};
+        uint64_t ats[4] = {t0, t0, t0, t0};
+        uint64_t t1 = t0 + 25ull * NS; /* 25s * 1250/s = +31,250 ports! */
+        uint16_t obs[4];
+        obs[0] = tcp_dq_project_port(ports[0], 31250 + 120, 2);  /* Low Q0 wrap */
+        obs[1] = tcp_dq_project_port(ports[1], 31250 - 80, 2);   /* Low Q1 wrap */
+        obs[2] = tcp_dq_project_port(ports[2], 31250 + 150, 2);  /* High Q2 wrap (fwd = 31,400!) */
+        obs[3] = tcp_dq_project_port(ports[3], 31250 - 110, 2);  /* High Q3 wrap (fwd = 31,140!) */
+        unsigned claimed = 0u;
+        for (unsigned i = 0; i < 4u; ++i) {
+            int m = dq_find_slot_match_ex(ports, ats, 4u, obs[i], t1, 300 * NS,
+                                          1250u, 1, 2, 0u, claimed);
+            assert(m == (int)i);
+            claimed |= (1u << (unsigned)m);
+            ports[m] = obs[i];
+            ats[m] = t1;
+        }
+        assert(claimed == 0xFu);
+
+        /* Also verify two close same-card queues (1,100 ports apart) sampled in the same
+         * batch never overwrite the same slot thanks to claimed_bits. */
+        uint16_t close_p[4] = {4000u, 18000u, 45000u, 46100u};
+        uint64_t close_at[4] = {t1, t1, t1, t1};
+        uint64_t t2 = t1 + 2ull * NS;
+        uint16_t close_obs[4] = {4200u, 18200u, 45210u, 46305u};
+        claimed = 0u;
+        for (unsigned i = 0; i < 4u; ++i) {
+            int m = dq_find_slot_match_ex(close_p, close_at, 4u, close_obs[i], t2, 300 * NS,
+                                          100u, 1, 2, 0u, claimed);
+            assert(m == (int)i);
+            claimed |= (1u << (unsigned)m);
+            close_p[m] = close_obs[i];
+            close_at[m] = t2;
+        }
+        assert(claimed == 0xFu);
+    }
+
+    /* 2. Single-pointer 64-port PBA block (span == 64u, e.g. [21184..21247]):
+     *    compute_pba_tips and UDP PBA publishing must NEVER split a 64-port PBA block
+     *    into two 32-port sub-blocks with a stale tip1 (21203/21241), while preserving
+     *    dual-tip extraction for >= 128-port blocks. */
+    {
+        uint16_t p64[2] = {21203u, 21241u};
+        uint16_t t1 = 0, t2 = 0;
+        compute_pba_tips(p64, 2, 21184u, 21247u, &t1, &t2);
+        assert(t1 == 21241u && t2 == 0u);
+
+        uint16_t p128[2] = {32199u, 32244u};
+        compute_pba_tips(p128, 2, 32160u, 32287u, &t1, &t2);
+        assert(t1 == 32199u && t2 == 32244u);
+    }
+
+    /* 3. UDP PBA-64 tail rollover & Rolled-Over Anchor Lock:
+     *    When T_UDP_SAMPLE (subpool_mode == 3) rolls a near-exhausted 64-port UDP block
+     *    ([20928..20991], mapped=20981, 10 ports left) into a fresh non-contiguous 64-port
+     *    block ([20992..21055], sampled=20994), detect_udp_pba_block must lock onto
+     *    [20992..21055] with single tip1=20994 (61 fresh ports remaining) and tip2=0! */
+    {
+        fastp2p_client *cb = calloc(1, sizeof(*cb));
+        assert(cb);
+        strcpy(cb->local_ip[OP_FAM_V4], "127.0.0.1");
+        cb->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        cb->udp_pool_witness_count = 16u;
+        for (unsigned i = 0; i < 16u; ++i) {
+            assert(!op_addr_from_text(&cb->udp_pool_witnesses[i], "127.0.0.1", (uint16_t)(33478u + i)));
+            assert(!op_addr_from_text(&cb->udp_pool_witness_mapped[i], "119.133.120.143",
+                                      (uint16_t)(20930u + i)));
+        }
+        tunnel *t = &cb->tunnels[0];
+        memset(t, 0, sizeof(*t));
+        t->fd = t->listen_fd = t->alternate_fd = t->cgn_sidecar_fd = t->cgn_udp_sidecar_fd = -1;
+        t->udp_sample.fd = -1;
+        t->state = T_UDP_SAMPLE;
+        t->transport = FASTP2P_TRANSPORT_QUIC;
+        strcpy(t->mode, "udppunch");
+        strcpy(t->peer, "ecouldpc");
+        strcpy(t->mapped_ip, "119.133.120.143");
+        t->mapped_port = t->mapped_ports[OP_FAM_V4] = 20981u;
+
+        /* Verify initial PBA-64 before rollover is [20928..20991] (< 24 ports left). */
+        uint16_t lo = 0, hi = 0;
+        assert(detect_udp_pba_block(cb, t, &lo, &hi) == 1);
+        assert(lo == 20928u && hi == 20991u);
+
+        /* Simulate subpool_mode == 3 completing after rolling past 20991 into 20994. */
+        uint64_t now = 7000ull * NS;
+        t->deadline = now;
+        t->udp_sample.subpool_mode = 3;
+        t->udp_sample.blade_count = 1u;
+        t->udp_sample.answered_blades = 1u;
+        t->udp_sample.blade_done[0] = 1u;
+        assert(!op_addr_from_text(&t->udp_sample.blade_mapped[0], "119.133.120.143", 20994u));
+        udp_blade_sample_tick(cb, 0, now);
+
+        assert(t->udp_own_pba_tip1 == 20994u && t->udp_own_pba_tip2 == 0u);
+        assert(detect_udp_pba_block(cb, t, &lo, &hi) == 1);
+        assert(lo == 20992u && hi == 21055u);
+        close_tunnel(cb, 0, NULL);
+        free(cb);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -13246,5 +13355,6 @@ int main(void) {
     pba64_multiblock_vs_4queue_multiseq_udp_and_tcp_zero_regression();
     high_hit_rate_witness_pba64_straddle_and_30w_4subpool_multiseq();
     v2_0_187_priv_probe_round_cap_pba64_rollover_and_dual_card_tcp_rate();
+    v2_0_188_high_drift_4queue_udp_wrap_and_pba64_udp_tail_rollover();
     return 0;
 }
