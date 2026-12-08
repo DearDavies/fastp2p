@@ -12215,10 +12215,140 @@ static void pba64_multiblock_vs_4queue_multiseq_udp_and_tcp_zero_regression(void
             }
         }
 
+        /* When remote_ports[OP_FAM_V4] < 32768 (e.g. ecouldpc 29264), Round 0 Pass 0
+         * immediately targets Card 0 (< 32768) while fresh PBA-64 ports remain, Pass 1
+         * targets Card 1 (>= 32768), and Round 1 Pass 0 flips to Card 1 (>= 32768)! */
+        op->remote_ports[OP_FAM_V4] = 29264u;
+        op->punch_round = 0u;
+        for (unsigned idx = 0; idx < 20u; ++idx) {
+            op_addr p0 = {0}, p1 = {0};
+            assert(tcp_birthday_pool_target_client(cb, op, 0u, 0.35, idx, 24u, &p0, NULL) == 0);
+            assert(tcp_birthday_pool_target_client(cb, op, 1u, 3.95, idx, 24u, &p1, NULL) == 0);
+            assert(op_addr_port(&p0) < 32768u);
+            assert(op_addr_port(&p1) >= 32768u);
+        }
+        op->punch_round = 1u;
+        for (unsigned idx = 0; idx < 20u; ++idx) {
+            op_addr r1p0 = {0};
+            assert(tcp_birthday_pool_target_client(cb, op, 0u, 0.35, idx, 24u, &r1p0, NULL) == 0);
+            assert(op_addr_port(&r1p0) >= 32768u);
+        }
+
         close_tunnel(cb, t_cb, NULL);
         close_tunnel(ec, t_ec, NULL);
         free(cb);
         free(ec);
+    }
+
+    /* 4. High background drift (150..250 ports/s -> +5,212..+8,944 ports > 3,072 in 35 s,
+     *    including Card-1 wraparound 59,337 -> 35,513) in T_UDP_SAMPLE (subpool_mode == 1):
+     *    must NOT leak fresh Card-1 ports into udp_dq_port[4..5], must learn unbiased dual-card
+     *    background rate via min(avg_lo, avg_hi), and must publish 0-ms fresh Card-1 queues! */
+    {
+        fastp2p_client *srv = calloc(1, sizeof(*srv));
+        assert(srv);
+        probe_fds_closed(srv);
+        uint64_t t_now = mono();
+        uint64_t t_prev = t_now > 35 * NS ? (t_now - 35 * NS) : 1u;
+        srv->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        srv->udp_multi_pool_seq = 1;
+        srv->udp_dq_half = 2;
+        strcpy(srv->udp_dq_ip, "58.220.188.10");
+        static const uint16_t prev_q[4] = {9129u, 25283u, 44845u, 59337u};
+        for (unsigned q = 0; q < 4u; ++q) {
+            srv->udp_dq_port[q] = prev_q[q];
+            srv->udp_dq_at[q] = t_prev;
+        }
+        srv->udp_dq_rate = 24u;
+        srv->udp_prev_self_pkts = 2432u;
+
+        int ti = new_tunnel(srv, "chenboss", 9805u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(ti >= 0);
+        tunnel *t = &srv->tunnels[ti];
+        strcpy(t->mode, "udppunch");
+        t->family = OP_FAM_V4;
+        t->state = T_UDP_SAMPLE;
+        strcpy(t->mapped_ip, "58.220.188.10");
+        strcpy(t->mapped_text[OP_FAM_V4], "58.220.188.10");
+        t->mapped_port = t->mapped_ports[OP_FAM_V4] = 15730u;
+        for (int i = 0; i < 4; ++i)
+            t->probes[OP_FAM_V4].udp_ports[i] = (uint16_t)(15730u + i);
+        assert(!op_addr_from_text(&t->peer_addr, "119.133.120.143", 19688));
+        strcpy(t->peer_text[OP_FAM_V4], "119.133.120.143");
+        t->remote_ports[OP_FAM_V4] = 19688u;
+        t->peer_ready[OP_FAM_V4] = 1;
+
+        t_now = mono();
+        t->deadline = t_now + 10 * NS;
+        t->udp_sample.fd = -1;
+        t->udp_sample.subpool_mode = 1;
+        t->udp_sample.blade_count = 4u;
+        t->udp_sample.answered_blades = 4u;
+        static const uint16_t live_q[4] = {15741u, 31872u, 50057u, 35513u};
+        for (unsigned b = 0; b < 4u; ++b) {
+            t->udp_sample.blade_done[b] = 1;
+            assert(!op_addr_from_text(&t->udp_sample.blade_mapped[b], "58.220.188.10", live_q[b]));
+        }
+        udp_blade_sample_tick(srv, ti, t_now);
+        assert(srv->udp_dq_port[4] == 0u && srv->udp_dq_port[5] == 0u);
+        assert(srv->udp_dq_rate >= 110u && srv->udp_dq_rate <= 210u);
+        assert(t->own_udp_seq_q_count == 4u);
+        int saw_35513 = 0, saw_50057 = 0;
+        for (unsigned q = 0; q < t->own_udp_seq_q_count; ++q) {
+            if (abs((int)t->own_udp_seq_q[q] - 35513) <= 32)
+                saw_35513 = 1;
+            if (abs((int)t->own_udp_seq_q[q] - 50057) <= 32)
+                saw_50057 = 1;
+        }
+        assert(saw_35513 == 1 && saw_50057 == 1);
+
+        close_tunnel(srv, ti, NULL);
+        op_buffer_clear(&srv->ws_tx);
+        free(srv);
+    }
+
+    /* 5. Boundary-straddling startup TCP catalog (20342..20355 across 20351|20352) rotating
+     *    +444 ports to 20786, and UDP gateway probe crossing 19775|19776 (19774..19777):
+     *    must lock onto the new active 64-port PBA block instead of inflating to 512 or
+     *    sticking to the exhausted block! */
+    {
+        fastp2p_client *cb = calloc(1, sizeof(*cb));
+        assert(cb);
+        probe_fds_closed(cb);
+        cb->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        cb->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        cb->tcp_nat.family[OP_FAM_V4].samples = 14u;
+        for (unsigned i = 0; i < 14u; ++i) {
+            uint16_t cp = (uint16_t)(20342u + i); /* straddles 20351 | 20352! */
+            assert(!op_addr_from_text(&cb->tcp_nat.family[OP_FAM_V4].mapped[i],
+                                      "119.133.120.143", cp));
+            tcp_pba_env_note(cb, "119.133.120.143", cp);
+        }
+        for (uint16_t sp = 20782u; sp <= 20786u; ++sp)
+            tcp_pba_env_note(cb, "119.133.120.143", sp);
+        uint16_t tlo = 0, thi = 0;
+        assert(tcp_pba_env_bounds(cb, "119.133.120.143", 20786u, &tlo, &thi) == 1);
+        assert(tlo == 20736u && thi == 20799u);
+
+        cb->udp_pool_witness_count = 14u;
+        for (unsigned i = 0; i < 14u; ++i)
+            assert(!op_addr_from_text(&cb->udp_pool_witness_mapped[i],
+                                      "119.133.120.143", (uint16_t)(19834u + i))); /* straddles 19839 | 19840 */
+        int u_i = new_tunnel(cb, "ecouldpc", 9806u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(u_i >= 0);
+        tunnel *tu = &cb->tunnels[u_i];
+        strcpy(tu->mapped_ip, "119.133.120.143");
+        tu->mapped_port = 19774u;
+        tu->probes[OP_FAM_V4].udp_ports[0] = 19774u;
+        tu->probes[OP_FAM_V4].udp_ports[1] = 19775u;
+        tu->probes[OP_FAM_V4].udp_ports[2] = 19776u;
+        tu->probes[OP_FAM_V4].udp_ports[3] = 19777u;
+        uint16_t ulo = 0, uhi = 0;
+        assert(detect_udp_pba_block(cb, tu, &ulo, &uhi) == 1);
+        assert(ulo == 19776u && uhi == 19839u);
+
+        close_tunnel(cb, u_i, NULL);
+        free(cb);
     }
 }
 
