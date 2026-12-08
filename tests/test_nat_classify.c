@@ -12350,6 +12350,80 @@ static void pba64_multiblock_vs_4queue_multiseq_udp_and_tcp_zero_regression(void
         close_tunnel(cb, u_i, NULL);
         free(cb);
     }
+
+    /* 6. Self-healing from 512/s transient rate spike (no cross-queue 6530+530*25.6=20098
+     *    hallucination onto 21027) and TCP compact-PBA symmetric AUTO forward targeting. */
+    {
+        uint64_t t_now = mono();
+        uint64_t t_prev = t_now > 26 * NS ? (t_now - 26 * NS) : 1u;
+        uint16_t dq_p[4] = {6530u, 20088u, 38100u, 52400u};
+        uint64_t dq_t[4] = {t_prev, t_prev, t_prev, t_prev};
+        assert(dq_find_slot_match(dq_p, dq_t, 4u, 21027u, t_now, 300 * NS, 512u, 1, 2) == 1);
+        assert(dq_find_slot_match(dq_p, dq_t, 4u, 7703u, t_now, 300 * NS, 512u, 1, 2) == 0);
+
+        fastp2p_client *cb = calloc(1, sizeof(*cb));
+        assert(cb);
+        probe_fds_closed(cb);
+        cb->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        int ti = new_tunnel(cb, "ecouldpc", 9807u, FASTP2P_TRANSPORT_TCP, 1);
+        assert(ti >= 0);
+        tunnel *t = &cb->tunnels[ti];
+        strcpy(t->mode, "tcppunch");
+        t->family = OP_FAM_V4;
+        t->punch_role = TCP_PUNCH_AUTO;
+        strcpy(t->mapped_ip, "119.133.120.143");
+        t->mapped_port = 18123u;
+        t->tcp_last_port = 18127u;
+        t->tcp_step = 1;
+        t->tcp_own_pba_lo = 18112u;
+        t->tcp_own_pba_hi = 18175u;
+        t->tcp_own_pba_tip1 = 18127u;
+        t->peer_tcp_dependent = 1;
+        t->peer_tcp_multi_subpool = 1;
+        t->peer_pool_addr_count = 1u;
+        assert(!op_addr_from_text(&t->peer_pool_addrs[0], "58.220.188.10", 1));
+        assert(!op_addr_from_text(&t->peer_addr, "58.220.188.10", 27270));
+        t->remote_ports[OP_FAM_V4] = 27270u;
+        t->peer_pool_span_count = 4u;
+        t->peer_pool_dir = 1;
+        t->peer_tcp_rate = 60u;
+        static const uint16_t sp_tips[4] = {27292u, 5372u, 41518u, 57884u};
+        for (unsigned s = 0; s < 4u; ++s) {
+            t->peer_pool_lo[s] = (uint16_t)(sp_tips[s] - TCP_DUAL_QUEUE_BACK_PAD);
+            t->peer_pool_hi[s] = (uint16_t)(sp_tips[s] + TCP_DUAL_QUEUE_FWD_PAD);
+        }
+        t->spray_launch_elapsed_s = 0.85;
+        for (unsigned idx = 0; idx < 26u; ++idx) {
+            op_addr dst = {0};
+            assert(tcp_birthday_pool_target_client(cb, t, 0u, 0.88, idx, 32u, &dst, NULL) == 0);
+            uint16_t dp = op_addr_port(&dst);
+            assert((dp >= 27335u && dp <= 27400u) || (dp >= 5415u && dp <= 5480u));
+        }
+        /* Reversed gateway role override (compact PBA assigned DIALER, multi-subpool assigned OPENER)
+         * flips deterministically to OPENER / DIALER on both endpoints without disagreement. */
+        t->punch_role = TCP_PUNCH_DIALER;
+        assert(punch_role_decide(cb, t) == TCP_PUNCH_OPENER);
+
+        fastp2p_client *ec = calloc(1, sizeof(*ec));
+        assert(ec);
+        probe_fds_closed(ec);
+        ec->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        int e_i = new_tunnel(ec, "chenboss", 9807u, FASTP2P_TRANSPORT_TCP, 0);
+        assert(e_i >= 0);
+        tunnel *te = &ec->tunnels[e_i];
+        strcpy(te->mode, "tcppunch");
+        te->family = OP_FAM_V4;
+        te->punch_role = TCP_PUNCH_OPENER;
+        te->peer_tcp_dependent = 1;
+        te->peer_tcp_pba_lo = 18112u;
+        te->peer_tcp_pba_hi = 18175u;
+        assert(punch_role_decide(ec, te) == TCP_PUNCH_DIALER);
+        close_tunnel(ec, e_i, NULL);
+        free(ec);
+
+        close_tunnel(cb, ti, NULL);
+        free(cb);
+    }
 }
 
 int main(void) {
