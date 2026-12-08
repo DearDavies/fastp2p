@@ -12572,6 +12572,119 @@ static void high_hit_rate_witness_pba64_straddle_and_30w_4subpool_multiseq(void)
         close_tunnel(cb, tu_i, NULL);
         free(cb);
     }
+
+    /* 3. High-drift (1850 ports/s) 4-queue enterprise CGNAT: 2-wave 110ms intra-sample rate
+     *    calibrator measures ~1850/s without 31744-wrap aliasing, preserves fresh Wave-2 queue
+     *    ports over older T_PROBE mapped_port, and drains 608-packet multiseq_pba_burst in strict
+     *    FIFO order without 384-cap tail inversion. */
+    {
+        fastp2p_client *ec = calloc(1, sizeof(*ec));
+        fastp2p_client *cb = calloc(1, sizeof(*cb));
+        assert(ec && cb);
+        probe_fds_closed(ec);
+        probe_fds_closed(cb);
+        strcpy(ec->local_ip[OP_FAM_V4], "0.0.0.0");
+        strcpy(cb->local_ip[OP_FAM_V4], "0.0.0.0");
+        ec->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        ec->udp_multi_pool_seq = 1;
+        ec->udp_dq_half = 2;
+        strcpy(ec->udp_dq_ip, "58.220.188.10");
+
+        int ti = new_tunnel(ec, "chenboss", 9912u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(ti >= 0);
+        tunnel *t = &ec->tunnels[ti];
+        strcpy(t->mode, "udppunch");
+        t->family = OP_FAM_V4;
+        strcpy(t->mapped_ip, "58.220.188.10");
+        strcpy(t->mapped_text[OP_FAM_V4], "58.220.188.10");
+        t->mapped_port = t->mapped_ports[OP_FAM_V4] = 2059u; /* T_PROBE port measured ~180ms earlier */
+        t->probes[OP_FAM_V4].state = PROBE_DONE;
+        for (int i = 0; i < 4; ++i)
+            t->probes[OP_FAM_V4].udp_ports[i] = (uint16_t)(2059u + i);
+        assert(!op_addr_from_text(&t->peer_addr, "119.133.120.143", 20301u));
+        strcpy(t->peer_text[OP_FAM_V4], "119.133.120.143");
+        t->remote_ports[OP_FAM_V4] = 20301u;
+        t->peer_ready[OP_FAM_V4] = 1;
+
+        uint64_t t_w1 = mono() - 150 * MS;
+        uint64_t t_w2 = t_w1 + 110 * MS;
+        t->state = T_UDP_SAMPLE;
+        t->deadline = t_w2 + 50 * MS;
+        t->udp_sample.fd = -1;
+        t->udp_sample.subpool_mode = 1;
+        t->udp_sample.blade_count = 4u;
+        t->udp_sample.answered_blades = 4u;
+        t->udp_sample.wave1_at = t_w1;
+        t->udp_sample.wave2_at = t_w2;
+        t->udp_sample.wave2_pending = 1;
+        t->udp_sample.wave2_sent = 1;
+        t->udp_sample.wave2_target_cnt = 4u;
+        t->udp_sample.wave2_answered = 4u;
+        /* Wave 1 (t=0): [2180, 28990, 38100, 52200]; Wave 2 (+110ms at 1850/s -> +204 ports,
+         * with Card 0 witness queues swapped across sockets just like live measure_ec_3pt!): */
+        static const uint16_t w1_p[4] = {2180u, 28990u, 38100u, 52200u};
+        static const uint16_t w2_p[4] = {29194u, 2383u, 38305u, 52404u};
+        for (unsigned b = 0; b < 4u; ++b) {
+            t->udp_sample.blade_done[b] = 1;
+            assert(!op_addr_from_text(&t->udp_sample.blade_mapped[b], "58.220.188.10", w1_p[b]));
+            t->udp_sample.wave2_done[b] = 1;
+            t->udp_sample.wave2_port[b] = w2_p[b];
+        }
+        udp_blade_sample_tick(ec, ti, t_w2 + 40 * MS);
+        assert(ec->udp_dq_rate >= 1820u && ec->udp_dq_rate <= 1880u);
+        assert(t->udp_sample_at == t_w2);
+
+        json_object *je = json_object_new_object();
+        assert(announce_sym_window(ec, t, je, OP_FAM_V4) == 2);
+        assert(op_integer(je, "symRate") >= 1820 && op_integer(je, "symRate") <= 1880);
+        assert(t->own_udp_seq_q_count == 4u);
+        /* Stale T_PROBE 2059/2060 must NOT overwrite Wave-2 2383 or evict 29194! */
+        int saw_2383 = 0, saw_29194 = 0;
+        for (unsigned q = 0; q < 4u; ++q) {
+            if (t->own_udp_seq_q[q] == 2383u) saw_2383 = 1;
+            if (t->own_udp_seq_q[q] == 29194u) saw_29194 = 1;
+        }
+        assert(saw_2383 == 1 && saw_29194 == 1);
+
+        /* Verify receiver ingests symRate ~ 1850 (> old 1500 ceiling) and FIFO pacing holds all 608! */
+        int rc_i = new_tunnel(cb, "ecouldpc", 9912u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(rc_i >= 0);
+        tunnel *tr = &cb->tunnels[rc_i];
+        learn_sym_window_client(cb, tr, je);
+        assert(tr->peer_udp_rate >= 1820u && tr->peer_udp_rate <= 1880u);
+
+        ec->udp_micro_pace_force = 1;
+        t->udp_punch_role = UDP_PUNCH_SEND;
+        t->udp_punch_kind = 2;
+        t->udp_peer_kind = 2;
+        t->peer_udp_pba_lo = 20288u;
+        t->peer_udp_pba_hi = 20351u;
+        t->peer_udp_pba_tip1 = 20304u;
+        assert(!op_addr_from_text(&t->peer_addr, "119.133.120.143", 20301u));
+        if (t->fd >= 0)
+            op_close(t->fd);
+        t->fd = socket_bound(1, "0.0.0.0", 0, 0);
+        assert(t->fd >= 0);
+        udp_micro_pace_reset(t);
+        t->punch_next = 0;
+        t->sym_sprayed = 0;
+        t->punch_started = mono();
+        t->sym_spray_at = t->punch_started;
+        tick_udp_punch(ec, ti, t->punch_started);
+        /* Tick 0 sends exactly batch_lim=96 (band_qi=0) and queues remaining 512 (<= 1024 cap) in FIFO! */
+        assert(t->udp_pace_tick_sent == 96u);
+        assert(t->udp_pace_count == 512u);
+        assert(op_addr_port(&t->udp_pace_items[0].dst) >= 20305u &&
+               op_addr_port(&t->udp_pace_items[0].dst) <= 20309u); /* still band_qi=0, no band_qi=3 inversion! */
+
+        json_object_put(je);
+        close_tunnel(cb, rc_i, NULL);
+        close_tunnel(ec, ti, NULL);
+        op_buffer_clear(&ec->ws_tx);
+        op_buffer_clear(&cb->ws_tx);
+        free(cb);
+        free(ec);
+    }
 }
 
 int main(void) {
