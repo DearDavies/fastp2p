@@ -719,6 +719,14 @@ static void decimal_pba_and_subpool_sampling(void) {
         assert(!op_addr_from_text(&pba_cat.mapped[i], "14.150.217.151", (uint16_t)(30010 + i * 20)));
     assert(fp_tcp_subpool_sample_start(&pba_cat, &gw) == NULL);
 
+    /* 119.133.120.143 PBA-64 rotating across block boundary mid-ladder (21503 -> 17408..17421,
+     * single non-interleaved cluster transition) must NOT trigger subpool sampler. */
+    fp_tcp_family rot_pba_cat = win_cat;
+    assert(!op_addr_from_text(&rot_pba_cat.mapped[0], "119.133.120.143", 21503u));
+    for (unsigned i = 1; i < 9; ++i)
+        assert(!op_addr_from_text(&rot_pba_cat.mapped[i], "119.133.120.143", (uint16_t)(17407u + i)));
+    assert(fp_tcp_subpool_sample_start(&rot_pba_cat, &gw) == NULL);
+
     /* Live 183.37.32.37 unaligned 128-port CGNAT PBA [32148..32275] straddling 32256 (0x7E00):
      * must classify as tight block_size == 128 (never 256 or 512). */
     uint16_t ct_unaligned_cat[10] = {

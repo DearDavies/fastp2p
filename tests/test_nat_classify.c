@@ -10248,6 +10248,7 @@ static void intra_campus_multi_wan_priv_host_and_tri_isp_stun_pool(void) {
         unsigned nt = udp_pool_probe_collect_targets(c, targets);
         assert(nt >= 5u);
         const char *must_have[] = {
+            "106.12.251.193", "106.12.48.88", "106.14.64.5", "129.211.184.12",
             "111.8.3.74", "183.204.78.96", "111.206.174.2", "122.193.121.107", "120.132.47.29"
         };
         for (unsigned m = 0; m < sizeof(must_have) / sizeof(must_have[0]); ++m) {

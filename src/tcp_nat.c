@@ -1349,6 +1349,9 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
     } cl[6];
     memset(cl, 0, sizeof(cl));
     unsigned ccount = 0;
+    unsigned valid_samples = 0;
+    unsigned cluster_switches = 0;
+    int prev_placed = -1;
     op_addr first_ip = {0};
     op_addr all_dests[FP_TCP_PROBE_MAX];
     unsigned total_dests = 0;
@@ -1395,6 +1398,10 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
             placed = (int)ccount++;
             cl[placed].lo = cl[placed].hi = p;
         }
+        ++valid_samples;
+        if (prev_placed >= 0 && placed != prev_placed)
+            ++cluster_switches;
+        prev_placed = placed;
         int seen_cl = 0;
         for (unsigned d = 0; d < cl[placed].dest_count; ++d) {
             if (op_addr_equal(dest, &cl[placed].dests[d])) {
@@ -1432,6 +1439,12 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
     }
     if (ccount < 2u || ccount > 5u || max_p <= min_p || (unsigned)(max_p - min_p) <= 1024u ||
         total_dests < ccount + 2u)
+        return NULL;
+    /* A rotating compact-PBA CGNAT (e.g. 64- or 128-port block exhausted mid-ladder, such as
+     * probe 0 at 21503 followed by probes 1..14 at 17408..17426) switches clusters exactly once
+     * with zero interleaving; keep it on the sequential step allocator instead of subpool mode. */
+    if (ccount == 2u && cluster_switches == 1u && valid_samples >= 8u &&
+        (unsigned)(cl[0].hi - cl[0].lo) < 128u && (unsigned)(cl[1].hi - cl[1].lo) < 128u)
         return NULL;
     unsigned multi_dest_clusters = 0;
     for (unsigned c = 0; c < ccount; ++c) {

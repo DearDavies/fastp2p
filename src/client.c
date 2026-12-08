@@ -2192,12 +2192,13 @@ static uint64_t local_transport_nat(const fastp2p_client *c, int transport) {
 static const char *const FP_DEFAULT_STUN_SERVERS[] = {
     "stun.fastp2p.top:3478",       /* Self-hosted RFC 5780 dual-IP (CN + Global) */
     "stun.hitv.com:3478",          /* Mainland China (CMCC / MangoTV) */
-    "stun.cloudflare.com:3478",    /* Global Anycast (Cloudflare 300+ PoPs) */
+    "stun.chat.bilibili.com:3478", /* Mainland China (Bilibili / Baidu Cloud BGP, 100% 0-loss) */
     "stun.miwifi.com:3478",        /* Mainland China RFC 5780 dual-IP (CU / Xiaomi) */
-    "stun.nextcloud.com:3478",     /* Overseas / Europe RFC 5780 dual-IP */
+    "129.211.184.12:3478",         /* Mainland China (Tencent Cloud BGP, 100% 0-loss) */
     "stun.douyucdn.cn:18000",      /* Mainland China RFC 5780 dual-IP (non-3478 port) */
+    "stun.cloudflare.com:3478",    /* Global Anycast (Cloudflare 300+ PoPs) */
+    "stun.nextcloud.com:3478",     /* Overseas / Europe RFC 5780 dual-IP */
     "global.stun.twilio.com:3478", /* Global Geo-DNS Anycast (US/EU/APAC/LATAM) */
-    "stun.chat.bilibili.com:3478", /* Mainland China (Bilibili / Baidu BGP) */
     "stun.l.google.com:19302",     /* Overseas Anycast (Google, non-3478 port) */
     "fwa.lifesizecloud.com:3478",  /* APAC / Global AWS RFC 5780 dual-IP */
     "stun.bethesda.net:3478",      /* North America RFC 5780 dual-IP */
@@ -2209,9 +2210,12 @@ static const char *const FP_DEFAULT_STUN_SERVERS[] = {
 /* The TCP mapping verdict compares destinations: the gateway's own probe ports are one address
  * and these witnesses are others, so a mapping that follows the destination is told apart from a
  * stable one even before anything is configured. Every witness below speaks RFC 5389 STUN over
- * TCP across Global Anycast, Asia-Pacific (near Mainland China), North America and Europe. */
+ * TCP across Mainland China BGP clouds, Global Anycast, Asia-Pacific, North America and Europe. */
 static const char *const FP_DEFAULT_TCP_MAPPING_POOL[] = {
     "stun.fastp2p.top:3478",       /* Self-hosted TCP STUN (CN + Global) */
+    "106.12.48.88:3478",           /* Mainland China TCP STUN (Baidu Cloud BGP) */
+    "106.14.64.5:3478",            /* Mainland China TCP STUN (Alibaba Cloud BGP) */
+    "129.211.184.12:3478",         /* Mainland China TCP STUN (Tencent Cloud BGP) */
     "turn.cloudflare.com:3478",    /* Global Anycast TCP STUN (Cloudflare) */
     "fwa.lifesizecloud.com:3478",  /* APAC (Singapore) / Global AWS TCP STUN */
     "global.turn.twilio.com:3478", /* Global Geo-DNS Anycast TCP STUN */
@@ -10326,14 +10330,15 @@ static int tcp_array_open(fastp2p_client *c, tunnel *t, uint64_t now) {
                     unsigned step_k = i / dial_qs;
                     unsigned half_steps = (anchor_n / dial_qs) / 2u;
                     unsigned pass_step = pba_span <= 64u ? 32u : 40u;
-                    /* Sweep opener ports per queue band ([+3..+9] and [+13..+19]) with prime
-                     * modulus 7 and slope -2 mod 7 (gcd(3, 7) = 1), advancing linearly across
-                     * 64-port block boundaries when peer step > 0 is confirmed. */
+                    /* Sweep opener ports per queue band ([+3..+9] and [+13..+19] / [+16..+22])
+                     * with prime modulus 7 and slope -2 mod 7 (gcd(3, 7) = 1), advancing linearly
+                     * across PBA block boundaries when peer step > 0 or on odd rotation retries. */
                     unsigned band_lead = (dial_qs == 2u && half_steps > 0u && step_k >= half_steps)
-                                             ? 13u
+                                             ? (pba_span <= 64u ? 13u : 16u)
                                              : 3u;
                     unsigned off = op_pass * pass_step + band_lead + ((step_k * 5u) % 7u);
-                    if (t->peer_tcp_step > 0 && (unsigned)base + off > (unsigned)t->peer_tcp_pba_hi)
+                    if ((t->peer_tcp_step > 0 || (rot_idx & 1u) != 0u) &&
+                        (unsigned)base + off > (unsigned)t->peer_tcp_pba_hi)
                         dst_p = tcp_port_wrap_add(base, (int32_t)off);
                     else
                         dst_p = (uint16_t)(t->peer_tcp_pba_lo +
@@ -17721,7 +17726,9 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                         }
                     }
                     if (t->pool_span_count > 0) {
-                        unsigned dq_rate = tcp_pool_dual_queue_rate(t->tcp_sample, now, &t->pool_dir);
+                        unsigned dq_rate = (!t->tcp_sample_subpools && !t->tcp_sample_blades)
+                                               ? tcp_pool_dual_queue_rate(t->tcp_sample, now, &t->pool_dir)
+                                               : 0u;
                         if (!t->tcp_rate && dq_rate > 0)
                             t->tcp_rate = dq_rate;
                         tcp_dq_remember_and_fill(c, t, now);
@@ -21037,6 +21044,10 @@ static unsigned udp_pool_probe_collect_targets(fastp2p_client *c,
             const char *ip;
             uint16_t port;
         } tri_isp[] = {
+            {"106.12.251.193", 3478},   /* Mainland China Cloud BGP (Bilibili / Baidu, 100/100 0-loss) */
+            {"106.12.48.88", 3478},     /* Mainland China Cloud BGP (Baidu Cloud, 100/100 0-loss) */
+            {"106.14.64.5", 3478},      /* Mainland China Cloud BGP (Alibaba Cloud, 100/100 0-loss) */
+            {"129.211.184.12", 3478},   /* Mainland China Cloud BGP (Tencent Cloud, 100/100 0-loss) */
             {"111.8.3.74", 3478},       /* Mainland China Mobile (CMCC) */
             {"183.204.78.96", 18000},   /* Mainland China Mobile (CMCC, non-3478) */
             {"111.206.174.2", 3478},    /* Mainland China Unicom (CU) */
