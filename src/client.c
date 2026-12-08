@@ -6329,6 +6329,7 @@ static int tcp_pba_env_bounds(const fastp2p_client *c, const char *mapped_ip,
         total = c->tcp_pba_env_samples;
     }
     uint16_t cmin = 0, cmax = 0;
+    uint16_t cports[FP_TCP_PROBE_MAX];
     unsigned cn = 0;
     int single_cat_ip = 0;
     op_addr own_v4 = {0};
@@ -6351,6 +6352,12 @@ static int tcp_pba_env_bounds(const fastp2p_client *c, const char *mapped_ip,
                 if (p < cmin) cmin = p;
                 if (p > cmax) cmax = p;
             }
+            unsigned ins = cn;
+            while (ins > 0u && cports[ins - 1u] > p) {
+                cports[ins] = cports[ins - 1u];
+                --ins;
+            }
+            cports[ins] = p;
             ++cn;
         }
         if (single_cat_ip && cn >= 4u) {
@@ -6399,10 +6406,19 @@ static int tcp_pba_env_bounds(const fastp2p_client *c, const char *mapped_ip,
         if (anchor < emin) emin = anchor;
         if (anchor > emax) emax = anchor;
     }
+    uint32_t max_cgap = 0;
+    for (unsigned i = 1u; i < cn; ++i) {
+        uint32_t gap = (uint32_t)(cports[i] - cports[i - 1u]);
+        if (gap > max_cgap)
+            max_cgap = gap;
+    }
+    int c_adj64_straddle = (cn >= 2u && (uint32_t)(cmax - cmin) < 48u &&
+                            ((uint32_t)cmax & ~63u) == ((uint32_t)cmin & ~63u) + 64u &&
+                            max_cgap <= 12u);
     if (anchor >= 1024u && single_cat_ip && cn >= 8u &&
         (((uint32_t)(cmax - cmin) < 56u &&
           ((uint32_t)cmin & ~63u) == ((uint32_t)cmax & ~63u)) ||
-         (cn >= 10u && (uint32_t)(cmax - cmin) <= 28u)) &&
+         (cn >= 10u && ((uint32_t)(cmax - cmin) <= 28u || c_adj64_straddle))) &&
         ((((uint32_t)anchor & ~63u) != ((uint32_t)cmin & ~63u) &&
           ((uint32_t)anchor & ~63u) != ((uint32_t)cmax & ~63u)) ||
          (emax >= emin && (uint32_t)(emax - emin) >= 64u))) {
@@ -7183,6 +7199,7 @@ static int udp_witness_pba_bounds(const fastp2p_client *c, const char *mapped_ip
     int have_want = mapped_ip && mapped_ip[0] && !op_addr_from_text(&want_ip, mapped_ip, 0);
     op_addr first_ip = {0};
     uint16_t wmin = 0, wmax = 0;
+    uint16_t wports[FP_TCP_PROBE_MAX];
     unsigned wn = 0;
     for (unsigned i = 0; i < c->udp_pool_witness_count && i < FP_TCP_PROBE_MAX; ++i) {
         if (!c->udp_pool_witness_mapped[i].len)
@@ -7202,6 +7219,12 @@ static int udp_witness_pba_bounds(const fastp2p_client *c, const char *mapped_ip
             if (p < wmin) wmin = p;
             if (p > wmax) wmax = p;
         }
+        unsigned ins = wn;
+        while (ins > 0u && wports[ins - 1u] > p) {
+            wports[ins] = wports[ins - 1u];
+            --ins;
+        }
+        wports[ins] = p;
         ++wn;
     }
     if (wn >= 2u && (uint32_t)wmax - (uint32_t)wmin >= NAT_PBA_MAX_SPAN) {
@@ -7218,9 +7241,18 @@ static int udp_witness_pba_bounds(const fastp2p_client *c, const char *mapped_ip
     }
     uint32_t span = (uint32_t)emax - (uint32_t)emin;
     uint32_t wspan = (uint32_t)wmax - (uint32_t)wmin;
+    uint32_t max_wgap = 0;
+    for (unsigned i = 1u; i < wn; ++i) {
+        uint32_t gap = (uint32_t)(wports[i] - wports[i - 1u]);
+        if (gap > max_wgap)
+            max_wgap = gap;
+    }
+    int w_adj64_straddle = (wspan < 48u &&
+                            ((uint32_t)wmax & ~63u) == ((uint32_t)wmin & ~63u) + 64u &&
+                            max_wgap <= 12u);
     if (anchor >= 1024u && wn >= 12u &&
         ((wspan < 56u && ((uint32_t)wmin & ~63u) == ((uint32_t)wmax & ~63u)) ||
-         wspan <= 28u) &&
+         wspan <= 28u || w_adj64_straddle) &&
         ((((uint32_t)anchor & ~63u) != ((uint32_t)wmin & ~63u) &&
           ((uint32_t)anchor & ~63u) != ((uint32_t)wmax & ~63u)) ||
          span >= 64u)) {
@@ -7239,7 +7271,10 @@ static int udp_witness_pba_bounds(const fastp2p_client *c, const char *mapped_ip
             return 0;
         if (wspan < 128u) {
             if (anchor >= 1024u) {
-                uint32_t cb = (wspan < 56u && wn >= 12u) ? 64u : 128u;
+                uint32_t cb = (wspan < 56u && wn >= 12u &&
+                               (((uint32_t)wmin & ~63u) == ((uint32_t)wmax & ~63u) || max_wgap <= 16u))
+                                  ? 64u
+                                  : 128u;
                 uint32_t clo = (uint32_t)anchor & ~(cb - 1u);
                 uint32_t chi = clo + cb - 1u;
                 if (clo >= 1024u && chi <= 65535u) {
@@ -7259,7 +7294,9 @@ static int udp_witness_pba_bounds(const fastp2p_client *c, const char *mapped_ip
         *hi_out = (uint16_t)whi;
         return 1;
     }
-    uint32_t B = (span < 56u && wn >= 12u) ? 64u
+    uint32_t B = (span < 56u && wn >= 12u &&
+                  (((uint32_t)emin & ~63u) == ((uint32_t)emax & ~63u) || max_wgap <= 16u))
+                   ? 64u
                : (span < 128u)             ? 128u
                : (span < 256u)             ? 256u
                                            : 512u;
@@ -7371,10 +7408,10 @@ static int detect_udp_pba_block(const fastp2p_client *c, const tunnel *t,
         return 1;
     if (witness_wide)
         return 0;
-    if (c->tcp_pba_env_wide && t->mapped_ip[0] && !strcmp(c->tcp_pba_env_ip, t->mapped_ip))
-        return 0;
     if (tcp_pba_env_bounds(c, t->mapped_ip, udp_anchor, lo_out, hi_out))
         return 1;
+    if (c->tcp_pba_env_wide && t->mapped_ip[0] && !strcmp(c->tcp_pba_env_ip, t->mapped_ip))
+        return 0;
     uint16_t fresh[1 + UDP_MAPPING_SAMPLES + UDP_AUX_PROBES];
     size_t fn = 0;
     append_sample_port(fresh, &fn, sizeof(fresh) / sizeof(fresh[0]), t->mapped_port);
@@ -21287,7 +21324,11 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
         unsigned singleton_cl = 0;
         unsigned stepping_cl = 0;
         unsigned static_multi_cl = 0;
+        unsigned max_cl_span = 0;
         for (unsigned k = 0; k < pool_n_cl; ++k) {
+            unsigned cl_span = (unsigned)(pool_cl_max[k] - pool_cl_min[k]);
+            if (cl_span > max_cl_span)
+                max_cl_span = cl_span;
             if (pool_cl_cnt[k] >= 2u) {
                 ++multi_witness_cl;
                 if (pool_cl_max[k] > pool_cl_min[k])
@@ -21307,13 +21348,16 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
         if (obs_mp >= 1024u && pool_n_cl > 0u) {
             int near_cl = 0;
             for (unsigned k = 0; k < pool_n_cl; ++k)
-                if (abs((int)obs_mp - (int)pool_cl[k]) <= 1024) {
+                if (tcp_dq_min_dist(obs_mp, pool_cl[k], 2) <= 1024u) {
                     near_cl = 1;
                     break;
                 }
             if (!near_cl)
                 obs_extra = 1u;
         }
+        if (obs_extra && n_ans >= 16u && pool_n_cl >= 2u && pool_n_cl <= 4u &&
+            singleton_cl == 0u && stepping_cl == pool_n_cl && max_cl_span <= 128u)
+            obs_extra = 0;
         unsigned total_pools = pool_n_cl + obs_extra;
         int tcp_says_dest_hashed = 0;
         int tcp_says_multiseq = 0;
@@ -21342,16 +21386,20 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
                     tcp_cl[tcp_cl_n++] = tp;
             }
             int gw_same_pool = (gw_p0 >= 1024u && gw_p1 >= 1024u && abs((int)gw_p1 - (int)gw_p0) <= 512);
+            int gw_same_card = (gw_p0 >= 1024u && gw_p1 >= 1024u && (gw_p0 < 32768u) == (gw_p1 < 32768u));
             if (tcp_cl_n >= 6u && !gw_same_pool)
                 tcp_says_dest_hashed = 1;
             else if (tcp_cl_n >= 2u && tcp_cl_n <= 5u &&
-                     (cat->collected_ips >= 6u || cat->destinations >= 6u) && gw_same_pool)
+                     (cat->collected_ips >= 6u || cat->destinations >= 6u) &&
+                     (gw_same_pool || (tcp_cl_n <= 4u && gw_same_card)))
                 tcp_says_multiseq = 1;
         }
         int is_multi_queue_seq = !is_split_eim && !tcp_says_dest_hashed &&
                                  c->nat[OP_FAM_V4].type != NAT_CONE &&
                                  (tcp_says_multiseq ||
                                   (pool_n_cl >= 2u && total_pools <= 4u && multi_witness_cl >= 2u &&
+                                   max_mp > min_mp && (unsigned)(max_mp - min_mp) > 4096u &&
+                                   max_cl_span <= 128u &&
                                    ((singleton_cl == 0u && stepping_cl >= 1u && n_ans >= pool_n_cl + 3u) ||
                                     (singleton_cl == 1u && stepping_cl >= 2u && n_ans >= pool_n_cl + 4u))));
         int full_range_or_cone = max_mp >= 33000u ||

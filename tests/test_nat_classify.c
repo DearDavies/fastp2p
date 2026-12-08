@@ -12427,6 +12427,153 @@ static void pba64_multiblock_vs_4queue_multiseq_udp_and_tcp_zero_regression(void
     }
 }
 
+static void high_hit_rate_witness_pba64_straddle_and_30w_4subpool_multiseq(void) {
+    /* 1. 30/30 STUN witnesses across 4 tight sequential sub-queues (live ecouldpc 58.220.188.10:
+     *    14934..14941, 27437..27449, 36426..36431, 61377..61382) with a drifted/wrapped earlier
+     *    observed port (13200, >1024 from 14941) and dual-card gateway TCP samples (22774 & 16840)
+     *    must classify as udp_multi_pool_seq=1 (NOT udp_dest_hashed!) and publish symDualSeq=1. */
+    {
+        fastp2p_client *ec = calloc(1, sizeof(*ec));
+        assert(ec);
+        probe_fds_closed(ec);
+        ec->callback = capture_event;
+        ec->nat[OP_FAM_V4].type = NAT_EASY_SYM_INC;
+        ec->nat[OP_FAM_V4].port = 13200u;
+        ec->nat[OP_FAM_V4].second = 13201u;
+        ec->nat[OP_FAM_V4].port2 = 13202u;
+        assert(!op_addr_from_text(&ec->nat[OP_FAM_V4].observed, "58.220.188.10", 13200u));
+
+        static const uint16_t ec_30w[30] = {
+            36426, 14935, 14934, 61377, 14936, 27437, 27438, 61378, 14941, 27441,
+            27444, 27443, 14940, 27440, 14938, 36427, 27442, 14937, 61379, 14939,
+            36429, 36430, 27445, 61382, 27448, 61380, 27449, 36431, 27447, 27446
+        };
+        uint64_t t0 = mono();
+        ec->udp_pool_probe_fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(ec->udp_pool_probe_fd >= 0);
+        ec->udp_pool_probe_active = 1;
+        ec->udp_pool_probe_count = 30u;
+        ec->udp_pool_probe_deadline = t0;
+        for (unsigned i = 0; i < 30u; ++i) {
+            char wip[32];
+            snprintf(wip, sizeof(wip), "106.12.%u.%u", 10u + (i / 16u), 20u + (i % 16u));
+            assert(!op_addr_from_text(&ec->udp_pool_probe_targets[i], wip, 3478));
+            assert(!op_addr_from_text(&ec->udp_pool_probe_mapped[i], "58.220.188.10", ec_30w[i]));
+            ec->udp_pool_probe_done[i] = 1;
+        }
+        captured[0] = 0;
+        udp_pool_probe_tick(ec, t0);
+        assert(ec->udp_dest_hashed == 0);
+        assert(ec->udp_multi_pool_seq == 1 && ec->udp_dq_half == 2);
+        assert(strstr(captured, "multi-queue sequential across 4 queues") != NULL);
+
+        int te_i = new_tunnel(ec, "chenboss", 9910u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(te_i >= 0);
+        tunnel *te = &ec->tunnels[te_i];
+        strcpy(te->mode, "udppunch");
+        te->family = OP_FAM_V4;
+        strcpy(te->mapped_ip, "58.220.188.10");
+        te->mapped_port = 14955u;
+        te->probes[OP_FAM_V4].udp_ports[0] = 14956u;
+        te->probes[OP_FAM_V4].udp_ports[1] = 27462u;
+        json_object *je = json_object_new_object();
+        assert(announce_sym_window(ec, te, je, OP_FAM_V4) == 2);
+        assert(te->own_sym_dual_seq == 1);
+        assert(op_integer(je, "symDualSeq") == 1);
+        assert(op_integer(je, "udpDestHashed") == 0);
+        json_object_put(je);
+        close_tunnel(ec, te_i, NULL);
+        free(ec);
+    }
+
+    /* 2. 23/31 STUN witnesses straddling a 64-port PBA boundary with wspan=29 > 28
+     *    (live chenboss 119.133.120.143: 20468..20497 across 20479|20480) must lock exact
+     *    64-port PBA blocks both within <512 distance (mapped=20050 -> [20032..20095], NOT 512!)
+     *    and across >4096 rotation (mapped=15200 -> [15168..15231]) even after tcp_pba_env_wide=1,
+     *    and rotating compact PBA (<4096 span 19060..20707) must NOT trigger multi-queue seq! */
+    {
+        fastp2p_client *cb = calloc(1, sizeof(*cb));
+        assert(cb);
+        probe_fds_closed(cb);
+        cb->callback = capture_event;
+        cb->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        assert(!op_addr_from_text(&cb->nat[OP_FAM_V4].observed, "119.133.120.143", 19010u));
+
+        /* Rotating PBA burst across 19060..20707 (<4096 total span) must NOT set udp_multi_pool_seq! */
+        static const uint16_t rot_burst[16] = {
+            19060, 19232, 19250, 19254, 19256, 19258, 19266, 19284,
+            19288, 19355, 19361, 20076, 20266, 20588, 20706, 20707
+        };
+        uint64_t t0 = mono();
+        cb->udp_pool_probe_fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(cb->udp_pool_probe_fd >= 0);
+        cb->udp_pool_probe_active = 1;
+        cb->udp_pool_probe_count = 16u;
+        cb->udp_pool_probe_deadline = t0;
+        for (unsigned i = 0; i < 16u; ++i) {
+            char wip[32];
+            snprintf(wip, sizeof(wip), "106.14.10.%u", 10u + i);
+            assert(!op_addr_from_text(&cb->udp_pool_probe_targets[i], wip, 3478));
+            assert(!op_addr_from_text(&cb->udp_pool_probe_mapped[i], "119.133.120.143", rot_burst[i]));
+            cb->udp_pool_probe_done[i] = 1;
+        }
+        udp_pool_probe_tick(cb, t0);
+        assert(cb->udp_multi_pool_seq == 0 && cb->udp_dest_hashed == 0);
+
+        /* Now populate the live 23/31 witness set 20468..20497 (wspan=29 across 20479|20480). */
+        static const uint16_t cb_23w[23] = {
+            20475, 20468, 20471, 20470, 20472, 20473, 20477, 20482,
+            20480, 20479, 20481, 20485, 20483, 20484, 20493, 20486,
+            20487, 20488, 20489, 20497, 20495, 20496, 20494
+        };
+        cb->udp_pool_witness_count = 23u;
+        for (unsigned i = 0; i < 23u; ++i)
+            assert(!op_addr_from_text(&cb->udp_pool_witness_mapped[i], "119.133.120.143", cb_23w[i]));
+        tcp_pba_env_note(cb, "119.133.120.143", 20470u);
+        tcp_pba_env_note(cb, "119.133.120.143", 15190u);
+        assert(cb->tcp_pba_env_wide == 1);
+
+        int tu_i = new_tunnel(cb, "ecouldpc", 9911u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(tu_i >= 0);
+        tunnel *tu = &cb->tunnels[tu_i];
+        strcpy(tu->mode, "udppunch");
+        tu->family = OP_FAM_V4;
+        strcpy(tu->mapped_ip, "119.133.120.143");
+
+        uint16_t ulo = 0, uhi = 0;
+        tu->mapped_port = 20050u; /* span = 447 (< 512): must lock 64-port [20032..20095], NOT 512! */
+        assert(detect_udp_pba_block(cb, tu, &ulo, &uhi) == 1);
+        assert(ulo == 20032u && uhi == 20095u);
+        assert(udp_pba_is_compact(ulo, uhi) == 1);
+
+        tu->mapped_port = 15200u; /* span = 5297 (>= 4096) with tcp_pba_env_wide=1: must lock [15168..15231]! */
+        assert(detect_udp_pba_block(cb, tu, &ulo, &uhi) == 1);
+        assert(ulo == 15168u && uhi == 15231u);
+        assert(udp_pba_is_compact(ulo, uhi) == 1);
+
+        /* Dual-tip 128-port PBA with a 30-port internal gap across 20543|20544 must NOT collapse to 64! */
+        fastp2p_client *p128 = calloc(1, sizeof(*p128));
+        assert(p128);
+        probe_fds_closed(p128);
+        p128->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        static const uint16_t w128_gap[12] = {
+            20510, 20511, 20512, 20513, 20514, 20515,
+            20545, 20546, 20547, 20548, 20549, 20550
+        };
+        p128->udp_pool_witness_count = 12u;
+        for (unsigned i = 0; i < 12u; ++i)
+            assert(!op_addr_from_text(&p128->udp_pool_witness_mapped[i], "14.150.3.35", w128_gap[i]));
+        uint16_t p128_lo = 0, p128_hi = 0;
+        int wwide = 0;
+        assert(udp_witness_pba_bounds(p128, "14.150.3.35", 20552u, &p128_lo, &p128_hi, &wwide) == 1);
+        assert((unsigned)(p128_hi - p128_lo + 1u) == 128u);
+        free(p128);
+
+        close_tunnel(cb, tu_i, NULL);
+        free(cb);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -12733,5 +12880,6 @@ int main(void) {
     dual_region_cn_and_global_stun_resilience();
     four_mode_family_preference_and_auto_fallback();
     pba64_multiblock_vs_4queue_multiseq_udp_and_tcp_zero_regression();
+    high_hit_rate_witness_pba64_straddle_and_30w_4subpool_multiseq();
     return 0;
 }
