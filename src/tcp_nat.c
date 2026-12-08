@@ -1345,6 +1345,7 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
         unsigned dest_count;
         int has_gw;
         fp_tcp_probe_target stun_targets[2];
+        uint64_t stun_at[2];
         unsigned stun_count;
     } cl[6];
     memset(cl, 0, sizeof(cl));
@@ -1413,7 +1414,7 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
             cl[placed].dests[cl[placed].dest_count++] = *dest;
         if (op_addr_equal(dest, gateway)) {
             cl[placed].has_gw = 1;
-        } else if (cl[placed].stun_count < 2u) {
+        } else {
             int is_stun = (dport != 27180u && dport != 27181u);
             for (unsigned t = 0; t < catalog->target_count && t < FP_TCP_PROBE_MAX; ++t) {
                 if (op_addr_equal(dest, &catalog->targets[t].address) &&
@@ -1431,9 +1432,35 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
                 }
             }
             if (!dup_stun) {
-                unsigned si = cl[placed].stun_count++;
-                cl[placed].stun_targets[si].address = *dest;
-                cl[placed].stun_targets[si].stun = is_stun;
+                uint64_t sat = catalog->sample_at[i];
+                fp_tcp_probe_target cand;
+                cand.address = *dest;
+                cand.stun = is_stun;
+                if (cl[placed].stun_count < 2u) {
+                    unsigned si = cl[placed].stun_count++;
+                    cl[placed].stun_targets[si] = cand;
+                    cl[placed].stun_at[si] = sat;
+                    if (si == 1u && sat > 0 && cl[placed].stun_at[0] > 0 &&
+                        sat < cl[placed].stun_at[0]) {
+                        fp_tcp_probe_target tmp_t = cl[placed].stun_targets[0];
+                        uint64_t tmp_a = cl[placed].stun_at[0];
+                        cl[placed].stun_targets[0] = cl[placed].stun_targets[1];
+                        cl[placed].stun_at[0] = cl[placed].stun_at[1];
+                        cl[placed].stun_targets[1] = tmp_t;
+                        cl[placed].stun_at[1] = tmp_a;
+                    }
+                } else if (sat > 0 && cl[placed].stun_at[1] > 0 && sat < cl[placed].stun_at[1]) {
+                    cl[placed].stun_targets[1] = cand;
+                    cl[placed].stun_at[1] = sat;
+                    if (cl[placed].stun_at[0] > 0 && sat < cl[placed].stun_at[0]) {
+                        fp_tcp_probe_target tmp_t = cl[placed].stun_targets[0];
+                        uint64_t tmp_a = cl[placed].stun_at[0];
+                        cl[placed].stun_targets[0] = cl[placed].stun_targets[1];
+                        cl[placed].stun_at[0] = cl[placed].stun_at[1];
+                        cl[placed].stun_targets[1] = tmp_t;
+                        cl[placed].stun_at[1] = tmp_a;
+                    }
+                }
             }
         }
     }
@@ -1465,9 +1492,18 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
         if (!cl[c].has_gw && cl[c].stun_count > 0u)
             targets[count++] = cl[c].stun_targets[0];
     }
-    for (unsigned c = 0; c < ccount && count < FP_TCP_PROBE_SLOTS; ++c) {
-        if (cl[c].stun_count > 1u)
-            targets[count++] = cl[c].stun_targets[1];
+    for (unsigned pass_tier = 0; pass_tier < 3u && count < FP_TCP_PROBE_SLOTS; ++pass_tier) {
+        for (unsigned c = 0; c < ccount && count < FP_TCP_PROBE_SLOTS; ++c) {
+            int match_tier = pass_tier == 0u ? (!cl[c].has_gw && cl[c].lo >= 32768u)
+                           : pass_tier == 1u ? (!cl[c].has_gw && cl[c].lo < 32768u)
+                                             : cl[c].has_gw;
+            if (!match_tier)
+                continue;
+            if (cl[c].has_gw && cl[c].stun_count > 0u)
+                targets[count++] = cl[c].stun_targets[0];
+            else if (!cl[c].has_gw && cl[c].stun_count > 1u)
+                targets[count++] = cl[c].stun_targets[1];
+        }
     }
     if (count <= 2u)
         return NULL;
