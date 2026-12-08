@@ -11914,6 +11914,314 @@ static void four_mode_family_preference_and_auto_fallback(void) {
     }
 }
 
+static void pba64_multiblock_vs_4queue_multiseq_udp_and_tcp_zero_regression(void) {
+    /* 1. Self-spray rate poisoning guard + Card-1 (>= 32768) 300 s survival & witness refresh. */
+    {
+        fastp2p_client *srv = calloc(1, sizeof(*srv));
+        assert(srv);
+        probe_fds_closed(srv);
+        uint64_t t0 = mono();
+        srv->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        srv->udp_multi_pool_seq = 1;
+        srv->udp_dq_half = 2;
+        strcpy(srv->udp_dq_ip, "58.220.188.10");
+        static const uint16_t q_init[4] = {7580, 27720, 39100, 52550};
+        for (unsigned q = 0; q < 4u; ++q) {
+            srv->udp_dq_port[q] = q_init[q];
+            srv->udp_dq_at[q] = t0;
+        }
+        srv->udp_dq_rate = 18u;
+
+        int ti = new_tunnel(srv, "chenboss", 9801u, FASTP2P_TRANSPORT_QUIC, 0);
+        assert(ti >= 0);
+        tunnel *t = &srv->tunnels[ti];
+        strcpy(t->mode, "udppunch");
+        t->family = OP_FAM_V4;
+        strcpy(t->mapped_ip, "58.220.188.10");
+        strcpy(t->mapped_text[OP_FAM_V4], "58.220.188.10");
+
+        /* Partial 5-tuple reuse spray: self_pkts_prev = 3648 (self_q = 1824), fwd = 1200 in 2 s.
+         * Must NOT poison udp_dq_rate to 600/s, AND at t0 + 150 s (> 90 s) Card-0 gateway probes
+         * must NOT expire or evict the two Card-1 (>= 32768) queues! */
+        t->mapped_port = t->mapped_ports[OP_FAM_V4] = 7580 + 1200;
+        t->probes[OP_FAM_V4].udp_ports[0] = 7580 + 1199;
+        t->probes[OP_FAM_V4].udp_ports[1] = 7580 + 1200;
+        t->probes[OP_FAM_V4].udp_ports[2] = 27720 + 1199;
+        t->probes[OP_FAM_V4].udp_ports[3] = 27720 + 1200;
+        int dual_seq = 0;
+        (void)udp_dq_remember_and_alt(srv, t, 1, t0 + 2 * NS, 3648u, &dual_seq);
+        assert(dual_seq == 1);
+        assert(srv->udp_dq_rate == 18u);
+
+        /* Genuine idle-card observation: self_pkts_prev = 3648 (self_q = 1824) on Card 1 while
+         * Card 0 only drifted +40 ports in 2 s (40 * 4 <= 1824, 20/s <= 64/s) -> learns ~19/s! */
+        t->mapped_port = t->mapped_ports[OP_FAM_V4] = 7580 + 1240;
+        t->probes[OP_FAM_V4].udp_ports[0] = 7580 + 1239;
+        t->probes[OP_FAM_V4].udp_ports[1] = 7580 + 1240;
+        t->probes[OP_FAM_V4].udp_ports[2] = 27720 + 1239;
+        t->probes[OP_FAM_V4].udp_ports[3] = 27720 + 1240;
+        (void)udp_dq_remember_and_alt(srv, t, 1, t0 + 4 * NS, 3648u, &dual_seq);
+        assert(srv->udp_dq_rate >= 18u && srv->udp_dq_rate <= 22u);
+
+        /* 150 s later (past old 90 s TTL) + noisy 3rd Card-0 cluster: Card-1 queues remain
+         * protected and published in own_udp_seq_q! */
+        uint64_t t150 = t0 + 150 * NS;
+        uint16_t p0_150 = (uint16_t)(7580 + 1240 + 146 * srv->udp_dq_rate);
+        t->mapped_port = t->mapped_ports[OP_FAM_V4] = p0_150;
+        t->probes[OP_FAM_V4].udp_ports[0] = (uint16_t)(p0_150 - 1u);
+        t->probes[OP_FAM_V4].udp_ports[1] = p0_150;
+        t->probes[OP_FAM_V4].udp_ports[2] = 18400u; /* unexpected 3rd < 32768 port */
+        t->probes[OP_FAM_V4].udp_ports[3] = 18401u;
+        (void)udp_dq_remember_and_alt(srv, t, 1, t150, 0u, &dual_seq);
+        unsigned hi_q = 0, lo_q = 0;
+        for (unsigned q = 0; q < t->own_udp_seq_q_count; ++q) {
+            if (t->own_udp_seq_q[q] >= 32768u)
+                ++hi_q;
+            else
+                ++lo_q;
+        }
+        assert(t->own_udp_seq_q_count == 4u && hi_q == 2u && lo_q == 2u);
+
+        /* Witness pool refresh when all 4 udp_dq_port[] slots are already occupied (> 512 drift)
+         * updates all 4 queue tips in-place instead of dropping them! */
+        uint64_t t180 = t0 + 180 * NS;
+        static const uint16_t fresh_w[8] = {
+            12100, 12102, 31200, 31202, 43500, 43502, 56900, 56902
+        };
+        srv->udp_pool_probe_fd = socket_bound(1, "127.0.0.1", 0, 0);
+        assert(srv->udp_pool_probe_fd >= 0);
+        srv->udp_pool_probe_active = 1;
+        srv->udp_pool_probe_count = 8u;
+        srv->udp_pool_probe_deadline = t180;
+        for (unsigned i = 0; i < 8u; ++i) {
+            char wip[32];
+            snprintf(wip, sizeof(wip), "52.24.180.%u", 10u + i);
+            assert(!op_addr_from_text(&srv->udp_pool_probe_targets[i], wip, 3478));
+            assert(!op_addr_from_text(&srv->udp_pool_probe_mapped[i], "58.220.188.10", fresh_w[i]));
+            srv->udp_pool_probe_done[i] = 1;
+        }
+        udp_pool_probe_tick(srv, t180);
+        unsigned fresh_hi = 0, fresh_lo = 0;
+        for (unsigned q = 0; q < 4u; ++q) {
+            assert(srv->udp_dq_at[q] == t180);
+            if (srv->udp_dq_port[q] >= 32768u)
+                ++fresh_hi;
+            else
+                ++fresh_lo;
+        }
+        assert(srv->udp_dq_port[4] == 0u && srv->udp_dq_port[5] == 0u);
+        assert(fresh_hi == 2u && fresh_lo == 2u);
+
+        /* TCP 4-queue CGNAT: partial self_syns_prev = 8192 (self_q = 4096) with fwd = 2500
+         * must NOT poison tcp_dq_rate AND must never append 5th/6th phantom spans! */
+        srv->tcp_dq_half = 2;
+        strcpy(srv->tcp_dq_ip, "58.220.188.10");
+        static const uint16_t tq_init[4] = {15900, 22350, 39880, 56010};
+        for (unsigned q = 0; q < 4u; ++q) {
+            srv->tcp_dq_port[q] = tq_init[q];
+            srv->tcp_dq_at[q] = t0;
+        }
+        srv->tcp_dq_rate = 24u;
+        srv->tcp_prev_self_syns = 8192u;
+        int tti = new_tunnel(srv, "chenboss-tcp", 9802u, FASTP2P_TRANSPORT_TCP, 0);
+        assert(tti >= 0);
+        tunnel *tt = &srv->tunnels[tti];
+        strcpy(tt->mapped_ip, "58.220.188.10");
+        assert(!op_addr_from_text(&tt->pool_addrs[0], "58.220.188.10", 0));
+        tt->pool_addr_count = 1u;
+        tt->pool_dir = 1;
+        tt->pool_span_count = 2u;
+        tt->pool_lo[0] = (15900 + 2500) - TCP_DUAL_QUEUE_BACK_PAD;
+        tt->pool_hi[0] = (15900 + 2500) + TCP_DUAL_QUEUE_FWD_PAD;
+        tt->pool_lo[1] = (22350 + 2500) - TCP_DUAL_QUEUE_BACK_PAD;
+        tt->pool_hi[1] = (22350 + 2500) + TCP_DUAL_QUEUE_FWD_PAD;
+        tcp_dq_remember_and_fill(srv, tt, t0 + 4 * NS);
+        assert(srv->tcp_dq_rate == 24u);
+        assert(tt->pool_span_count == 4u);
+
+        close_tunnel(srv, tti, NULL);
+        close_tunnel(srv, ti, NULL);
+        op_buffer_clear(&srv->ws_tx);
+        free(srv);
+    }
+
+    /* 2. Multi-block rotating PBA-64 (chenboss 119.133.120.143) must NOT hallucinate 1024..4096
+     *    wide PBA after rotating blocks, and single-pointer mid-crossing keeps tip2 == 0. */
+    {
+        fastp2p_client *cb = calloc(1, sizeof(*cb));
+        assert(cb);
+        probe_fds_closed(cb);
+        cb->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+        cb->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        cb->tcp_nat.family[OP_FAM_V4].samples = 10u;
+        for (unsigned i = 0; i < 10u; ++i) {
+            uint16_t cp = (uint16_t)(19780u + i);
+            assert(!op_addr_from_text(&cb->tcp_nat.family[OP_FAM_V4].mapped[i],
+                                      "119.133.120.143", cp));
+            tcp_pba_env_note(cb, "119.133.120.143", cp);
+        }
+        cb->udp_pool_witness_count = 16u;
+        for (unsigned i = 0; i < 16u; ++i)
+            assert(!op_addr_from_text(&cb->udp_pool_witness_mapped[i],
+                                      "119.133.120.143", (uint16_t)(19820u + (i % 18u))));
+
+        /* Rotate UDP to block [17472..17535] (anchor 17506): must detect 64-port [17472..17535]! */
+        int u_i = new_tunnel(cb, "ecouldpc", 9803u, FASTP2P_TRANSPORT_QUIC, 1);
+        assert(u_i >= 0);
+        tunnel *tu = &cb->tunnels[u_i];
+        strcpy(tu->mapped_ip, "119.133.120.143");
+        tu->mapped_port = 17506u;
+        for (int i = 0; i < 4; ++i)
+            tu->probes[OP_FAM_V4].udp_ports[i] = (uint16_t)(17507u + i);
+        uint16_t ulo = 0, uhi = 0;
+        assert(detect_udp_pba_block(cb, tu, &ulo, &uhi) == 1);
+        assert(ulo == 17472u && uhi == 17535u);
+        assert(udp_pba_is_compact(ulo, uhi) == 1);
+
+        /* Adjacent 1-block rotation ([19776..19839] -> [19712..19775], span 82 < 128) AND
+         * > 4096 cross-range rotation (24520 -> [24512..24575] after tcp_pba_env_wide == 1)
+         * must STILL lock exact 64-port blocks in both TCP and UDP! */
+        uint16_t env_lo = 0, env_hi = 0;
+        assert(tcp_pba_env_bounds(cb, "119.133.120.143", 19730u, &env_lo, &env_hi) == 1);
+        assert(env_lo == 19712u && env_hi == 19775u);
+        tcp_pba_env_note(cb, "119.133.120.143", 24520u);
+        assert(cb->tcp_pba_env_wide == 1);
+        assert(tcp_pba_env_bounds(cb, "119.133.120.143", 24524u, &env_lo, &env_hi) == 1);
+        assert(env_lo == 24512u && env_hi == 24575u);
+        tu->mapped_port = 24525u;
+        assert(detect_udp_pba_block(cb, tu, &ulo, &uhi) == 1);
+        assert(ulo == 24512u && uhi == 24575u);
+        for (uint16_t sp = 21022u; sp <= 21026u; ++sp)
+            tcp_pba_env_note(cb, "119.133.120.143", sp);
+        assert(tcp_pba_env_bounds(cb, "119.133.120.143", 21026u, &env_lo, &env_hi) == 1);
+        assert(env_lo == 20992u && env_hi == 21055u);
+        uint16_t cross_mid[5] = {21022u, 21023u, 21024u, 21025u, 21026u};
+        uint16_t tip1 = 0, tip2 = 0;
+        compute_pba_tips(cross_mid, 5, env_lo, env_hi, &tip1, &tip2);
+        assert(tip1 == 21026u && tip2 == 0u);
+
+        close_tunnel(cb, u_i, NULL);
+        free(cb);
+    }
+
+    /* 3. Cold-start single-pointer PBA-64 OPENER (chenboss [20992..21055], mapped=20993,
+     *    tip1=21010, tip2=0) vs 2-card 4-queue CGNAT DIALER (ecouldpc 58.220.188.10):
+     *    100% deterministic 5-tuple (m, w) collision across ALL -35..+35 drift phases and
+     *    BOTH queue parities on Card 1 in Pass 0 (Rotation 0) AND on Card 0 in Pass 1 (Rotation 2)! */
+    {
+        fastp2p_client *cb = calloc(1, sizeof(*cb));
+        fastp2p_client *ec = calloc(1, sizeof(*ec));
+        assert(cb && ec);
+        probe_fds_closed(cb);
+        probe_fds_closed(ec);
+        cb->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+        ec->tcp_nat.family[OP_FAM_V4].type = FP_NAT_DEPENDENT;
+
+        int t_cb = new_tunnel(cb, "ecouldpc", 9804u, FASTP2P_TRANSPORT_TCP, 1);
+        int t_ec = new_tunnel(ec, "chenboss", 9804u, FASTP2P_TRANSPORT_TCP, 0);
+        assert(t_cb >= 0 && t_ec >= 0);
+        tunnel *op = &cb->tunnels[t_cb];
+        tunnel *dl = &ec->tunnels[t_ec];
+        strcpy(op->mode, "tcppunch");
+        strcpy(dl->mode, "tcppunch");
+        op->tcp_v2 = dl->tcp_v2 = 1;
+        op->family = dl->family = OP_FAM_V4;
+        op->peer_id = op_node_id("ecouldpc");
+        dl->peer_id = op_node_id("chenboss");
+
+        strcpy(op->mapped_ip, "119.133.120.143");
+        op->mapped_port = op->mapped_ports[OP_FAM_V4] = 20993u; /* > 16 below tip1=21010! */
+        op->tcp_last_port = 21010u;
+        op->tcp_own_pba_lo = 20992u;
+        op->tcp_own_pba_hi = 21055u;
+        op->tcp_own_pba_tip1 = 21010u;
+        op->tcp_own_pba_tip2 = 0u;
+        op->peer_tcp_dependent = 1;
+        op->peer_tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+        op->peer_tcp_multi_subpool = 1;
+        op->peer_pool_addr_count = 1u;
+        assert(!op_addr_from_text(&op->peer_pool_addrs[0], "58.220.188.10", 0));
+        assert(!op_addr_from_text(&op->peer_addr, "58.220.188.10", 15900));
+        op->peer_pool_span_count = 4u;
+        op->peer_pool_dir = 1;
+        static const uint16_t q_tips[4] = {15900u, 22350u, 39880u, 56010u};
+        for (unsigned s = 0; s < 4u; ++s) {
+            op->peer_pool_lo[s] = q_tips[s] - TCP_DUAL_QUEUE_BACK_PAD;
+            op->peer_pool_hi[s] = q_tips[s] + TCP_DUAL_QUEUE_FWD_PAD;
+        }
+        op->peer_tcp_rate = 24u;
+
+        dl->own_tcp_multi_subpool = 1;
+        dl->pool_span_count = 4u;
+        dl->peer_tcp_dependent = 1;
+        dl->peer_tcp_mapping = FP_TCP_MAP_UNPREDICTABLE;
+        dl->remote_ports[OP_FAM_V4] = 20993u;
+        dl->peer_tcp_last_port = 21010u;
+        dl->peer_tcp_pba_lo = 20992u;
+        dl->peer_tcp_pba_hi = 21055u;
+        dl->peer_tcp_pba_tip1 = 21010u;
+        dl->peer_tcp_pba_tip2 = 0u;
+
+        op->punch_role = punch_role_decide(cb, op);
+        dl->punch_role = punch_role_decide(ec, dl);
+        assert(op->punch_role == TCP_PUNCH_OPENER);
+        assert(dl->punch_role == TCP_PUNCH_DIALER);
+        assert(tcp_tunnel_spray_cap(cb, op) == 32u);
+        assert(tcp_birthday_pool_prefix(op, 0u, 32u) == 24u);
+        assert(tcp_birthday_pool_prefix(op, 1u, 32u) == 24u);
+
+        op->spray_launch_elapsed_s = 0.5;
+        for (unsigned target_card = 0; target_card < 2u; ++target_card) {
+            /* target_card == 0 -> Card 1 (>= 32768) in Pass 0 (rot_idx = 0, op_pass = 0);
+             * target_card == 1 -> Card 0 (< 32768) in Pass 1 (rot_idx = 2, op_pass = 1). */
+            unsigned pass = target_card;
+            double el_s = pass == 0u ? 0.5 : (0.5 + 3.6);
+            int32_t exp_bg = (int32_t)(24.0 * el_s + 0.5);
+            int32_t exp_prior = (int32_t)(pass * 2u * 256u);
+            uint16_t op_w[24], op_m[24];
+            for (unsigned idx = 0; idx < 24u; ++idx) {
+                op_addr out = {0};
+                assert(tcp_birthday_pool_target_client(cb, op, pass, el_s, idx, 24u, &out, NULL) == 0);
+                op_w[idx] = op_addr_port(&out);
+                unsigned adv = pass * 32u + idx + 1u;
+                op_m[idx] = (uint16_t)(20992u + (((21010u - 20992u) + adv) % 64u));
+            }
+            uint16_t base_q0 = pass == 0u ? q_tips[2] : q_tips[0];
+            uint16_t base_q1 = pass == 0u ? q_tips[3] : q_tips[1];
+            for (unsigned parity = 0; parity < 2u; ++parity) {
+                for (int drift_err = -35; drift_err <= 35; ++drift_err) {
+                    uint16_t cur_q0 = half_card_wrap_add(base_q0, exp_bg + exp_prior + drift_err);
+                    uint16_t cur_q1 = half_card_wrap_add(base_q1, exp_bg + exp_prior + drift_err);
+                    int hit_q0 = 0, hit_q1 = 0;
+                    for (unsigned i = 0; i < 384u; ++i) {
+                        unsigned step_k = i / 2u;
+                        unsigned band_lead = step_k >= 96u ? 13u : 3u;
+                        unsigned off = pass * 32u + band_lead + ((step_k * 5u) % 7u);
+                        uint16_t dst_p = (uint16_t)(20992u + (((21010u - 20992u) + off) % 64u));
+                        int lane1 = ((i & 1u) ^ parity) != 0u;
+                        uint16_t w_i = half_card_wrap_add(lane1 ? cur_q1 : cur_q0,
+                                                          (int32_t)step_k + 1);
+                        for (unsigned k = 0; k < 20u; ++k) {
+                            if (op_w[k] == w_i && op_m[k] == dst_p) {
+                                if (lane1)
+                                    hit_q1 = 1;
+                                else
+                                    hit_q0 = 1;
+                            }
+                        }
+                    }
+                    assert(hit_q0 == 1 && hit_q1 == 1);
+                }
+            }
+        }
+
+        close_tunnel(cb, t_cb, NULL);
+        close_tunnel(ec, t_ec, NULL);
+        free(cb);
+        free(ec);
+    }
+}
+
 int main(void) {
     assert(!op_platform_init());
     punch_role_follows_both_nat_types();
@@ -12219,5 +12527,6 @@ int main(void) {
     unique_tunnel_port_collision_retry_and_exhaustion();
     dual_region_cn_and_global_stun_resilience();
     four_mode_family_preference_and_auto_fallback();
+    pba64_multiblock_vs_4queue_multiseq_udp_and_tcp_zero_regression();
     return 0;
 }

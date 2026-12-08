@@ -3701,6 +3701,8 @@ static int probe_synth_public_v4(fastp2p_client *c, tunnel *t) {
     return 1;
 }
 
+static void udp_pool_probe_start(fastp2p_client *c, uint64_t now);
+
 static int start_probe(fastp2p_client *c, int index) {
     tunnel *t = &c->tunnels[index];
     probe_socket_close(t);
@@ -3842,6 +3844,10 @@ static int start_probe(fastp2p_client *c, int index) {
                         t->probes[family].aux_fd[k] = afd;
                     }
                 }
+                if (c->udp_multi_pool_seq && c->udp_dq_half == 2 &&
+                    !c->udp_pool_probe_active && c->udp_pool_witness_at > 0 &&
+                    mono() > c->udp_pool_witness_at + 20 * NS)
+                    udp_pool_probe_start(c, mono());
             }
         } else {
             t->probes[family].state = PROBE_CONNECT;
@@ -4867,16 +4873,17 @@ static void tcp_dq_remember_and_fill(fastp2p_client *c, tunnel *t, uint64_t now)
         if (tip < 1024u)
             continue;
         int match = -1;
+        uint64_t slot_ttl = c->tcp_dq_half == 2 ? (300 * NS) : (90 * NS);
         for (unsigned k = 0; k < DQ_QUEUE_MAX; ++k) {
             if (!c->tcp_dq_port[k] || !c->tcp_dq_at[k] || now < c->tcp_dq_at[k] ||
-                now - c->tcp_dq_at[k] > 90 * NS)
+                now - c->tcp_dq_at[k] > slot_ttl)
                 continue;
             double dt_s = (double)(now - c->tcp_dq_at[k]) / (double)NS;
             int32_t drift = dir * (int32_t)((double)eff_rate * dt_s + 0.5);
             uint16_t proj = tcp_dq_project_port(c->tcp_dq_port[k], drift, c->tcp_dq_half);
             if (tcp_dq_min_dist(tip, proj, c->tcp_dq_half) <= 3072u) {
                 match = (int)k;
-                if (dt_s >= 2.0 && !t->tcp_rate) {
+                if (dt_s >= 2.0 && dt_s <= 90.0 && !t->tcp_rate) {
                     uint16_t fwd = (c->tcp_dq_half && tip < 32768u && c->tcp_dq_port[k] < 32768u)
                                        ? (uint16_t)(((uint32_t)tip + 31744u - c->tcp_dq_port[k]) % 31744u)
                                    : (c->tcp_dq_half == 2 && tip >= 32768u && c->tcp_dq_port[k] >= 32768u)
@@ -4887,7 +4894,8 @@ static void tcp_dq_remember_and_fill(fastp2p_client *c, tunnel *t, uint64_t now)
                                           ? 0u
                                           : (self_syns_prev / (known_queues > 2u ? 2u : known_queues));
                     unsigned net = (c->tcp_dq_half == 2 && self_q > 512u &&
-                                    fwd < self_q && fwd >= 64u && fwd <= 6144u)
+                                    fwd < self_q && fwd * 4u <= self_q &&
+                                    fwd >= 64u && (double)fwd / dt_s <= 80.0)
                                        ? (unsigned)fwd
                                        : (fwd > self_q ? (unsigned)fwd - self_q : 0u);
                     if (net > 0u && net <= 8192u) {
@@ -4900,25 +4908,46 @@ static void tcp_dq_remember_and_fill(fastp2p_client *c, tunnel *t, uint64_t now)
             }
         }
         if (match < 0) {
-            unsigned oldest = 0;
-            for (unsigned k = 0; k < DQ_QUEUE_MAX; ++k) {
-                if (!c->tcp_dq_port[k] || (now > c->tcp_dq_at[k] && now - c->tcp_dq_at[k] > 90 * NS)) {
-                    match = (int)k;
-                    break;
+            int tip_hi = tip >= 32768u;
+            unsigned same_half_cnt = 0;
+            int oldest_same = -1;
+            if (c->tcp_dq_half == 2) {
+                for (unsigned k = 0; k < DQ_QUEUE_MAX; ++k) {
+                    if (!c->tcp_dq_port[k] || !c->tcp_dq_at[k] ||
+                        (now > c->tcp_dq_at[k] && now - c->tcp_dq_at[k] > slot_ttl))
+                        continue;
+                    if ((c->tcp_dq_port[k] >= 32768u) == tip_hi) {
+                        ++same_half_cnt;
+                        if (oldest_same < 0 || c->tcp_dq_at[k] < c->tcp_dq_at[oldest_same])
+                            oldest_same = (int)k;
+                    }
                 }
-                if (c->tcp_dq_at[k] < c->tcp_dq_at[oldest])
-                    oldest = k;
             }
-            if (match < 0)
-                match = (int)oldest;
+            if (c->tcp_dq_half == 2 && same_half_cnt >= 2u && oldest_same >= 0) {
+                match = oldest_same;
+            } else {
+                unsigned oldest = 0;
+                for (unsigned k = 0; k < DQ_QUEUE_MAX; ++k) {
+                    if (!c->tcp_dq_port[k] || (now > c->tcp_dq_at[k] && now - c->tcp_dq_at[k] > slot_ttl)) {
+                        match = (int)k;
+                        break;
+                    }
+                    if (c->tcp_dq_at[k] < c->tcp_dq_at[oldest])
+                        oldest = k;
+                }
+                if (match < 0)
+                    match = (int)oldest;
+            }
         }
         c->tcp_dq_port[match] = tip;
         c->tcp_dq_at[match] = now;
     }
-    if (t->pool_span_count < TCP_POOL_SPAN_MAX) {
-        for (unsigned k = 0; k < DQ_QUEUE_MAX && t->pool_span_count < TCP_POOL_SPAN_MAX; ++k) {
+    unsigned max_fill = c->tcp_dq_half == 2 ? 4u : TCP_POOL_SPAN_MAX;
+    uint64_t fill_ttl = c->tcp_dq_half == 2 ? (300 * NS) : (90 * NS);
+    if (t->pool_span_count < max_fill) {
+        for (unsigned k = 0; k < DQ_QUEUE_MAX && t->pool_span_count < max_fill; ++k) {
             if (!c->tcp_dq_port[k] || !c->tcp_dq_at[k] || now <= c->tcp_dq_at[k] ||
-                now - c->tcp_dq_at[k] > 90 * NS)
+                now - c->tcp_dq_at[k] > fill_ttl)
                 continue;
             double dt_s = (double)(now - c->tcp_dq_at[k]) / (double)NS;
             unsigned r = c->tcp_dq_rate ? c->tcp_dq_rate : 68u;
@@ -4926,13 +4955,18 @@ static void tcp_dq_remember_and_fill(fastp2p_client *c, tunnel *t, uint64_t now)
                                                 dir * (int32_t)((double)r * dt_s + 0.5),
                                                 c->tcp_dq_half);
             int covered = 0;
+            unsigned half_spans = 0;
             for (unsigned s = 0; s < t->pool_span_count; ++s) {
                 uint16_t cur_mid = (uint16_t)(((unsigned)t->pool_lo[s] + (unsigned)t->pool_hi[s]) / 2u);
+                if (c->tcp_dq_half == 2 && (cur_mid >= 32768u) == (proj >= 32768u))
+                    ++half_spans;
                 if (tcp_dq_min_dist(proj, cur_mid, c->tcp_dq_half) <= 2048u) {
                     covered = 1;
                     break;
                 }
             }
+            if (c->tcp_dq_half == 2 && half_spans >= 2u)
+                covered = 1;
             if (!covered) {
                 unsigned pad_lo = dir > 0 ? TCP_DUAL_QUEUE_BACK_PAD : TCP_DUAL_QUEUE_FWD_PAD;
                 unsigned pad_hi = dir > 0 ? TCP_DUAL_QUEUE_FWD_PAD : TCP_DUAL_QUEUE_BACK_PAD;
@@ -5090,9 +5124,10 @@ static uint16_t udp_dq_remember_and_alt(fastp2p_client *c, tunnel *t, int rate_u
         tips[n_tips++] = t->mapped_port;
     }
     unsigned eff_rate = c->udp_dq_rate ? c->udp_dq_rate : 16u;
+    uint64_t slot_ttl = c->udp_dq_half == 2 ? (300 * NS) : (90 * NS);
     unsigned known_queues = 0;
     for (unsigned k = 0; k < DQ_QUEUE_MAX; ++k)
-        if (c->udp_dq_port[k] && c->udp_dq_at[k] && now >= c->udp_dq_at[k] && now - c->udp_dq_at[k] <= 90 * NS)
+        if (c->udp_dq_port[k] && c->udp_dq_at[k] && now >= c->udp_dq_at[k] && now - c->udp_dq_at[k] <= slot_ttl)
             ++known_queues;
     if (n_tips > known_queues)
         known_queues = n_tips;
@@ -5103,14 +5138,14 @@ static uint16_t udp_dq_remember_and_alt(fastp2p_client *c, tunnel *t, int rate_u
         int match = -1;
         for (unsigned k = 0; k < DQ_QUEUE_MAX; ++k) {
             if (!c->udp_dq_port[k] || !c->udp_dq_at[k] || now < c->udp_dq_at[k] ||
-                now - c->udp_dq_at[k] > 90 * NS)
+                now - c->udp_dq_at[k] > slot_ttl)
                 continue;
             double dt_s = (double)(now - c->udp_dq_at[k]) / (double)NS;
             int32_t drift = dir * (int32_t)((double)eff_rate * dt_s + 0.5);
             uint16_t proj = tcp_dq_project_port(c->udp_dq_port[k], drift, c->udp_dq_half);
             if (tcp_dq_min_dist(tip, proj, c->udp_dq_half) <= 3072u) {
                 match = (int)k;
-                if (dt_s >= 1.0) {
+                if (dt_s >= 1.0 && dt_s <= 90.0) {
                     uint16_t fwd = (c->udp_dq_half && tip < 32768u && c->udp_dq_port[k] < 32768u)
                                        ? (uint16_t)(((uint32_t)tip + 31744u - c->udp_dq_port[k]) % 31744u)
                                    : (c->udp_dq_half == 2 && tip >= 32768u && c->udp_dq_port[k] >= 32768u)
@@ -5124,7 +5159,8 @@ static uint16_t udp_dq_remember_and_alt(fastp2p_client *c, tunnel *t, int rate_u
                                                                        ? 2u
                                                                        : known_queues));
                         unsigned net = (c->udp_dq_half == 2 && self_q > 256u &&
-                                        fwd < self_q && fwd >= 16u && fwd <= 4096u)
+                                        fwd < self_q && fwd * 4u <= self_q &&
+                                        fwd >= 16u && (double)fwd / dt_s <= 64.0)
                                            ? (unsigned)fwd
                                            : (fwd > self_q ? (unsigned)fwd - self_q : 0u);
                         if (net > 0u) {
@@ -5139,17 +5175,36 @@ static uint16_t udp_dq_remember_and_alt(fastp2p_client *c, tunnel *t, int rate_u
             }
         }
         if (match < 0) {
-            unsigned oldest = 0;
-            for (unsigned k = 0; k < DQ_QUEUE_MAX; ++k) {
-                if (!c->udp_dq_port[k] || (now > c->udp_dq_at[k] && now - c->udp_dq_at[k] > 90 * NS)) {
-                    match = (int)k;
-                    break;
+            int tip_hi = tip >= 32768u;
+            unsigned same_half_cnt = 0;
+            int oldest_same = -1;
+            if (c->udp_dq_half == 2) {
+                for (unsigned k = 0; k < DQ_QUEUE_MAX; ++k) {
+                    if (!c->udp_dq_port[k] || !c->udp_dq_at[k] ||
+                        (now > c->udp_dq_at[k] && now - c->udp_dq_at[k] > slot_ttl))
+                        continue;
+                    if ((c->udp_dq_port[k] >= 32768u) == tip_hi) {
+                        ++same_half_cnt;
+                        if (oldest_same < 0 || c->udp_dq_at[k] < c->udp_dq_at[oldest_same])
+                            oldest_same = (int)k;
+                    }
                 }
-                if (c->udp_dq_at[k] < c->udp_dq_at[oldest])
-                    oldest = k;
             }
-            if (match < 0)
-                match = (int)oldest;
+            if (c->udp_dq_half == 2 && same_half_cnt >= 2u && oldest_same >= 0) {
+                match = oldest_same;
+            } else {
+                unsigned oldest = 0;
+                for (unsigned k = 0; k < DQ_QUEUE_MAX; ++k) {
+                    if (!c->udp_dq_port[k] || (now > c->udp_dq_at[k] && now - c->udp_dq_at[k] > slot_ttl)) {
+                        match = (int)k;
+                        break;
+                    }
+                    if (c->udp_dq_at[k] < c->udp_dq_at[oldest])
+                        oldest = k;
+                }
+                if (match < 0)
+                    match = (int)oldest;
+            }
         }
         c->udp_dq_port[match] = tip;
         c->udp_dq_at[match] = now;
@@ -5166,20 +5221,27 @@ static uint16_t udp_dq_remember_and_alt(fastp2p_client *c, tunnel *t, int rate_u
         if (!dup)
             t->own_udp_seq_q[t->own_udp_seq_q_count++] = tips[s];
     }
-    for (unsigned k = 0; k < DQ_QUEUE_MAX && t->own_udp_seq_q_count < DQ_QUEUE_MAX; ++k) {
+    unsigned max_seq_q = c->udp_dq_half == 2 ? 4u : DQ_QUEUE_MAX;
+    for (unsigned k = 0; k < DQ_QUEUE_MAX && t->own_udp_seq_q_count < max_seq_q; ++k) {
         if (!c->udp_dq_port[k] || !c->udp_dq_at[k] || now < c->udp_dq_at[k] ||
-            now - c->udp_dq_at[k] > 90 * NS)
+            now - c->udp_dq_at[k] > slot_ttl)
             continue;
         double dt_s = (double)(now - c->udp_dq_at[k]) / (double)NS;
         uint16_t proj = tcp_dq_project_port(c->udp_dq_port[k],
                                             dir * (int32_t)((double)c->udp_dq_rate * dt_s + 0.5),
                                             c->udp_dq_half);
         int dup = 0;
-        for (unsigned j = 0; j < t->own_udp_seq_q_count; ++j)
+        unsigned half_q = 0;
+        for (unsigned j = 0; j < t->own_udp_seq_q_count; ++j) {
+            if (c->udp_dq_half == 2 && (t->own_udp_seq_q[j] >= 32768u) == (proj >= 32768u))
+                ++half_q;
             if (abs((int)proj - (int)t->own_udp_seq_q[j]) < 2 * SYM_WINDOW_HARD) {
                 dup = 1;
                 break;
             }
+        }
+        if (c->udp_dq_half == 2 && half_q >= 2u)
+            dup = 1;
         if (!dup)
             t->own_udp_seq_q[t->own_udp_seq_q_count++] = proj;
     }
@@ -6140,12 +6202,13 @@ static int tcp_pba_env_bounds(const fastp2p_client *c, const char *mapped_ip,
         emax = c->tcp_pba_env_max;
         total = c->tcp_pba_env_samples;
     }
+    uint16_t cmin = 0, cmax = 0;
+    unsigned cn = 0;
+    int single_cat_ip = 0;
     op_addr own_v4 = {0};
     if (!op_addr_from_text(&own_v4, mapped_ip, 0)) {
         const fp_tcp_family *cat = &c->tcp_nat.family[OP_FAM_V4];
-        uint16_t cmin = 0, cmax = 0;
-        unsigned cn = 0;
-        int single_cat_ip = 1;
+        single_cat_ip = 1;
         for (unsigned i = 0; i < cat->samples && i < FP_TCP_PROBE_MAX; ++i) {
             if (!cat->mapped[i].len)
                 continue;
@@ -6210,6 +6273,18 @@ static int tcp_pba_env_bounds(const fastp2p_client *c, const char *mapped_ip,
         if (anchor < emin) emin = anchor;
         if (anchor > emax) emax = anchor;
     }
+    if (anchor >= 1024u && single_cat_ip && cn >= 8u &&
+        (uint32_t)(cmax - cmin) < 56u &&
+        ((uint32_t)cmin & ~63u) == ((uint32_t)cmax & ~63u) &&
+        ((uint32_t)anchor & ~63u) != ((uint32_t)cmin & ~63u)) {
+        uint32_t clo = (uint32_t)anchor & ~63u;
+        uint32_t chi = clo + 63u;
+        if (clo >= 1024u && chi <= 65535u) {
+            *lo_out = (uint16_t)clo;
+            *hi_out = (uint16_t)chi;
+            return 1;
+        }
+    }
     if (total < 8u || emin < 1024u || emax < emin)
         return 0;
     uint32_t span = (uint32_t)emax - (uint32_t)emin;
@@ -6218,6 +6293,39 @@ static int tcp_pba_env_bounds(const fastp2p_client *c, const char *mapped_ip,
     if (span >= 512u) {
         if (total < 10u)
             return 0;
+        int compact_rot = (single_cat_ip && cn >= 6u && (uint32_t)(cmax - cmin) < 128u);
+        uint32_t c_span = (single_cat_ip && cn >= 2u) ? (uint32_t)(cmax - cmin) : 128u;
+        if (!compact_rot && !strcmp(c->tcp_pba_env_ip, mapped_ip) && c->tcp_pba_env_ring_count >= 10u) {
+            uint16_t rmin = UINT16_MAX, rmax = 0, bmin = UINT16_MAX, bmax = 0;
+            unsigned base_pos = (c->tcp_pba_env_ring_pos + 32u - c->tcp_pba_env_ring_count) % 32u;
+            for (unsigned i = 0; i < 5u; ++i) {
+                uint16_t rp = c->tcp_pba_env_ring[(c->tcp_pba_env_ring_pos + 32u - 1u - i) % 32u];
+                uint16_t bp = c->tcp_pba_env_ring[(base_pos + i) % 32u];
+                if (rp < rmin) rmin = rp;
+                if (rp > rmax) rmax = rp;
+                if (bp < bmin) bmin = bp;
+                if (bp > bmax) bmax = bp;
+            }
+            if ((uint32_t)(rmax - rmin) < 64u && (uint32_t)(bmax - bmin) < 64u) {
+                compact_rot = 1;
+                c_span = (uint32_t)(rmax - rmin) > (uint32_t)(bmax - bmin)
+                             ? (uint32_t)(rmax - rmin)
+                             : (uint32_t)(bmax - bmin);
+            }
+        }
+        if (compact_rot) {
+            if (anchor >= 1024u) {
+                uint32_t cb = (c_span < 56u && (cn >= 8u || total >= 14u)) ? 64u : 128u;
+                uint32_t clo = (uint32_t)anchor & ~(cb - 1u);
+                uint32_t chi = clo + cb - 1u;
+                if (clo >= 1024u && chi <= 65535u) {
+                    *lo_out = (uint16_t)clo;
+                    *hi_out = (uint16_t)chi;
+                    return 1;
+                }
+            }
+            return 0;
+        }
         uint32_t wb = span < 1024u ? 1024u : (span < 2048u ? 2048u : 4096u);
         uint32_t wlo = (uint32_t)emin & ~(wb - 1u);
         uint32_t whi = wlo + wb - 1u;
@@ -6268,7 +6376,7 @@ static void compute_pba_tips(const uint16_t *ports, size_t n, uint16_t pba_lo, u
         return;
     uint32_t span = (uint32_t)pba_hi - (uint32_t)pba_lo + 1u;
     uint16_t mid = (uint16_t)((uint32_t)pba_lo + span / 2u);
-    uint16_t max_lo = 0, max_hi = 0;
+    uint16_t max_lo = 0, max_hi = 0, min_hi = UINT16_MAX;
     for (size_t i = 0; i < n; ++i) {
         uint16_t p = ports[i];
         if (p < pba_lo || p > pba_hi)
@@ -6277,11 +6385,16 @@ static void compute_pba_tips(const uint16_t *ports, size_t n, uint16_t pba_lo, u
             if (p > max_lo) max_lo = p;
         } else {
             if (p > max_hi) max_hi = p;
+            if (p < min_hi) min_hi = p;
         }
     }
     if (max_lo && max_hi) {
-        *tip1_out = max_lo;
-        *tip2_out = max_hi;
+        if (min_hi == mid && (uint32_t)(max_hi - max_lo) <= (uint32_t)n + 2u) {
+            *tip1_out = max_hi;
+        } else {
+            *tip1_out = max_lo;
+            *tip2_out = max_hi;
+        }
     } else if (max_lo) {
         *tip1_out = max_lo;
     } else if (max_hi) {
@@ -6969,6 +7082,18 @@ static int udp_witness_pba_bounds(const fastp2p_client *c, const char *mapped_ip
     }
     if (wn < 6u || wmin < 1024u)
         return 0;
+    uint32_t wspan = (uint32_t)wmax - (uint32_t)wmin;
+    if (anchor >= 1024u && wn >= 12u && wspan < 56u &&
+        ((uint32_t)wmin & ~63u) == ((uint32_t)wmax & ~63u) &&
+        ((uint32_t)anchor & ~63u) != ((uint32_t)wmin & ~63u)) {
+        uint32_t clo = (uint32_t)anchor & ~63u;
+        uint32_t chi = clo + 63u;
+        if (clo >= 1024u && chi <= 65535u) {
+            *lo_out = (uint16_t)clo;
+            *hi_out = (uint16_t)chi;
+            return 1;
+        }
+    }
     uint16_t emin = wmin, emax = wmax;
     if (anchor >= 1024u) {
         if (anchor < emin) emin = anchor;
@@ -6980,6 +7105,19 @@ static int udp_witness_pba_bounds(const fastp2p_client *c, const char *mapped_ip
     if (span >= 512u) {
         if (wn < 8u)
             return 0;
+        if (wspan < 128u) {
+            if (anchor >= 1024u) {
+                uint32_t cb = (wspan < 56u && wn >= 12u) ? 64u : 128u;
+                uint32_t clo = (uint32_t)anchor & ~(cb - 1u);
+                uint32_t chi = clo + cb - 1u;
+                if (clo >= 1024u && chi <= 65535u) {
+                    *lo_out = (uint16_t)clo;
+                    *hi_out = (uint16_t)chi;
+                    return 1;
+                }
+            }
+            return 0;
+        }
         uint32_t wb = span < 1024u ? 1024u : (span < 2048u ? 2048u : 4096u);
         uint32_t wlo = (uint32_t)emin & ~(wb - 1u);
         uint32_t whi = wlo + wb - 1u;
@@ -7069,8 +7207,6 @@ static int detect_udp_pba_block(const fastp2p_client *c, const tunnel *t,
         return 0;
     if (c->udp_split_eim || c->udp_multi_pool_seq || c->udp_multi_pool_half_seq || c->udp_dest_hashed)
         return 0;
-    if (c->tcp_pba_env_wide && t->mapped_ip[0] && !strcmp(c->tcp_pba_env_ip, t->mapped_ip))
-        return 0;
     if (!t->mapped_ip[0] || !c->udp_dq_ip[0] || !strcmp(c->udp_dq_ip, t->mapped_ip)) {
         uint16_t qmin = 0, qmax = 0;
         unsigned qn = 0;
@@ -7093,6 +7229,8 @@ static int detect_udp_pba_block(const fastp2p_client *c, const tunnel *t,
     if (udp_witness_pba_bounds(c, t->mapped_ip, t->mapped_port, lo_out, hi_out, &witness_wide))
         return 1;
     if (witness_wide)
+        return 0;
+    if (c->tcp_pba_env_wide && t->mapped_ip[0] && !strcmp(c->tcp_pba_env_ip, t->mapped_ip))
         return 0;
     if (tcp_pba_env_bounds(c, t->mapped_ip, t->mapped_port, lo_out, hi_out))
         return 1;
@@ -8264,28 +8402,48 @@ static int tcp_birthday_pool_target_client(const fastp2p_client *c, const tunnel
                              ? (unsigned)(t->tcp_own_pba_hi - t->tcp_own_pba_lo + 1u)
                              : 0u;
     int own_compact_pba = own_pba_w >= 64u && own_pba_w <= 256u;
+    int single_tip_pba = t->punch_role == TCP_PUNCH_OPENER && own_compact_pba &&
+                         own_pba_w <= 128u && t->tcp_own_pba_tip1 != 0 && t->tcp_own_pba_tip2 == 0;
     int aff_half = (c && dual_card &&
                     (t->punch_role == TCP_PUNCH_AUTO ||
                      (t->punch_role == TCP_PUNCH_OPENER && own_compact_pba)))
                        ? blade_affinity_port_half(c, t->peer_id, &t->peer_addr, mono())
                        : 0;
+    if (aff_half == 0 && dual_card && t->punch_role == TCP_PUNCH_OPENER && own_compact_pba)
+        aff_half = (pass & 1u) ? 1 : 2;
     unsigned s = index % spans;
     unsigned slot = index / spans;
     unsigned per_span = (prefix_count + spans - 1u) / spans;
+    unsigned active_grp_k = 0u, active_grp_n = 1u;
     if (aff_half == 1 || aff_half == 2) {
         unsigned fav_spans = aff_half == 1 ? lo_spans : hi_spans;
         unsigned oth_spans = aff_half == 1 ? hi_spans : lo_spans;
+        unsigned eff_fav = (t->punch_role == TCP_PUNCH_OPENER && own_compact_pba && fav_spans > 2u)
+                               ? 2u
+                               : fav_spans;
         unsigned fav_budget = (t->punch_role == TCP_PUNCH_OPENER && own_compact_pba)
                                   ? ((prefix_count * 5u) / 6u)
                                   : ((prefix_count * 3u) / 4u);
-        if (fav_spans > 0u && oth_spans > 0u && fav_budget >= fav_spans &&
+        if (eff_fav > 0u && oth_spans > 0u && fav_budget >= eff_fav &&
             prefix_count - fav_budget >= oth_spans) {
             int pick_fav = index < fav_budget;
             unsigned sub_idx = pick_fav ? index : (index - fav_budget);
-            unsigned grp_n = pick_fav ? fav_spans : oth_spans;
-            unsigned grp_k = sub_idx % grp_n;
-            slot = sub_idx / grp_n;
-            per_span = ((pick_fav ? fav_budget : (prefix_count - fav_budget)) + grp_n - 1u) / grp_n;
+            unsigned grp_n = pick_fav ? eff_fav : oth_spans;
+            unsigned grp_k;
+            if (single_tip_pba && pick_fav && grp_n == 2u) {
+                unsigned first_n = (fav_budget + 1u) / 2u;
+                grp_k = sub_idx < first_n ? 0u : 1u;
+                slot = grp_k == 0u ? sub_idx : (sub_idx - first_n);
+                per_span = first_n;
+            } else {
+                grp_k = sub_idx % grp_n;
+                slot = sub_idx / grp_n;
+                per_span = ((pick_fav ? fav_budget : (prefix_count - fav_budget)) + grp_n - 1u) / grp_n;
+            }
+            if (pick_fav) {
+                active_grp_k = grp_k;
+                active_grp_n = grp_n;
+            }
             unsigned seen_grp = 0;
             for (unsigned i = 0; i < spans; ++i) {
                 int is_lo = t->peer_pool_lo[i] < 32768u;
@@ -8298,6 +8456,13 @@ static int tcp_birthday_pool_target_client(const fastp2p_client *c, const tunnel
                 }
             }
         }
+    } else if (single_tip_pba && spans == 2u && prefix_count >= 4u) {
+        unsigned first_n = (prefix_count + 1u) / 2u;
+        s = index < first_n ? 0u : 1u;
+        slot = s == 0u ? index : (index - first_n);
+        per_span = first_n;
+        active_grp_k = s;
+        active_grp_n = 2u;
     }
     int dir = t->peer_pool_dir > 0 ? 1 : -1;
     uint16_t tip = dir > 0
@@ -8321,6 +8486,7 @@ static int tcp_birthday_pool_target_client(const fastp2p_client *c, const tunnel
         card_queues = 1u;
     if (t->punch_role == TCP_PUNCH_OPENER) {
         if (own_compact_pba) {
+            unsigned eff_cq = (dual_card && card_queues > 2u) ? 2u : card_queues;
             double punch_el = elapsed_s > t->spray_launch_elapsed_s
                                   ? (elapsed_s - t->spray_launch_elapsed_s)
                                   : 0.0;
@@ -8329,10 +8495,19 @@ static int tcp_birthday_pool_target_client(const fastp2p_client *c, const tunnel
                                : 0u;
             if (rot < pass * 2u)
                 rot = pass * 2u;
-            unsigned dialer_per_q = TCP_PUNCH_ARRAY_LIMIT / card_queues;
+            unsigned dialer_per_q = TCP_PUNCH_ARRAY_LIMIT / eff_cq;
             self_prior = (int32_t)(rot * dialer_per_q);
             slot_stride = 1u;
-            opener_in_rot = (int32_t)(dialer_per_q / 3u);
+            if (single_tip_pba) {
+                if (active_grp_n >= 2u)
+                    opener_in_rot = active_grp_k == 0u
+                                        ? (int32_t)(dialer_per_q >= 192u ? 48u : dialer_per_q / 4u)
+                                        : (int32_t)(dialer_per_q >= 192u ? 140u : (dialer_per_q * 3u) / 5u);
+                else
+                    opener_in_rot = (int32_t)(dialer_per_q / 4u);
+            } else {
+                opener_in_rot = (int32_t)(dialer_per_q / 3u);
+            }
         } else {
             unsigned rot = pass > 0 ? (unsigned)(elapsed_s / ((double)TCP_ARRAY_HOLD_MS / 1000.0) + 0.25) : 0u;
             if (rot < pass)
@@ -9933,10 +10108,12 @@ static int tcp_array_open(fastp2p_client *c, tunnel *t, uint64_t now) {
         if (t->peer_tcp_pba_tip2 >= t->peer_tcp_pba_lo && t->peer_tcp_pba_tip2 <= t->peer_tcp_pba_hi &&
             t->peer_tcp_pba_tip2 != pba_a1)
             pba_a2 = t->peer_tcp_pba_tip2;
-        else if (target_port >= t->peer_tcp_pba_lo && target_port <= t->peer_tcp_pba_hi &&
+        else if (!t->peer_tcp_pba_tip1 &&
+                 target_port >= t->peer_tcp_pba_lo && target_port <= t->peer_tcp_pba_hi &&
                  (!pba_a1 || abs((int)target_port - (int)pba_a1) > 16))
             pba_a2 = target_port;
-        else if (pba_a1 && t->peer_tcp_last_port >= t->peer_tcp_pba_lo &&
+        else if (!t->peer_tcp_pba_tip1 && pba_a1 &&
+                 t->peer_tcp_last_port >= t->peer_tcp_pba_lo &&
                  t->peer_tcp_last_port <= t->peer_tcp_pba_hi &&
                  abs((int)t->peer_tcp_last_port - (int)pba_a1) > 16)
             pba_a2 = t->peer_tcp_last_port;
@@ -9974,19 +10151,35 @@ static int tcp_array_open(fastp2p_client *c, tunnel *t, uint64_t now) {
                 unsigned both = (pba_a1 && pba_a2) ? 1u : 0u;
                 uint16_t base = both ? ((i & 1u) ? pba_a2 : pba_a1)
                                      : (pba_a1 ? pba_a1 : pba_a2);
-                unsigned step_k = both ? (i / 2u) : i;
-                unsigned cyc = step_k / 7u;
-                unsigned off = op_pass * 18u + 4u + ((step_k * 5u) % 7u);
-                if (split_halves && (cyc & 1u) && (pba_span / 2u) >= 32u) {
-                    unsigned hspan = pba_span / 2u;
-                    uint16_t hlo = base < pba_mid ? t->peer_tcp_pba_lo : pba_mid;
-                    dst_p = (uint16_t)(hlo + (((unsigned)(base - hlo) + off) % hspan));
-                } else {
+                if (!both && t->peer_tcp_pba_tip1 != 0 && pba_span <= 128u) {
+                    unsigned dial_qs = (t->own_tcp_multi_subpool || t->pool_span_count >= 2u) ? 2u : 1u;
+                    unsigned step_k = i / dial_qs;
+                    unsigned half_steps = (anchor_n / dial_qs) / 2u;
+                    unsigned pass_step = pba_span <= 64u ? 32u : 40u;
+                    unsigned band_lead = (dial_qs == 2u && half_steps > 0u && step_k >= half_steps)
+                                             ? 13u
+                                             : 3u;
+                    unsigned off = op_pass * pass_step + band_lead + ((step_k * 5u) % 7u);
                     dst_p = (uint16_t)(t->peer_tcp_pba_lo +
                                        (((unsigned)(base - t->peer_tcp_pba_lo) + off) % pba_span));
+                } else {
+                    unsigned step_k = both ? (i / 2u) : i;
+                    unsigned cyc = step_k / 7u;
+                    unsigned off = op_pass * 18u + 4u + ((step_k * 5u) % 7u);
+                    if (split_halves && (cyc & 1u) && (pba_span / 2u) >= 32u) {
+                        unsigned hspan = pba_span / 2u;
+                        uint16_t hlo = base < pba_mid ? t->peer_tcp_pba_lo : pba_mid;
+                        dst_p = (uint16_t)(hlo + (((unsigned)(base - hlo) + off) % hspan));
+                    } else {
+                        dst_p = (uint16_t)(t->peer_tcp_pba_lo +
+                                           (((unsigned)(base - t->peer_tcp_pba_lo) + off) % pba_span));
+                    }
                 }
             } else if (pba_span > 0u && pba_span <= 512u) {
-                dst_p = tcp_birthday_port(t, (t->tcp_birthday_cursor++) % pba_span);
+                if (t->peer_multi_pba_count >= 2u && (i & 1u))
+                    dst_p = tcp_birthday_port(t, t->tcp_birthday_cursor++);
+                else
+                    dst_p = tcp_birthday_port(t, (t->tcp_birthday_cursor++) % pba_span);
             } else {
                 dst_p = tcp_birthday_port(t, t->tcp_birthday_cursor++);
             }
@@ -20936,6 +21129,8 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
                     c->udp_dq_half = 1;
                 snprintf(c->udp_dq_ip, sizeof(c->udp_dq_ip), "%s", mip);
             }
+            unsigned eff_rate = c->udp_dq_rate ? c->udp_dq_rate : 18u;
+            int dir = c->nat[OP_FAM_V4].type == NAT_EASY_SYM_DEC ? -1 : 1;
             for (unsigned i = 0; i < n_ans; ++i) {
                 uint16_t mp = op_addr_port(&ans_mapped[i]);
                 if (mp < 1024u)
@@ -20944,8 +21139,17 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
                     c->udp_dq_half = c->udp_multi_pool_seq ? 2 : 0;
                 int found = 0;
                 for (unsigned q = 0; q < DQ_QUEUE_MAX; ++q) {
-                    if (c->udp_dq_port[q] &&
-                        tcp_dq_min_dist(mp, c->udp_dq_port[q], c->udp_dq_half) <= 512u) {
+                    if (!c->udp_dq_port[q])
+                        continue;
+                    uint16_t proj = c->udp_dq_port[q];
+                    if (c->udp_dq_at[q] > 0 && now > c->udp_dq_at[q] && now - c->udp_dq_at[q] <= 300 * NS) {
+                        double dt_s = (double)(now - c->udp_dq_at[q]) / (double)NS;
+                        proj = tcp_dq_project_port(c->udp_dq_port[q],
+                                                   dir * (int32_t)((double)eff_rate * dt_s + 0.5),
+                                                   c->udp_dq_half);
+                    }
+                    if (tcp_dq_min_dist(mp, c->udp_dq_port[q], c->udp_dq_half) <= 512u ||
+                        (c->udp_dq_at[q] < now && tcp_dq_min_dist(mp, proj, c->udp_dq_half) <= 3072u)) {
                         c->udp_dq_port[q] = mp;
                         c->udp_dq_at[q] = now;
                         found = 1;
@@ -20953,12 +21157,40 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
                     }
                 }
                 if (!found) {
-                    for (unsigned q = 0; q < DQ_QUEUE_MAX; ++q) {
-                        if (!c->udp_dq_port[q]) {
-                            c->udp_dq_port[q] = mp;
-                            c->udp_dq_at[q] = now;
-                            break;
+                    int slot = -1;
+                    int mp_hi = mp >= 32768u;
+                    unsigned same_half_cnt = 0;
+                    int oldest_same_stale = -1;
+                    int oldest_any_stale = -1;
+                    unsigned q_cap = c->udp_dq_half == 2 ? 4u : DQ_QUEUE_MAX;
+                    for (unsigned q = 0; q < q_cap; ++q) {
+                        if (!c->udp_dq_port[q])
+                            continue;
+                        if ((c->udp_dq_port[q] >= 32768u) == mp_hi)
+                            ++same_half_cnt;
+                        if (c->udp_dq_at[q] < now) {
+                            if (oldest_any_stale < 0 || c->udp_dq_at[q] < c->udp_dq_at[oldest_any_stale])
+                                oldest_any_stale = (int)q;
+                            if ((c->udp_dq_port[q] >= 32768u) == mp_hi &&
+                                (oldest_same_stale < 0 || c->udp_dq_at[q] < c->udp_dq_at[oldest_same_stale]))
+                                oldest_same_stale = (int)q;
                         }
+                    }
+                    if (c->udp_dq_half == 2 && same_half_cnt >= 2u && oldest_same_stale >= 0) {
+                        slot = oldest_same_stale;
+                    } else {
+                        for (unsigned q = 0; q < q_cap; ++q) {
+                            if (!c->udp_dq_port[q]) {
+                                slot = (int)q;
+                                break;
+                            }
+                        }
+                        if (slot < 0 && oldest_any_stale >= 0)
+                            slot = oldest_any_stale;
+                    }
+                    if (slot >= 0) {
+                        c->udp_dq_port[slot] = mp;
+                        c->udp_dq_at[slot] = now;
                     }
                 }
             }
