@@ -33,6 +33,7 @@ typedef struct fp_sdwan_windows {
     int address_installed;
     int forwarding_enabled;
     WINTUN_CREATE_ADAPTER_FUNC *create_adapter;
+    WINTUN_OPEN_ADAPTER_FUNC *open_adapter;
     WINTUN_CLOSE_ADAPTER_FUNC *close_adapter;
     WINTUN_GET_ADAPTER_LUID_FUNC *get_luid;
     WINTUN_START_SESSION_FUNC *start_session;
@@ -189,6 +190,7 @@ static DWORD load_driver(fp_sdwan_windows *win) {
     memcpy(&win->member, &address, sizeof(address)); \
 } while (0)
     BIND(create_adapter, CreateAdapter);
+    BIND(open_adapter, OpenAdapter);
     BIND(close_adapter, CloseAdapter);
     BIND(get_luid, GetAdapterLUID);
     BIND(start_session, StartSession);
@@ -431,6 +433,79 @@ static const char *failure(fp_sdwan *state, const char *action, DWORD code) {
     return state->error;
 }
 
+static int wintun_exists_error(DWORD err) {
+    return err == ERROR_ALREADY_EXISTS ||
+           err == ERROR_OBJECT_ALREADY_EXISTS ||
+           err == ERROR_DUP_NAME;
+}
+
+static void purge_reused_adapter_ip_state(NET_LUID luid, uint32_t keep_address) {
+    PMIB_IPFORWARD_TABLE2 routes = NULL;
+    if (GetIpForwardTable2(AF_INET, &routes) == NO_ERROR && routes) {
+        for (ULONG i = 0; i < routes->NumEntries; ++i) {
+            if (routes->Table[i].InterfaceLuid.Value == luid.Value &&
+                routes->Table[i].Protocol == MIB_IPPROTO_NETMGMT)
+                (void)DeleteIpForwardEntry2(&routes->Table[i]);
+        }
+        FreeMibTable(routes);
+    }
+    PMIB_UNICASTIPADDRESS_TABLE addrs = NULL;
+    if (GetUnicastIpAddressTable(AF_INET, &addrs) == NO_ERROR && addrs) {
+        uint32_t keep_be = htonl(keep_address);
+        for (ULONG i = 0; i < addrs->NumEntries; ++i) {
+            if (addrs->Table[i].InterfaceLuid.Value == luid.Value &&
+                addrs->Table[i].Address.Ipv4.sin_addr.s_addr != keep_be)
+                (void)DeleteUnicastIpAddressEntry(&addrs->Table[i]);
+        }
+        FreeMibTable(addrs);
+    }
+}
+
+static DWORD acquire_wintun_adapter(fp_sdwan_windows *win, const GUID *adapter_id, int *reused_out) {
+    if (reused_out)
+        *reused_out = 0;
+    win->adapter = win->create_adapter(L"fastp2p0", L"FastP2P", adapter_id);
+    if (win->adapter)
+        return ERROR_SUCCESS;
+    DWORD err = GetLastError();
+    if (!wintun_exists_error(err))
+        return err ? err : ERROR_GEN_FAILURE;
+    int last_closed_stale = 0;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        last_closed_stale = 0;
+        if (win->open_adapter) {
+            WINTUN_ADAPTER_HANDLE existing = win->open_adapter(L"fastp2p0");
+            if (existing) {
+                WINTUN_SESSION_HANDLE session = win->start_session(existing, WINTUN_RING_CAPACITY);
+                if (session) {
+                    win->adapter = existing;
+                    win->session = session;
+                    if (reused_out)
+                        *reused_out = 1;
+                    return ERROR_SUCCESS;
+                }
+                win->close_adapter(existing);
+                last_closed_stale = 1;
+            }
+        }
+        if (attempt > 0 || last_closed_stale)
+            Sleep(120);
+        win->adapter = win->create_adapter(L"fastp2p0", L"FastP2P", adapter_id);
+        if (win->adapter)
+            return ERROR_SUCCESS;
+        err = GetLastError();
+        if (!wintun_exists_error(err))
+            return err ? err : ERROR_GEN_FAILURE;
+    }
+    if (!last_closed_stale) {
+        win->adapter = win->create_adapter(L"fastp2p0", L"FastP2P", NULL);
+        if (win->adapter)
+            return ERROR_SUCCESS;
+        err = GetLastError();
+    }
+    return err ? err : ERROR_ALREADY_EXISTS;
+}
+
 const char *fp_sdwan_start(fp_sdwan *state) {
     state->error[0] = '\0';
     state->nat_warning[0] = '\0';
@@ -460,19 +535,23 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     }
     static const GUID adapter_id = {0x2e865e8a, 0xe84b, 0x4c4b,
                                     {0x8c, 0xe5, 0x2a, 0x0f, 0x78, 0xe9, 0xbf, 0x31}};
-    win->adapter = win->create_adapter(L"fastp2p0", L"FastP2P", &adapter_id);
-    if (!win->adapter) {
-        DWORD err = GetLastError();
-        if (err == ERROR_ACCESS_DENIED)
+    int reused = 0;
+    error = acquire_wintun_adapter(win, &adapter_id, &reused);
+    if (error) {
+        if (error == ERROR_ACCESS_DENIED)
             state->permanent_error = 1;
-        return failure(state, "cannot create the Wintun adapter", err);
+        return failure(state, "cannot create the Wintun adapter", error);
     }
     win->get_luid(win->adapter, &win->luid);
     if (ConvertInterfaceLuidToGuid(&win->luid, &win->guid) != NO_ERROR)
         win->guid = adapter_id;
-    win->session = win->start_session(win->adapter, WINTUN_RING_CAPACITY);
-    if (!win->session)
-        return failure(state, "cannot start the Wintun packet session", GetLastError());
+    if (reused)
+        purge_reused_adapter_ip_state(win->luid, state->address);
+    if (!win->session) {
+        win->session = win->start_session(win->adapter, WINTUN_RING_CAPACITY);
+        if (!win->session)
+            return failure(state, "cannot start the Wintun packet session", GetLastError());
+    }
     error = configure_link(state);
     if (error)
         return failure(state, "cannot configure the Wintun interface", error);
