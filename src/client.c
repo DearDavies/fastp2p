@@ -93,7 +93,7 @@
 #define TCP_FAST_SYM_PASSES 36u
 #define TCP_COMPACT_PBA_HOLD_MS 3600u
 #define TCP_PINNED_HOLD_MS 26000u
-#define TCP_QUIET_BLADE_HOLD_MS 6200u
+#define TCP_QUIET_BLADE_HOLD_MS 2600u
 #define BLADE_QUIET_RATE_MAX 8u
 #define TCP_SPRAY_PASSES 15u
 #define TCP_SPRAY_FD_RESERVE 256u
@@ -169,6 +169,7 @@ enum { TCP_PUNCH_AUTO, TCP_PUNCH_OPENER, TCP_PUNCH_DIALER };
 #define UDP_BLADE_SYM_ARRAY 64u
 #define UDP_BLADE_SYM_SLOTS_PER_BLADE 64u
 #define UDP_BLADE_SYM_SPRAY_ROUNDS 4u
+#define UDP_BLADE_MULTISEQ_RX_ROUNDS 6u
 #define UDP_BLADE_SYM_SPRAY_GAP (500 * MS)
 #define UDP_BLADE_SYM_SUBBURSTS 2u
 #define UDP_BLADE_SYM_RX_SPAN 128u
@@ -5408,9 +5409,14 @@ static inline uint16_t udp_blade_comb_port(const tcp_blade *blade, double elapse
 static int blades_all_low_rate(const tcp_blade *blades, unsigned count, unsigned max_rate) {
     if (!blades || count < 2u)
         return 0;
-    for (unsigned i = 0; i < count; ++i)
-        if (blades[i].rate > max_rate)
-            return 0;
+    unsigned outliers = 0;
+    unsigned outlier_cap = max_rate * 6u;
+    for (unsigned i = 0; i < count; ++i) {
+        if (blades[i].rate > max_rate) {
+            if (count < 3u || blades[i].rate > outlier_cap || ++outliers > 1u)
+                return 0;
+        }
+    }
     return 1;
 }
 static void blade_affinity_note(fastp2p_client *c, uint64_t peer_id, const op_addr *from,
@@ -8477,7 +8483,15 @@ static inline int tcp_birthday_pool_target(const tunnel *t, unsigned pass, doubl
                                            unsigned index, unsigned prefix_count, op_addr *out) {
     return tcp_birthday_pool_target_client(NULL, t, pass, elapsed_s, index, prefix_count, out, NULL);
 }
-static int tcp_pinned_pool_target(const tunnel *t, unsigned t_idx, op_addr *out) {
+static int tcp_quiet_blade_multiseq_pinned(const tunnel *t) {
+    if (!t || t->pool_blade_count < 2u || t->peer_pool_span_count < 2u)
+        return 0;
+    if (!t->peer_tcp_multi_subpool || t->peer_tcp_addr_only ||
+        t->peer_tcp_pba_hi > t->peer_tcp_pba_lo)
+        return 0;
+    return blades_all_low_rate(t->pool_blades, t->pool_blade_count, BLADE_QUIET_RATE_MAX);
+}
+static int tcp_pinned_pool_target_rel(const tunnel *t, unsigned rel, unsigned t_idx, op_addr *out) {
     if (!t || !out || t->peer_pool_addr_count != 1 ||
         t->peer_pool_span_count == 0 || t->peer_pool_span_count > TCP_POOL_SPAN_MAX || t->peer_pool_dir == 0)
         return -1;
@@ -8490,9 +8504,75 @@ static int tcp_pinned_pool_target(const tunnel *t, unsigned t_idx, op_addr *out)
             has_hi_card = 1;
     }
     int dual_card = has_lo_card && has_hi_card && spans >= 3u;
-    unsigned s = t_idx % spans;
-    unsigned slot = t_idx / spans;
     int dir = t->peer_pool_dir > 0 ? 1 : -1;
+    double launch_s = t->spray_launch_elapsed_s;
+    if (launch_s < 0.0)
+        launch_s = 0.0;
+    else if (launch_s > 3.0)
+        launch_s = 3.0;
+    unsigned s;
+    unsigned slot;
+    int32_t raw_delta;
+    if (tcp_quiet_blade_multiseq_pinned(t)) {
+        unsigned nb = t->pool_blade_count;
+        unsigned per_b = nb <= 5u ? 192u : 128u;
+        int is_idle = t->peer_tcp_rate > 0u && t->peer_tcp_rate <= BLADE_QUIET_RATE_MAX;
+        unsigned rate = t->peer_tcp_rate ? t->peer_tcp_rate : 95u;
+        int32_t e0 = is_idle ? 0 : (int32_t)((double)rate * (launch_s + 0.28) + 0.5);
+        if (e0 > 540)
+            e0 = 540;
+        s = rel % spans;
+        if (rel < per_b) {
+            slot = rel / spans;
+            unsigned n_sl = per_b / spans;
+            unsigned sp0 = (n_sl * 3u) / 4u;
+            if (is_idle) {
+                raw_delta = slot < sp0
+                                ? (1 + 5 * (int32_t)slot)
+                                : ((int32_t)(per_b + 4u * sp0) + 1 + 5 * (int32_t)(slot - sp0));
+            } else if (slot < sp0) {
+                raw_delta = e0 - (int32_t)(sp0 / 2u) + 5 * (int32_t)slot;
+            } else {
+                unsigned r_sl = n_sl - sp0;
+                raw_delta = e0 + (int32_t)(per_b + 4u * sp0) - (int32_t)(r_sl / 2u) +
+                            5 * (int32_t)(slot - sp0);
+            }
+        } else if (rel < per_b + 384u) {
+            static const unsigned k_tab[6] = {1u, 1u, 2u, 1u, 2u, 3u};
+            static const unsigned j_tab[6] = {0u, 0u, 0u, 1u, 1u, 0u};
+            static const int32_t b_drift[6] = {14, -24, -8, -8, -8, -8};
+            unsigned rem = rel - per_b;
+            unsigned band = rem / 64u;
+            slot = (rem % 64u) / spans;
+            unsigned p_idx = band + 1u;
+            double hold_s = (double)TCP_QUIET_BLADE_HOLD_MS / 1000.0;
+            int32_t ep = is_idle ? 0 : (int32_t)((double)rate * (launch_s + 0.28 + (double)p_idx * hold_s) + 0.5);
+            if (ep > 4000)
+                ep = 4000;
+            int32_t prior_self = (int32_t)((p_idx * k_tab[band] + j_tab[band]) * per_b);
+            int32_t bias = is_idle ? 1 : b_drift[band];
+            raw_delta = ep + prior_self + bias + 5 * (int32_t)slot;
+        } else {
+            unsigned sh = rel / 64u;
+            unsigned sh5 = (rel - (per_b + 384u)) / 64u;
+            slot = (rel % 64u) / spans;
+            int32_t m_est = (int32_t)((sh * 64u + 32u) / nb) + 3;
+            int32_t j_try = (sh5 % 3u == 2u) ? 1 : 0;
+            int32_t step5 = is_idle ? 1 : 2;
+            int32_t center_back = is_idle ? 7 : 15;
+            raw_delta = (is_idle ? 0 : e0) + j_try * (int32_t)per_b + m_est - center_back +
+                        step5 * (int32_t)slot;
+        }
+    } else {
+        s = t_idx % spans;
+        slot = t_idx / spans;
+        unsigned rate = t->peer_tcp_rate ? t->peer_tcp_rate : 60u;
+        int32_t center_drift = (int32_t)((double)rate * launch_s + 0.5);
+        if (center_drift > 180)
+            center_drift = 180;
+        int32_t back = (t->pool_blade_count >= 2u && center_drift < 16) ? (center_drift + 4) : 20;
+        raw_delta = center_drift - back + (int32_t)slot;
+    }
     uint16_t tip = dir > 0
                        ? (t->peer_pool_hi[s] > TCP_DUAL_QUEUE_FWD_PAD
                               ? (uint16_t)(t->peer_pool_hi[s] - TCP_DUAL_QUEUE_FWD_PAD)
@@ -8500,17 +8580,7 @@ static int tcp_pinned_pool_target(const tunnel *t, unsigned t_idx, op_addr *out)
                        : ((unsigned)t->peer_pool_lo[s] + TCP_DUAL_QUEUE_FWD_PAD <= 65535u
                               ? (uint16_t)(t->peer_pool_lo[s] + TCP_DUAL_QUEUE_FWD_PAD)
                               : t->peer_pool_lo[s]);
-    unsigned rate = t->peer_tcp_rate ? t->peer_tcp_rate : 60u;
-    double launch_s = t->spray_launch_elapsed_s;
-    if (launch_s < 0.0)
-        launch_s = 0.0;
-    else if (launch_s > 3.0)
-        launch_s = 3.0;
-    int32_t center_drift = (int32_t)((double)rate * launch_s + 0.5);
-    if (center_drift > 180)
-        center_drift = 180;
-    int32_t back = (t->pool_blade_count >= 2u && center_drift < 16) ? (center_drift + 4) : 20;
-    int32_t delta = dir * (center_drift - back + (int32_t)slot);
+    int32_t delta = dir * raw_delta;
     uint16_t port;
     if (dual_card)
         port = half_card_wrap_add(tip, delta);
@@ -8521,6 +8591,9 @@ static int tcp_pinned_pool_target(const tunnel *t, unsigned t_idx, op_addr *out)
     *out = t->peer_pool_addrs[0];
     op_addr_set_port(out, port);
     return 0;
+}
+static inline int tcp_pinned_pool_target(const tunnel *t, unsigned t_idx, op_addr *out) {
+    return tcp_pinned_pool_target_rel(t, t_idx, t_idx, out);
 }
 static int tcp_local_stepped_vs_unpredictable(const tunnel *t) {
     if (t->lan || !t->peer_addr.len || peer_is_local(&t->peer_addr))
@@ -8770,10 +8843,25 @@ static unsigned tcp_client_array_limit_for(const fastp2p_client *c, const tunnel
     return tcp_hashed_vs_multiseq_mode(c, t) ? TCP_HASHED_MULTISEQ_CLIENT_LIMIT
                                              : TCP_ARRAY_CLIENT_LIMIT;
 }
+static int tcp_low_rate_sym_blades_client(const fastp2p_client *c, const tunnel *t) {
+    if (!t || t->lan || t->punch_role != TCP_PUNCH_AUTO)
+        return 0;
+    if (!t->peer_tcp_dependent && t->peer_tcp_mapping != FP_TCP_MAP_UNPREDICTABLE)
+        return 0;
+    if (!t->own_tcp_multi_subpool || t->tcp_own_pba_hi > t->tcp_own_pba_lo)
+        return 0;
+    if (c && (tcp_own_pba_span(c, t) > 0u || c->tcp_nat.family[OP_FAM_V4].addr_only_dep))
+        return 0;
+    return blades_all_low_rate(t->peer_blades, t->peer_blade_count, BLADE_QUIET_RATE_MAX);
+}
+static inline int tcp_low_rate_sym_blades(const tunnel *t) {
+    return tcp_low_rate_sym_blades_client(NULL, t);
+}
 static unsigned tcp_tunnel_spray_cap(const fastp2p_client *c, const tunnel *t) {
     unsigned max_cap = tcp_hashed_vs_multiseq_mode(c, t)
                            ? TCP_HASHED_MULTISEQ_SPRAY_MAX
-                           : (tcp_pinned_pool_mode(c, t) || tcp_peer_hashed_birthday_mode(c, t))
+                           : (tcp_pinned_pool_mode(c, t) || tcp_peer_hashed_birthday_mode(c, t) ||
+                              tcp_low_rate_sym_blades_client(c, t))
                                  ? TCP_PINNED_SPRAY_MAX
                                  : TCP_SPRAY_HOLD_MAX;
     unsigned cap = tcp_spray_budget_cap_max(max_cap);
@@ -8787,17 +8875,6 @@ static unsigned tcp_tunnel_spray_cap(const fastp2p_client *c, const tunnel *t) {
     }
     return cap;
 }
-static int tcp_low_rate_sym_blades(const tunnel *t) {
-    if (!t || t->lan || t->punch_role != TCP_PUNCH_AUTO)
-        return 0;
-    if (!t->peer_tcp_dependent && t->peer_tcp_mapping != FP_TCP_MAP_UNPREDICTABLE)
-        return 0;
-    int own_multiseq = t->own_tcp_multi_subpool ||
-                       (t->pool_addr_count == 1u && t->pool_span_count >= 2u && t->pool_dir != 0);
-    if (!own_multiseq)
-        return 0;
-    return blades_all_low_rate(t->peer_blades, t->peer_blade_count, BLADE_QUIET_RATE_MAX);
-}
 static unsigned tcp_tunnel_spray_hold_ms(const fastp2p_client *c, const tunnel *t) {
     if (tcp_own_pba_span(c, t))
         return TCP_COMPACT_PBA_HOLD_MS;
@@ -8805,7 +8882,7 @@ static unsigned tcp_tunnel_spray_hold_ms(const fastp2p_client *c, const tunnel *
         return TCP_FAST_SYM_HOLD_MS;
     if (tcp_pinned_pool_mode(c, t))
         return TCP_PINNED_HOLD_MS;
-    if (tcp_low_rate_sym_blades(t))
+    if (tcp_low_rate_sym_blades_client(c, t))
         return TCP_QUIET_BLADE_HOLD_MS;
     return TCP_SPRAY_HOLD_MS;
 }
@@ -8865,7 +8942,46 @@ static void blade_affinity_split(unsigned total_budget, unsigned blade_count,
     *per_other_out = per_other;
 }
 
-static void tcp_spray_blade_target(const tunnel *t, unsigned idx, op_addr *out) {
+static void tcp_spray_blade_target_client(const fastp2p_client *c, const tunnel *t,
+                                          unsigned idx, op_addr *out) {
+    int sym_both = (t->punch_role == TCP_PUNCH_AUTO) &&
+                   (t->peer_tcp_dependent || t->peer_tcp_mapping == FP_TCP_MAP_UNPREDICTABLE);
+    int quiet_contig = sym_both && tcp_low_rate_sym_blades_client(c, t) &&
+                       !((t->punch_round & 1u) == 0u && t->spray_plan_pass == 7u);
+    if (quiet_contig) {
+        unsigned nb = t->peer_blade_count;
+        unsigned per_b = t->spray_plan_per_blade ? t->spray_plan_per_blade : (nb <= 5u ? 192u : 128u);
+        unsigned p = t->spray_plan_pass;
+        unsigned bi = idx / per_b;
+        if (bi >= nb)
+            bi = nb - 1u;
+        unsigned s = idx % per_b;
+        unsigned rot = (t->punch_round * 2u + p) % nb;
+        unsigned b = (((p + t->punch_round) & 1u) == 0u) ? ((bi + rot) % nb)
+                                                         : ((nb - 1u - bi + rot) % nb);
+        const tcp_blade *blade = &t->peer_blades[b];
+        unsigned eff_b_rate = blade->rate <= BLADE_QUIET_RATE_MAX ? blade->rate : 2u;
+        double el_pin = t->spray_plan_elapsed_s < 1.5 ? t->spray_plan_elapsed_s : 1.5;
+        if (el_pin < 0.0)
+            el_pin = 0.0;
+        int32_t bg = (int32_t)((double)eff_b_rate * el_pin + 0.5);
+        int32_t off;
+        if (p == 0u || p == 8u) {
+            off = (p == 8u ? -3 : -2) + (int32_t)s;
+        } else {
+            unsigned band_p = (p - 1u) % 6u;
+            unsigned c3 = per_b > 64u ? 64u : per_b;
+            if (s < c3)
+                off = -2 + (int32_t)per_b + (int32_t)(band_p * 64u) + (int32_t)s;
+            else
+                off = -2 + (int32_t)((per_b + 384u) / nb) + (int32_t)((band_p * 16u) % 32u) +
+                      (int32_t)(s - c3);
+        }
+        uint16_t port = tcp_port_wrap_add(blade->port, bg + off);
+        *out = blade->addr;
+        op_addr_set_port(out, port);
+        return;
+    }
     unsigned b = 0, s = 0;
     uint32_t stride = TCP_BLADE_STRIDE;
     if (t->spray_affinity_blade >= 0 && (unsigned)t->spray_affinity_blade < t->peer_blade_count &&
@@ -8886,36 +9002,28 @@ static void tcp_spray_blade_target(const tunnel *t, unsigned idx, op_addr *out) 
         b = idx % t->peer_blade_count;
         s = idx / t->peer_blade_count;
     }
-    int sym_both = (t->punch_role == TCP_PUNCH_AUTO) &&
-                   (t->peer_tcp_dependent || t->peer_tcp_mapping == FP_TCP_MAP_UNPREDICTABLE);
     uint16_t port;
     if (sym_both) {
         const tcp_blade *blade = &t->peer_blades[b];
-        int quiet_contig = tcp_low_rate_sym_blades(t) &&
-                           !(t->punch_round == 0u && t->spray_plan_pass == 3u);
-        if (quiet_contig) {
-            int32_t bg = (int32_t)((double)blade->rate * t->spray_plan_elapsed_s + 0.5);
-            unsigned p = t->spray_plan_pass;
-            int32_t lead = (p == 0u) ? -3 : (p == 1u ? 14 : (p == 2u ? -4 : 28));
-            port = tcp_port_wrap_add(blade->port, bg + lead + (int32_t)s);
-        } else {
-            uint32_t sym_stride = (t->spray_affinity_blade >= 0 && (int)b == t->spray_affinity_blade)
-                                      ? 1u
-                                      : TCP_SYM_BLADE_STRIDE;
-            int32_t bg = blade->rate > 0
-                             ? (int32_t)((double)blade->rate * t->spray_plan_elapsed_s + 0.5)
-                             : (int32_t)(t->spray_plan_elapsed_s * 18.0 + 0.5);
-            unsigned per_b = t->spray_plan_per_blade ? t->spray_plan_per_blade : 64u;
-            int32_t self_adv = (int32_t)(t->spray_plan_pass * (per_b > 96u ? 96u : per_b));
-            int32_t parity = (int32_t)(t->spray_plan_pass & 1u);
-            port = tcp_port_wrap_add(blade->port, bg + self_adv - 8 + parity + (int32_t)(s * sym_stride));
-        }
+        uint32_t sym_stride = (t->spray_affinity_blade >= 0 && (int)b == t->spray_affinity_blade)
+                                  ? 1u
+                                  : TCP_SYM_BLADE_STRIDE;
+        int32_t bg = blade->rate > 0
+                         ? (int32_t)((double)blade->rate * t->spray_plan_elapsed_s + 0.5)
+                         : (int32_t)(t->spray_plan_elapsed_s * 18.0 + 0.5);
+        unsigned per_b = t->spray_plan_per_blade ? t->spray_plan_per_blade : 64u;
+        int32_t self_adv = (int32_t)(t->spray_plan_pass * (per_b > 96u ? 96u : per_b));
+        int32_t parity = (int32_t)(t->spray_plan_pass & 1u);
+        port = tcp_port_wrap_add(blade->port, bg + self_adv - 8 + parity + (int32_t)(s * sym_stride));
     } else {
         port = tcp_blade_comb_port_strided(&t->peer_blades[b], t->spray_plan_elapsed_s,
                                            t->spray_plan_pass, s, stride);
     }
     *out = t->peer_blades[b].addr;
     op_addr_set_port(out, port);
+}
+static inline void tcp_spray_blade_target(const tunnel *t, unsigned idx, op_addr *out) {
+    tcp_spray_blade_target_client(NULL, t, idx, out);
 }
 
 static int tcp_punch_open_ttl(void);
@@ -8956,7 +9064,7 @@ static void tcp_spray_inject_batch(fastp2p_client *c, tunnel *t, uint64_t now) {
                 unsigned rel = idx - anchor_end;
                 pinned_shard = rel / t->spray_plan_pinned_targets;
                 unsigned t_idx = rel % t->spray_plan_pinned_targets;
-                if (tcp_pinned_pool_target(t, t_idx, &target))
+                if (tcp_pinned_pool_target_rel(t, rel, t_idx, &target))
                     continue;
                 pinned_shard_mode = 1;
             } else if (idx < pool_end) {
@@ -8977,7 +9085,7 @@ static void tcp_spray_inject_batch(fastp2p_client *c, tunnel *t, uint64_t now) {
                                                                  t->tcp_birthday_cursor++));
             }
         } else {
-            tcp_spray_blade_target(t, idx, &target);
+            tcp_spray_blade_target_client(c, t, idx, &target);
         }
         uint16_t bind_port = t->local_port;
         unsigned shard = 0;
@@ -9055,29 +9163,25 @@ static void tcp_punch_spray(fastp2p_client *c, int index) {
         unsigned budget = avail < cap ? avail : cap;
         if (shared_peer_busy && budget > 64u)
             budget = 64u;
-        int quiet_contig = tcp_low_rate_sym_blades(t) &&
-                           !(t->punch_round == 0u && pass == 3u);
+        int quiet_contig = tcp_low_rate_sym_blades_client(c, t) &&
+                           !((t->punch_round & 1u) == 0u && pass == 7u);
         unsigned per_blade = budget / t->peer_blade_count;
         if (per_blade < 1u)
             per_blade = 1u;
         if (quiet_contig) {
-            unsigned cap_pb = t->peer_blade_count >= 5u ? 24u : 32u;
+            unsigned cap_pb = t->peer_blade_count <= 5u ? 192u : 128u;
             if (per_blade > cap_pb)
                 per_blade = cap_pb;
+            if (per_blade >= 4u)
+                per_blade &= ~3u;
         }
         double elapsed_s = (t->peer_blades_at && now > t->peer_blades_at)
                                ? (double)(now - t->peer_blades_at) / (double)NS
                                : 0.0;
         int aff = blade_affinity_index(c, t->peer_id, t->peer_blades, t->peer_blade_count, now);
-        if (aff >= 0 && t->peer_blade_count >= 2u && budget >= t->peer_blade_count) {
+        if (!quiet_contig && aff >= 0 && t->peer_blade_count >= 2u && budget >= t->peer_blade_count) {
             unsigned aff_slots = 0, per_other = 0;
             blade_affinity_split(budget, t->peer_blade_count, &aff_slots, &per_other);
-            if (quiet_contig) {
-                if (aff_slots > 36u)
-                    aff_slots = 36u;
-                if (per_other > 20u)
-                    per_other = 20u;
-            }
             t->spray_affinity_blade = aff;
             t->spray_affinity_slots = aff_slots;
             t->spray_plan_per_blade = per_other;
@@ -9142,15 +9246,27 @@ static void tcp_punch_spray(fastp2p_client *c, int index) {
         unsigned pinned_prefix = 0, pinned_targets = 0, pinned_shards = 0;
         if (tcp_pinned_pool_mode(c, t) && budget >= 256u) {
             unsigned spans = t->peer_pool_span_count;
-            unsigned per_span = spans == 1u ? 64u
-                              : spans == 2u ? 48u
-                              : spans <= 4u ? (t->pool_blade_count >= 2u ? 48u : 40u)
-                                            : 32u;
-            pinned_targets = spans * per_span;
-            unsigned max_pin_budget = spans == 1u ? ((budget * 7u) / 8u) : ((budget * 15u) / 16u);
-            pinned_shards = max_pin_budget / pinned_targets;
-            if (pinned_shards > 14u)
-                pinned_shards = 14u;
+            int quiet_blade_pinned = tcp_quiet_blade_multiseq_pinned(t);
+            if (quiet_blade_pinned) {
+                unsigned per_span = 64u / spans;
+                if (per_span < 8u)
+                    per_span = 8u;
+                pinned_targets = spans * per_span;
+                unsigned max_pin_budget = (budget * 15u) / 16u;
+                pinned_shards = max_pin_budget / pinned_targets;
+                if (pinned_shards > 15u)
+                    pinned_shards = 15u;
+            } else {
+                unsigned per_span = spans == 1u ? 64u
+                                  : spans == 2u ? 48u
+                                  : spans <= 4u ? (t->pool_blade_count >= 2u ? 48u : 40u)
+                                                : 32u;
+                pinned_targets = spans * per_span;
+                unsigned max_pin_budget = spans == 1u ? ((budget * 7u) / 8u) : ((budget * 15u) / 16u);
+                pinned_shards = max_pin_budget / pinned_targets;
+                if (pinned_shards > 14u)
+                    pinned_shards = 14u;
+            }
             pinned_prefix = pinned_targets * pinned_shards;
             pool_prefix = pool_prefix > pinned_prefix ? (pool_prefix - pinned_prefix) : 0u;
         }
@@ -15916,6 +16032,7 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                                                         : (hashed_rx_cross_n + UDP_HASHED_MULTISEQ_APDM_RX_ROUNDS))
                             : pba_multiseq_rx    ? (UDP_PBA_MULTISEQ_RX_ROTS * UDP_PBA_MULTISEQ_SUBPASSES)
                             : birthday_dual_rx   ? (own_compact_udp_pba ? 3u : UDP_BIRTHDAY_SPRAY_ROUNDS)
+                            : blade_multiseq_rx  ? (t->udp_pool_degraded ? 3u : UDP_BLADE_MULTISEQ_RX_ROUNDS)
                             : blade_sym_rx       ? (t->udp_pool_degraded ? UDP_BLADE_SYM_DEGRADED_ROUNDS
                                                                          : UDP_BLADE_SYM_SPRAY_ROUNDS)
                                                  : SYM_SPRAY_ROUNDS;
@@ -16025,7 +16142,7 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
             } else if (t->own_udp_multi_egress_preserved) {
             } else if (blade_sym_rx) {
                 unsigned width = blade_multiseq_rx
-                                     ? (t->udp_pool_degraded ? 6u : 8u)
+                                     ? (t->udp_pool_degraded ? 3u : 4u)
                                      : ((busy || t->udp_pool_degraded) ? (UDP_BLADE_SYM_ARRAY / 2u)
                                                                        : UDP_BLADE_SYM_ARRAY);
                 open_udp_candidates_capped(c, t, width, UDP_BLADE_CLIENT_ARRAY);
@@ -16366,37 +16483,28 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                     }
                     int half_wrap = has_hi ? ((has_lo && qn >= 3u) ? 2 : 0) : 1;
                     int dir = t->sym_up ? 1 : -1;
-                    unsigned eff_rate = t->peer_udp_rate ? t->peer_udp_rate : 20u;
-                    int32_t bg_shift = (int32_t)((double)eff_rate * cl_el + 0.5);
-                    unsigned per_q_adv = (t->udp_pool_blade_count * 32u) / (qn ? qn : 1u);
-                    if (per_q_adv < 32u)
-                        per_q_adv = 32u;
-                    else if (per_q_adv > 96u)
-                        per_q_adv = 96u;
-                    int32_t self_shift = pass == 0u
-                                             ? 0
-                                             : (pass == 3u ? (int32_t)(per_q_adv / 2u)
-                                                           : (int32_t)(pass * per_q_adv));
-                    unsigned per_q_span = qn >= 4u ? 48u : 64u;
+                    unsigned per_q_span = qn >= 3u ? 96u : 128u;
+                    unsigned eff_rate = t->peer_udp_rate ? t->peer_udp_rate : 60u;
+                    int32_t start_off;
+                    if (eff_rate <= BLADE_QUIET_RATE_MAX) {
+                        static const int32_t idle_shifts[6] = {0, 48, 96, -4, 144, 24};
+                        int32_t bg_shift = (int32_t)((double)eff_rate * cl_el + 0.5);
+                        start_off = bg_shift + idle_shifts[pass < 6u ? pass : (pass % 6u)] - 8;
+                    } else {
+                        static const int32_t drift_shifts[6] = {0, 36, 72, 108, 12, 144};
+                        double lead_s = pass == 0u ? 0.40 : 0.15;
+                        int32_t bg_shift = (int32_t)((double)eff_rate * (cl_el + lead_s) + 0.5);
+                        int32_t back = t->peer_udp_rate == 0u ? 44 : 28;
+                        start_off = bg_shift + drift_shifts[pass < 6u ? pass : (pass % 6u)] - back;
+                    }
                     op_socket tx_fds[2] = {-1, -1};
                     unsigned tx_n = 0;
-                    if (pass <= 1u || t->udp_candidate_count == 0u) {
-                        tx_fds[tx_n++] = t->fd;
-                        if (t->udp_candidate_count > 0u)
-                            tx_fds[tx_n++] = t->udp_candidates[pass % t->udp_candidate_count];
-                    } else {
-                        unsigned i0 = (pass * 2u) % t->udp_candidate_count;
-                        tx_fds[tx_n++] = t->udp_candidates[i0];
-                        if (t->udp_candidate_count >= 2u) {
-                            unsigned i1 = (i0 + 1u) % t->udp_candidate_count;
-                            tx_fds[tx_n++] = t->udp_candidates[i1];
-                        } else {
-                            tx_fds[tx_n++] = t->fd;
-                        }
-                    }
+                    tx_fds[tx_n++] = t->fd;
+                    if (t->udp_candidate_count > 0u)
+                        tx_fds[tx_n++] = t->udp_candidates[pass % t->udp_candidate_count];
                     unsigned sent = 0;
                     for (unsigned s = 0; s < per_q_span; ++s) {
-                        int32_t off = bg_shift + self_shift - 8 + (int32_t)s;
+                        int32_t off = start_off + (int32_t)s;
                         for (unsigned qi = 0; qi < qn; ++qi) {
                             uint16_t dport = tcp_dq_project_port(qs[qi], dir * off, half_wrap);
                             if (!dport)
@@ -16770,7 +16878,7 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                     blade_affinity_split(slots_per_blade * t->peer_udp_blade_count,
                                          t->peer_udp_blade_count, &aff_slots, &other_slots);
                 }
-                int quiet_contig = blade_quiet_tx && (t->punch_round >= 1u || pass < 3u);
+                int quiet_contig = blade_quiet_tx && ((t->punch_round & 1u) != 0u || pass < 3u);
                 unsigned sent = 0;
                 if (sub == 0u && pass < 4u) {
                     uint16_t main_p = op_addr_port(&peer);
@@ -16810,7 +16918,10 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                             if (k >= sub_k)
                                 continue;
                             unsigned s_idx = sub * sub_k + k;
-                            int32_t drift = (int32_t)((double)t->peer_udp_blades[b].rate * elapsed_s + 0.5);
+                            unsigned eff_b_rate = t->peer_udp_blades[b].rate <= BLADE_QUIET_RATE_MAX
+                                                      ? t->peer_udp_blades[b].rate
+                                                      : 2u;
+                            int32_t drift = (int32_t)((double)eff_b_rate * elapsed_s + 0.5);
                             uint16_t port = tcp_port_wrap_add(t->peer_udp_blades[b].port,
                                                               drift + lead + (int32_t)s_idx);
                             op_addr dst = t->peer_udp_blades[b].addr;
@@ -17040,7 +17151,7 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
             int send_candidates = !split_eim_rx && !split_eim_pair_tx &&
                                   !birthday_dual_rx && !hashed_multiseq_rx &&
                                   !pba_multiseq_rx && !multiseq_pba_tx &&
-                                  !blade_quiet_tx &&
+                                  !blade_quiet_tx && !blade_multiseq_rx &&
                                   (t->udp_candidate_count <= UDP_PUNCH_ARRAY ||
                                    !t->udp_candidates_tx_at || now >= t->udp_candidates_tx_at);
             if (send_candidates) {
