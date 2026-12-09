@@ -51,8 +51,6 @@ int fastp2p_default_profile(char out[4096]) {
 #endif
 }
 #ifdef _WIN32
-/* The service runs as LocalSystem, which cannot read a per-user profile, so a
- * machine install keeps its own copy under ProgramData. */
 int fastp2p_service_profile(char out[4096]) {
     const char *base = getenv("ProgramData");
     if (!base || !*base) return -1;
@@ -197,8 +195,6 @@ static int protect_and_write(const char *path, const char *text, DWORD scope) {
     SecureZeroMemory(output.pbData, output.cbData); LocalFree(output.pbData);
     return result;
 }
-/* Bound to the machine instead of the user, so the service account can read it.
- * The file still sits in a directory only administrators may open. */
 int fastp2p_profile_write_machine(const char *path, const char *text) {
     return protect_and_write(path, text, CRYPTPROTECT_LOCAL_MACHINE);
 }
@@ -236,19 +232,16 @@ char *fp_profile_pretty(json_object *root) {
     if (!copy)
         return NULL;
     memcpy(copy, text, length);
-    /* One trailing newline: the file is edited by hand, and a missing final
-     * newline makes every editor show a "no newline at end of file" marker. */
     if (!length || text[length - 1] != '\n')
         copy[length++] = '\n';
     copy[length] = 0;
     return copy;
 }
-/* The machine-wide profile must keep its service-account key protection. */
 static int profile_is_machine(const char *path) {
 #ifdef _WIN32
     char machine[4096];
     return fastp2p_service_supported() && !fastp2p_service_profile(machine) &&
-           !strcmp(machine, path);
+           fastp2p_paths_equal(machine, path);
 #else
     (void)path;
     return 0;
@@ -289,7 +282,7 @@ int fastp2p_profile_relocate(const char *source,const char *destination) {
     if(!text)goto done;
 #ifdef _WIN32
     char machine[4096];
-    result=!fastp2p_service_profile(machine)&&!strcmp(machine,destination)?fastp2p_profile_write_machine(destination,text):fastp2p_profile_write(destination,text);
+    result=!fastp2p_service_profile(machine)&&fastp2p_paths_equal(machine,destination)?fastp2p_profile_write_machine(destination,text):fastp2p_profile_write(destination,text);
 #else
     result=fastp2p_profile_write(destination,text);
 #endif
@@ -312,11 +305,8 @@ static const char *field(json_object *root, const char *key) {
                            ? json_object_get_string(value) : NULL;
     return text ? text : "";
 }
-/* The installer runs in its own console, which closes the moment it exits, so a
- * failure would otherwise leave no trace at all. */
 void fastp2p_install_note(const char *text) {
 #ifdef _WIN32
-    /* An unelevated CLI install does not write to the system service log. */
     WCHAR path[4096];
     if (!fastp2p_service_elevated() || fastp2p_windows_log(path)) return;
     FILE *log = _wfopen(path, L"a");
@@ -344,12 +334,6 @@ static int install_token(const char *token, const char *token_file, const char *
     if (fastp2p_install_key_valid(token)) {
         const char *preset = fastp2p_default_gateway();
         const char *override = getenv("FASTP2P_BOOTSTRAP_FILE");
-        /* Only the double-clicked machine install (machine=1) is driven by a
-         * file name a user can choose, where it must trust the compiled-in preset
-         * rather than an inherited environment variable. An explicit CLI install
-         * --token/--token-file legitimately uses FASTP2P_BOOTSTRAP_FILE to target a
-         * test or private gateway, so the override stays available there even when
-         * the shell happens to be elevated. */
         if (machine && override && *override) override = NULL;
         unsigned char *data = NULL;
         if (override && *override) { size_t length; data = read_file(override, FASTP2P_INSTALL_TOKEN_LIMIT, &length); preset = (const char *)data; }
@@ -392,7 +376,6 @@ static int install_token(const char *token, const char *token_file, const char *
         if (size < 0 || (size_t)size >= sizeof(ca_path)) { json_object_put(enrollment); return 2; }
     }
     json_object *previous = fastp2p_profile_read(profile), *root = json_object_new_object();
-    /* Never silently replace an existing unreadable identity. */
     if (!previous) {
 #ifdef _WIN32
         WCHAR existing[4096];
@@ -449,8 +432,6 @@ static int install_token(const char *token, const char *token_file, const char *
         fastp2p_install_note("failed: the gateway could not be verified (network, certificate or token)");
         goto fail;
     }
-    /* Keep forwarding rules and user settings, but only after verification:
-     * running a second copy of the old listeners would conflict with the service. */
     if (previous) {
         json_object *saved = NULL, *saved_network = NULL;
         if (json_object_deep_copy(previous, &saved, NULL)) goto fail;
@@ -478,9 +459,6 @@ static int install_token(const char *token, const char *token_file, const char *
     if(fp_config_validate_json(json_object_to_json_string_ext(root,JSON_C_TO_STRING_PLAIN))) {
         fputs("Existing forwarding or network settings are invalid; previous service retained.\n",stderr);goto fail;
     }
-    /* Use the new installer's uninstall command: old releases do not understand
-     * --keep-config and may delete the identity or schedule the new EXE for
-     * deletion at reboot. Verify first so a bad token leaves the old service. */
     if (!no_service) {
         if (machine) fastp2p_install_step("正在探测并卸载旧服务，保留节点身份与配置…");
 #ifdef _WIN32
@@ -497,8 +475,9 @@ static int install_token(const char *token, const char *token_file, const char *
     if (machine) fastp2p_install_step("[3/5] 网关校验通过，正在写入加密配置…");
     char *plain = fp_profile_pretty(root);
     if (!plain) goto fail;
-    int saved = machine ? fastp2p_profile_write_machine(profile, plain)
-                        : fastp2p_profile_write(profile, plain);
+    int saved = (machine || profile_is_machine(profile))
+                    ? fastp2p_profile_write_machine(profile, plain)
+                    : fastp2p_profile_write(profile, plain);
     free(plain);
     if (saved) goto fail;
     json_object_put(root); json_object_put(enrollment); if (previous) json_object_put(previous);
@@ -541,8 +520,6 @@ int fastp2p_install_command(int argc, char **argv) {
         else return 2;
     }
 #ifndef _WIN32
-    /* Without --service a CLI install only writes the profile; --service asks for the
-     * boot registration as well, which the client performs itself. */
     if (!machine) no_service = 1;
 #endif
     return install_token(token, token_file, profile, node, no_service, machine);
@@ -572,8 +549,6 @@ int fastp2p_uninstall_command(int argc, char **argv) {
               : "fastp2p service and client configuration removed.");
     return 0;
 }
-/* A 16-digit run in the file name is the key; that is what makes the download a
- * single double-clickable file rather than a package plus a separate token. */
 int fastp2p_name_token(const char *path, char out[17]) {
     const char *name = path ? path : "";
     for (const char *p = name; *p; ++p)
@@ -585,7 +560,6 @@ int fastp2p_name_token(const char *path, char out[17]) {
             if (!run) start = p;
             ++run;
         } else {
-            /* Keep looking: a name can carry a build stamp as well as the key. */
             if (run == 16) {
                 memcpy(out, start, 16);
                 out[16] = 0;
@@ -599,12 +573,12 @@ int fastp2p_name_token(const char *path, char out[17]) {
     return saw_candidate ? -2 : -1;
 }
 int fastp2p_service_install_token(const char *token) {
-    if (!fastp2p_service_supported() || !token || !*token) return 2;
-    /* Creating a service needs rights a plain double-click does not have. The
-     * elevated copy repeats this work, so report the hand-off rather than a
-     * result this process never saw. */
-    if (!fastp2p_service_elevated()) return fastp2p_service_elevate(NULL) == 0 ? 3 : 1;
-    /* The elevated copy gets its own progress terminal. */
+    if (!fastp2p_service_supported() || !fastp2p_install_key_valid(token)) return 2;
+    if (!fastp2p_service_elevated()) {
+        char args[64];
+        snprintf(args, sizeof(args), "--install %s", token);
+        return fastp2p_service_elevate(args) == 0 ? 3 : 1;
+    }
     fastp2p_installer_ui_begin();
     char profile[4096];
     if (fastp2p_service_profile(profile)) {

@@ -7,7 +7,6 @@ import java.security.MessageDigest;
 import java.util.UUID;
 import org.json.JSONObject;
 
-/** Token parsing is offline. Only a successful TLS + gateway login commits it. */
 final class Bootstrap {
     final String config, token, ca, fingerprint;
     private Bootstrap(String config, String token, String ca, String fingerprint) {
@@ -40,9 +39,9 @@ final class Bootstrap {
         String fingerprint = digest(host + "\n" + port + "\n" + pem);
         SharedPreferences preferences = SecretStore.preferences(context);
         String accepted = SecretStore.gatewayIdentity(context);
-        // Migration can only select the immutable preset in this signed APK.
-        // Its TLS identity and Token must still verify before commit().
-        if (!accepted.isEmpty() && !accepted.equals(fingerprint) && !migrate)
+        String currentToken = SecretStore.token(context);
+        if (((!accepted.isEmpty() && !accepted.equals(fingerprint))
+                || (!currentToken.isEmpty() && !currentToken.equals(key))) && !migrate)
             throw new IllegalArgumentException("已配置其他接入凭据，请先在系统设置中清除本应用数据");
         String identity = preferences.getString("deviceID", "");
         if (identity.isEmpty()) {

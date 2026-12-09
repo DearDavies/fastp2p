@@ -21,8 +21,6 @@
 
 static volatile sig_atomic_t interrupted;
 static int was_online;
-/* Set when this run failed before the client could be created: the profile
- * itself is unusable, so a managed reload must roll back instead of retrying. */
 static int config_start_failed;
 static uint64_t cleanup_online_since, cleanup_next;
 static void signal_stop(int sig) {
@@ -32,12 +30,8 @@ static void signal_stop(int sig) {
 static void request_restart(void *user) {
     *(int *)user = 1;
 }
-/* Beijing time for every line, independent of the host zone: the log is read across
- * machines and a bare event sequence made ordering and rate impossible to judge. */
 static const char *beijing_stamp(void) {
     static char text[64];
-    /* timespec_get is not declared by MinGW time.h under -std=gnu11, so the
-     * milliseconds come from the platform and the seconds from time(). */
     time_t now = time(NULL);
     int millis = 0;
 #ifdef _WIN32
@@ -122,17 +116,14 @@ static void usage(void) {
 static int client_main(int argc, char **argv) {
     optind = 1;
     was_online = 0;
-    /* The operator-facing surface is exactly three commands. Everything further down
-     * exists for the service manager, the self-updater and the download scripts. */
     if (argc == 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-v"))) {
         printf("fastp2p %s ABI %u\n", fastp2p_version(), fastp2p_abi_version());
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "--install")) {
 #ifdef _WIN32
-        /* Same path as the double-clicked installer: elevation, service registration
-         * and the progress dialog all live behind this one call. */
-        return fastp2p_service_install_token(argv[2]);
+        int rv = fastp2p_service_install_token(argv[2]);
+        return rv == 3 ? 0 : rv;
 #else
         if (geteuid()) {
             fputs("fastp2p: --install needs root; re-run it with sudo.\n", stderr);
@@ -151,9 +142,6 @@ static int client_main(int argc, char **argv) {
         return fastp2p_uninstall_command(3, arguments);
     }
 #ifndef _WIN32
-    /* Nothing else is a supported command line for a human: the service manager runs
-     * "run --config ... --background", and an empty invocation used to start a client
-     * from a default profile that may not exist. */
     if (argc == 1) {
         usage();
         return 2;
@@ -194,8 +182,6 @@ static int client_main(int argc, char **argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "install")) return fastp2p_install_command(argc, argv);
     if (argc == 5 && !strcmp(argv[1], "--apply-update")) {
-        /* Detached helper spawned by a self-update: installs the staged build
-         * over the target and restarts the service. */
         return fp_update_swap(argv[2], argv[3], argv[4]) ? 1 : 0;
     }
     if (argc > 1 && !strcmp(argv[1], "stop")) {
@@ -206,9 +192,6 @@ static int client_main(int argc, char **argv) {
         return fastp2p_stop_installed(path) ? 1 : 0;
     }
     if (argc > 1 && !strcmp(argv[1], "format")) {
-        /* The profile is JSON; one line is unreadable for an operator who has to
-         * check a token or a port. Rewrite it, and let the caller keep using the
-         * same file: no restart is needed because the client reads it as JSON. */
         char profile[4096];
         const char *path = NULL;
         if (argc == 4 && !strcmp(argv[2], "--config")) path = argv[3];
@@ -297,9 +280,6 @@ static int client_main(int argc, char **argv) {
         if (fastp2p_default_profile(default_profile)) return 2;
         config_file = default_profile;
     }
-    /* Installer preflight uses the exact installed profile and service account.
-     * It binds the real listeners and authenticates without accepting remote
-     * configuration changes or installing an upgrade during this short probe. */
     if (verify_start) {
         if (!config_file || host || explicit_node || ca || port || public_port ||
             identity_file || background || run_seconds) return 2;
@@ -319,8 +299,6 @@ static int client_main(int argc, char **argv) {
     json_object *network = field(root, "network");
     uint64_t token = number(network, "Token");
     const char *env = verify_start ? NULL : getenv("FASTP2P_TOKEN");
-    /* Explicit CLI/environment overrides are for foreground/debug embedding;
-     * only file-driven sessions can truthfully acknowledge managed reloads. */
     int managed_config = !verify_start && config_file && !host && !node && !ca && !port && !public_port && !env;
     if (env && integer(env, &token)) {
         fputs("Invalid FASTP2P_TOKEN\n", stderr);
@@ -340,7 +318,6 @@ static int client_main(int argc, char **argv) {
         json_object_put(root);
         return 2;
     }
-    /* CLI and JNI use the same factory, including SOCKS5 and Enabled semantics. */
     if (!network || !json_object_is_type(network, json_type_object)) {
         network = json_object_new_object();
         json_object_object_add(root, "network", network);
@@ -355,22 +332,17 @@ static int client_main(int argc, char **argv) {
         json_object_object_add(network, "ServerPort", json_object_new_uint64(port));
     if (public_port)
         json_object_object_add(network, "PublicIPPort", json_object_new_uint64(public_port));
-    /* Override strings may refer to root; copy CA before replacing any field. */
     fastp2p_client *client = NULL;
     fp_config_sync_bind(NULL,managed_config?config_file:NULL,root);
     int rv = fastp2p_client_create_json(json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN),
                                      env, ca, event, NULL, &client);
     if (rv) {
         fputs("Invalid client configuration (network, forward or SOCKS5 rule)\n", stderr);
-        /* Exit 2 is the documented "this configuration cannot be used" code; the
-         * flag tells the reload loop it must roll a pushed profile back. */
         config_start_failed = 1;
         json_object_put(root);
         return 2;
     }
     fp_config_sync_bind(client,managed_config?config_file:NULL,root);
-    /* Tell the client which profile a pushed configuration belongs to: it logs the binding, and
-     * an embedder that registers no handler of its own still gets the built-in applier. */
     fastp2p_client_set_config_path(client,managed_config?config_file:NULL);
     int restart_requested = 0;
     if (!verify_start)
@@ -396,15 +368,14 @@ static int client_main(int argc, char **argv) {
     }
     signal(SIGTERM, signal_stop);
     rv = fastp2p_runtime_stopping() ? 0 : fastp2p_client_start(client);
+    if (rv && !fastp2p_runtime_stopping())
+        config_start_failed = 1;
     if (rv || fastp2p_runtime_stopping())
         goto done;
     time_t deadline = run_seconds ? time(NULL) + (time_t)run_seconds : 0;
     while (!interrupted && !fastp2p_runtime_stopping() && (!deadline || time(NULL) < deadline) &&
            fastp2p_client_state(client) != FASTP2P_STOPPED) {
         rv = fastp2p_client_step(client, 10);
-        /* The gateway may have assigned a node name that differs from the hostname;
-         * remember it (outside the event callback, which holds the client lock) so the
-         * next parse starts from the right name. */
         if (!persisted_node[0] && fastp2p_client_state(client) == FASTP2P_ONLINE) {
             const char *assigned = fastp2p_client_node(client);
             if (assigned && *assigned && !fp_config_sync_persist_node(assigned)) {
@@ -435,17 +406,12 @@ done:
     if (rv && rv != FP_CONFIG_RELOAD)
         fprintf(stderr, "Client failed (%d): %s\n", rv, fastp2p_client_last_error(client));
     fastp2p_client_destroy(client);
-    /* Install a verified upgrade package only after a clean shutdown: the run
-     * loop then returns success, so a service manager sees a normal stop instead
-     * of a failure it would answer with a restart of the old image. */
     if (rv == FP_CONFIG_RELOAD && fastp2p_runtime_stopping())
         rv = 0;
     fastp2p_runtime_end();
     if (!verify_start && fp_update_run_pending(original_argv))
         rv = FASTP2P_EIO;
     json_object_put(root);
-    /* Keep the real code: the caller distinguishes a bad configuration from a
-     * network failure before it decides to roll a pushed profile back. */
     return rv;
 }
 static int client_loop(int argc,char **argv) {
@@ -453,15 +419,10 @@ static int client_loop(int argc,char **argv) {
     do {
         config_start_failed = 0;
         result=client_main(argc,argv);
-    /* A profile that cannot be loaded or started is rolled back. A DNS or I/O
-     * failure says nothing about the configuration itself, so it is left to the
-     * service manager instead of discarding a valid config. */
     if((config_start_failed || result==FASTP2P_EINVAL) && !interrupted && fp_config_sync_failed())
         result=FP_CONFIG_RELOAD;
     } while(result==FP_CONFIG_RELOAD && !interrupted && !fastp2p_runtime_stopping());
     fp_config_sync_close();
-    /* Exit 2 stays reserved for usage/profile-identity failures; a client
-     * runtime error (now a negative code) is a plain failure. */
     return result==FP_CONFIG_RELOAD?0:result==2?2:result?1:0;
 }
 
@@ -478,7 +439,6 @@ int main(int argc, char **argv) {
     }
 #endif
 #ifdef _WIN32
-    /* Started from Explorer: no arguments. The key travels in the file name. */
     if (argc == 1) {
         char token[17];
         int named = fastp2p_name_token(argv[0], token);
@@ -487,8 +447,6 @@ int main(int argc, char **argv) {
                 "文件名里有一串 16 位数字，但不是有效的安装密钥。\n\n"
                 "请确认文件名包含网关控制台提供的 16 位数字（不以 0 开头），且没有被改名工具改动。");
         if (named == 0) {
-            /* Unelevated: hand off to the system UAC prompt and exit silently. The
-             * elevated copy shows the progress terminal and the result dialog. */
             int rv = fastp2p_service_install_token(token);
             if (rv == 1)
                 fputs("fastp2p could not request administrator approval.\n", stderr);
@@ -500,7 +458,6 @@ int main(int argc, char **argv) {
         return fastp2p_uninstall_command(argc, argv);
     }
     if (argc > 1 && !strcmp(argv[1], "service")) {
-        /* Started by the service manager; --config names the profile the installer wrote. */
         char profile[4096];
         const char *path = NULL;
         for (int i = 2; i + 1 < argc; ++i)
@@ -511,7 +468,6 @@ int main(int argc, char **argv) {
                 return 2;
             path = profile;
         }
-        /* Drop the keyword so the rest reads like "run --config FILE". */
         return fastp2p_service_dispatch(path, argc - 1, argv + 1, client_loop);
     }
     return client_loop(argc, argv);

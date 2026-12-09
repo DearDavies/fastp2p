@@ -2,7 +2,6 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Small enough for an embedded device, large enough that rotation is rare. */
 #define FP_LOG_CHUNK 16384
 
 #ifdef _WIN32
@@ -19,7 +18,6 @@ static int copy_tail(int source, long long start, int target) {
     while ((read_count = _read(source, buffer, sizeof(buffer))) > 0) {
         int offset = 0;
         if (first) {
-            /* Drop the partial line the kept window starts in. */
             const char *newline = memchr(buffer, '\n', (size_t)read_count);
             if (!newline)
                 continue;
@@ -38,7 +36,7 @@ int fp_log_trim_wide(const wchar_t *path, uint64_t rotate_at, uint64_t keep) {
         return -1;
     struct _stat64 metadata;
     if (_wstat64(path, &metadata))
-        return 0; /* No log yet: nothing to bound. */
+        return 0;
     if (metadata.st_size < (__int64)rotate_at)
         return 0;
     if (keep > rotate_at)
@@ -83,7 +81,6 @@ static int copy_tail(int source, off_t start, int target) {
     while ((read_count = read(source, buffer, sizeof(buffer))) > 0) {
         ssize_t offset = 0;
         if (first) {
-            /* Drop the partial line the kept window starts in. */
             const char *newline = memchr(buffer, '\n', (size_t)read_count);
             if (!newline)
                 continue;
@@ -102,7 +99,7 @@ int fp_log_trim(const char *path, uint64_t rotate_at, uint64_t keep) {
         return -1;
     struct stat metadata;
     if (stat(path, &metadata))
-        return errno == ENOENT ? 0 : -1; /* No log yet: nothing to bound. */
+        return errno == ENOENT ? 0 : -1;
     if (!S_ISREG(metadata.st_mode) || metadata.st_size < (off_t)rotate_at)
         return 0;
     if (keep > rotate_at)
@@ -124,8 +121,6 @@ int fp_log_trim(const char *path, uint64_t rotate_at, uint64_t keep) {
     close(source);
     if (close(target))
         failed = 1;
-    /* The rename replaces the old inode atomically; the caller then points its
-     * streams at the descriptor returned below. */
     if (!failed && rename(temporary, path))
         failed = 1;
     if (failed) {

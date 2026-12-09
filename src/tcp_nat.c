@@ -10,24 +10,14 @@
 #define SECOND UINT64_C(1000000000)
 #define PUNCH_SAMPLE_TIMEOUT UINT64_C(450000000)
 #define ALLOC_SAMPLE_TIMEOUT UINT64_C(650000000)
-/* Spacing between two witness lookups in the fallback walk. Long enough that several
- * resolutions cannot pile up into one stalled tick, short enough that ten witnesses are
- * ready in about two seconds. The worker below does not use it: it resolves back to back. */
 #define TCP_RESOLVE_INTERVAL (200 * SECOND / 1000)
-/* How often the worker looks for work. A lookup happens seconds apart, so a poll is cheaper
- * than a condition variable and keeps the platform surface to a thread and a lock. */
 #define RESOLVE_POLL_MS 10
 
-/* --- one resolver thread ---------------------------------------------------------------
- * getaddrinfo is the only call in this file that can block for as long as the resolver's
- * timeout - seconds, when the resolver is unreachable. It used to run inside the loop that
- * also carries the control channel: ten witnesses meant ten lookups, a stalled loop, and a
- * gateway that closed the session. Now one worker does the lookups and the loop only pushes
- * names and drains answers, taking the lock with a try-lock it never waits on. */
 typedef struct {
     char host[254];
     uint16_t port;
     uint32_t tag;
+    uint32_t gen;
 } fp_tcp_resolve_job;
 struct fp_tcp_resolver {
 #ifdef _WIN32
@@ -38,9 +28,10 @@ struct fp_tcp_resolver {
     pthread_mutex_t lock;
 #endif
     int started, stopping, orphan;
+    uint32_t generation;
     fp_tcp_resolve_fn resolve;
     fp_tcp_resolve_job jobs[FP_TCP_RESOLVE_QUEUE];
-    unsigned job_head, job_count;
+    unsigned job_head, job_count, inflight;
     fp_tcp_resolve_answer answers[FP_TCP_RESOLVE_QUEUE];
     unsigned answer_head, answer_count;
 };
@@ -59,8 +50,6 @@ static void resolver_unlock(fp_tcp_resolver *r) {
     pthread_mutex_unlock(&r->lock);
 #endif
 }
-/* A try-lock: the step loop must never wait for the worker, so a busy lock simply means the
- * answers are drained on a later call. */
 static int resolver_trylock(fp_tcp_resolver *r) {
 #ifdef _WIN32
     return TryAcquireSRWLockExclusive(&r->lock) ? 1 : 0;
@@ -68,8 +57,6 @@ static int resolver_trylock(fp_tcp_resolver *r) {
     return pthread_mutex_trylock(&r->lock) ? 0 : 1;
 #endif
 }
-/* The default lookup. WSAStartup is the client's job (op_platform_init) and has already run
- * by the time a probe is prepared. */
 static int platform_resolve(const char *host, uint16_t port, op_addr *out) {
     struct addrinfo hints = {0}, *addresses = NULL;
     hints.ai_family = AF_INET;
@@ -94,18 +81,21 @@ static void *resolver_worker(void *arg) {
     for (;;) {
         char host[254];
         uint16_t port = 0;
-        uint32_t tag = 0;
+        uint32_t tag = 0, job_gen = 0;
         int have = 0, stop = 0;
         resolver_lock(r);
-        if (r->job_count) {
+        if (r->stopping) {
+            stop = 1;
+        } else if (r->job_count) {
             memcpy(host, r->jobs[r->job_head].host, sizeof(host));
             port = r->jobs[r->job_head].port;
             tag = r->jobs[r->job_head].tag;
+            job_gen = r->jobs[r->job_head].gen;
             r->job_head = (r->job_head + 1) % FP_TCP_RESOLVE_QUEUE;
             --r->job_count;
+            ++r->inflight;
             have = 1;
         }
-        stop = r->stopping;
         resolver_unlock(r);
         if (!have) {
             if (stop) break;
@@ -118,14 +108,14 @@ static void *resolver_worker(void *arg) {
         answer.tag = tag;
         answer.ok = r->resolve && !r->resolve(host, port, &answer.address);
         resolver_lock(r);
-        if (r->answer_count < FP_TCP_RESOLVE_QUEUE) {
+        if (r->inflight)
+            --r->inflight;
+        if (!r->stopping && job_gen == r->generation && r->answer_count < FP_TCP_RESOLVE_QUEUE) {
             r->answers[(r->answer_head + r->answer_count) % FP_TCP_RESOLVE_QUEUE] = answer;
             ++r->answer_count;
         }
         resolver_unlock(r);
     }
-    /* The owner let this struct go on a reconfigure: reclaim it here, because nothing else
-     * may touch it once the reference is dropped. */
     resolver_lock(r);
     int orphan = r->orphan;
     resolver_unlock(r);
@@ -177,9 +167,6 @@ void fp_resolver_stop(fp_tcp_resolver *r, int wait) {
     pthread_t thread = r->thread;
 #endif
     r->stopping = 1;
-    /* wait == 0 is the reconfigure path: this call runs inside the step loop, so it must not
-     * wait for the lookup the worker is in the middle of. The worker owns the struct from here
-     * and frees it when it exits. */
     if (!wait)
         r->orphan = 1;
     resolver_unlock(r);
@@ -191,8 +178,6 @@ void fp_resolver_stop(fp_tcp_resolver *r, int wait) {
 #endif
         return;
     }
-    /* Shutdown waits for the worker, which is that poll plus the lookup it is inside - at
-     * worst one resolver timeout, and this is the only place in the file that waits at all. */
 #ifdef _WIN32
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);
@@ -205,14 +190,14 @@ void fp_resolver_stop(fp_tcp_resolver *r, int wait) {
 int fp_resolver_submit(fp_tcp_resolver *r, const char *host, uint16_t port, uint32_t tag) {
     if (!r || !host || !*host)
         return 0;
-    if (!resolver_trylock(r))
-        return 0;
-    int room = r->job_count < FP_TCP_RESOLVE_QUEUE;
+    resolver_lock(r);
+    int room = !r->stopping && r->job_count + r->inflight + r->answer_count < FP_TCP_RESOLVE_QUEUE;
     if (room) {
         unsigned slot = (r->job_head + r->job_count) % FP_TCP_RESOLVE_QUEUE;
         snprintf(r->jobs[slot].host, sizeof(r->jobs[slot].host), "%s", host);
         r->jobs[slot].port = port;
         r->jobs[slot].tag = tag;
+        r->jobs[slot].gen = r->generation;
         ++r->job_count;
     }
     resolver_unlock(r);
@@ -247,20 +232,19 @@ static void resolver_stop(fp_tcp_nat *s, int wait) {
     s->resolver = NULL;
     fp_resolver_stop(r, wait);
 }
-/* Queue every name of the list. False means "no worker, or the queue would not take them":
- * the caller falls back to the incremental walk and nothing is lost. */
 static int resolver_submit(fp_tcp_nat *s, const fp_stun_server *servers, unsigned count) {
     fp_tcp_resolver *r = s->resolver;
     if (!r || count > FP_TCP_RESOLVE_QUEUE)
         return 0;
-    if (!resolver_trylock(r))
-        return 0;
-    int room = r->job_count + count <= FP_TCP_RESOLVE_QUEUE;
+    resolver_lock(r);
+    int room = !r->stopping &&
+               r->job_count + r->inflight + r->answer_count + count <= FP_TCP_RESOLVE_QUEUE;
     for (unsigned i = 0; room && i < count; ++i) {
         unsigned slot = (r->job_head + r->job_count) % FP_TCP_RESOLVE_QUEUE;
         snprintf(r->jobs[slot].host, sizeof(r->jobs[slot].host), "%s", servers[i].host);
         r->jobs[slot].port = servers[i].port;
         r->jobs[slot].tag = i;
+        r->jobs[slot].gen = r->generation;
         ++r->job_count;
     }
     resolver_unlock(r);
@@ -320,9 +304,6 @@ int fp_tcp_stun_response(const uint8_t *p, size_t n, const uint8_t tid[12], stru
     return 1;
 }
 
-/* Every v6 socket we bind explicitly is v6-only. Linux defaults to
- * bindv6only=0, where a "::" listener occupies the same port in the IPv4 space
- * and would collide with the sibling v4 listener on the very same port. */
 static void v6_only(op_socket fd, int family) {
     if (family != OP_FAM_V6) return;
     int one = 1;
@@ -362,8 +343,6 @@ void fp_tcp_nat_init(fp_tcp_nat *s) {
         }
     }
 }
-/* The server list is family-independent configuration text; resolution happens
- * in fp_tcp_nat_prepare, where the family's gateway address is known. */
 int fp_tcp_nat_configure(fp_tcp_nat *s, json_object *servers) {
     if (!servers) return 0;
     if (!json_object_is_type(servers, json_type_array) || json_object_array_length(servers) > FP_TCP_STUN_MAX) return -1;
@@ -402,18 +381,9 @@ void fp_tcp_nat_close(fp_tcp_nat *s) {
     for (int f = 0; f < OP_FAM_COUNT; ++f)
         family_close(&s->family[f]);
 }
-/* One family's target list: the two gateway probe ports of that family, plus the configured
- * STUN servers for IPv4 only (their text syntax is v4).
- *
- * The gateway's own two ports need no name resolution, so they are ready at once. The
- * configured witnesses are not: resolving a list of foreign names is the one blocking call
- * left in this file, and it runs inside the loop that also drives the control channel. Ten
- * names resolved back to back kept that loop busy for seconds, the gateway stopped seeing
- * heartbeats and closed the session - a reconnect loop that looked like the node being
- * kicked. The list is therefore walked one name per step call (see family_resolve_step);
- * prepared stays 0 until the walk is done. */
 static void family_begin(fp_tcp_family *k, const op_addr *gateway, int index,
                          const fp_stun_server *servers, unsigned count, int have_worker) {
+    (void)servers;
     k->samples = k->destinations = 0;
     k->collected = 0;
     k->addr_only_dep = 0;
@@ -431,9 +401,6 @@ static void family_begin(fp_tcp_family *k, const op_addr *gateway, int index,
     k->resolve_cost = 0;
     if (!gateway || !gateway->len || op_family_index(op_addr_family(gateway)) != index)
         return;
-    /* Only a destination the NAT actually translates says anything about the mapping.
-     * A gateway on our own network answers with our untranslated address, and counting
-     * it here made every self-hosted deployment look destination-dependent. */
     if (op_addr_routable(gateway)) {
         for (unsigned i = 0; i < 2; ++i) {
             memset(&k->targets[i], 0, sizeof(k->targets[i]));
@@ -444,21 +411,15 @@ static void family_begin(fp_tcp_family *k, const op_addr *gateway, int index,
         k->target_count = 2;
     }
     if (index == OP_FAM_V4 && count) {
-        /* With a worker the answers arrive on their own; without one the walk below takes
-         * over. Either way the ladder waits until every name has an answer. */
         if (have_worker)
             k->awaiting = count;
         else
             k->resolving = 1;
         return;
     }
-    /* One destination cannot tell whether the mapping follows the destination, so an
-     * unanswerable question stays unmeasured instead of being guessed. */
     if (k->target_count >= 2)
         k->prepared = 1;
 }
-/* Append one resolved witness, keeping the configured order and dropping an address that is
- * already in the list. */
 static void family_add_target(fp_tcp_family *k, const op_addr *address, uint16_t port) {
     op_addr resolved = *address;
     op_addr_set_port(&resolved, port);
@@ -469,8 +430,6 @@ static void family_add_target(fp_tcp_family *k, const op_addr *address, uint16_t
     if (k->target_count < FP_TCP_PROBE_MAX)
         k->targets[k->target_count++] = (fp_tcp_probe_target){.address = resolved, .stun = 1};
 }
-/* Take the worker's answers in the order they were queued, which is the order the names were
- * submitted, so the target list keeps the configured order. */
 static void family_apply_answers(fp_tcp_family *k, const fp_tcp_resolve_answer *batch, unsigned n) {
     for (unsigned i = 0; i < n && k->awaiting; ++i) {
         if (batch[i].ok)
@@ -481,11 +440,9 @@ static void family_apply_answers(fp_tcp_family *k, const fp_tcp_resolve_answer *
     if (!k->awaiting && !k->resolving && k->target_count >= 2)
         k->prepared = 1;
 }
-/* Fallback: no worker could be started, so resolve one name per step call, spaced out. The
- * spacing widens to whatever the last lookup took, which keeps a slow resolver's share of
- * the loop bounded instead of letting it take the whole call. */
 static void family_resolve_step(fp_tcp_family *k, int index, const fp_stun_server *servers,
                                 unsigned count, uint64_t now, fp_tcp_resolve_fn resolve) {
+    (void)index;
     if (!k->resolving || now < k->next_resolve_at)
         return;
     if (k->resolve_index < count) {
@@ -506,11 +463,17 @@ static void family_resolve_step(fp_tcp_family *k, int index, const fp_stun_serve
         k->prepared = 1;
 }
 void fp_tcp_nat_prepare(fp_tcp_nat *s, const op_addr gateway[OP_FAM_COUNT], int families) {
-    resolver_stop(s, 0); /* a reconfigure happens in the loop: never wait for a lookup */
+    fp_tcp_resolve_fn want_resolve = s->resolve ? s->resolve : platform_resolve;
+    if (s->inline_resolution || (s->resolver && s->resolver->resolve != want_resolve)) {
+        resolver_stop(s, 0);
+    } else if (s->resolver) {
+        resolver_lock(s->resolver);
+        s->resolver->job_head = s->resolver->job_count = 0;
+        s->resolver->answer_head = s->resolver->answer_count = 0;
+        ++s->resolver->generation;
+        resolver_unlock(s->resolver);
+    }
     for (int f = 0; f < OP_FAM_COUNT; ++f) family_close(&s->family[f]);
-    /* One worker for the client, started here because this is where the names to resolve
-     * arrive. A platform that cannot give one leaves resolver NULL and every family uses the
-     * fallback walk. */
     if (!s->inline_resolution && !resolver_start(s))
         s->resolver = NULL;
     for (int f = 0; f < OP_FAM_COUNT; ++f) {
@@ -522,7 +485,6 @@ void fp_tcp_nat_prepare(fp_tcp_nat *s, const op_addr gateway[OP_FAM_COUNT], int 
         k->obs_ttl = 0;
         k->init_ttl = 0;
         if (f == OP_FAM_V4 && k->awaiting && !resolver_submit(s, s->servers, s->server_count)) {
-            /* The queue would not take them: walk instead, so no name is lost. */
             k->awaiting = 0;
             k->resolving = 1;
         }
@@ -532,6 +494,8 @@ static int connected(op_socket fd) {
     op_pollfd poll = {.fd = fd, .events = POLLOUT};
     int ready = op_poll(&poll, 1, 0);
     if (ready <= 0) return ready;
+    if ((poll.revents & (POLLERR | POLLHUP | POLLNVAL)) || !(poll.revents & POLLOUT))
+        return -1;
     int error = 0; op_socklen length = sizeof(error);
     if (op_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) || error) return -1;
     return 1;
@@ -541,9 +505,6 @@ static fp_tcp_slot *slot_free(fp_tcp_family *k) {
         if (k->slots[i].target < 0) return &k->slots[i];
     return NULL;
 }
-/* Retire a slot. The descriptor is kept, not closed: every probe in a batch has to leave
- * from the same local port for the comparison across destinations to mean anything, and a
- * closed socket would let the port go and the next bind pick a different one. */
 static void slot_release(fp_tcp_family *k, fp_tcp_slot *s) {
     if (s->fd >= 0) {
         if (k->held_count < FP_TCP_PROBE_MAX)
@@ -557,7 +518,6 @@ static void slot_release(fp_tcp_family *k, fp_tcp_slot *s) {
     if (k->inflight) --k->inflight;
     ++k->index;
 }
-/* Start one probe for the next target that has not been tried yet. */
 static void slot_launch(fp_tcp_family *k, int family, uint64_t now) {
     fp_tcp_slot *s = slot_free(k);
     if (!s || k->next_target >= k->target_count) return;
@@ -565,10 +525,8 @@ static void slot_launch(fp_tcp_family *k, int family, uint64_t now) {
     op_addr bind_to;
     memset(&bind_to, 0, sizeof(bind_to));
     if (k->source.len) {
-        /* A punch sample dials from the endpoint the punch will use. */
         bind_to = k->source;
     } else if (!k->fresh_source && k->source_port) {
-        /* The rest of the batch reuses the port the first probe was given. */
         if (op_addr_from_text(&bind_to, family == OP_FAM_V6 ? "::" : "0.0.0.0", k->source_port))
             return;
     } else if (op_addr_from_text(&bind_to, family == OP_FAM_V6 ? "::" : "0.0.0.0", 0)) {
@@ -612,8 +570,6 @@ static void slot_launch(fp_tcp_family *k, int family, uint64_t now) {
                    k->targets[index].address.len) && errno != EINPROGRESS)
         slot_release(k, s);
 }
-/* Advance one slot as far as it can go without blocking; record its answer under its own
- * target index so arrival order cannot reorder the samples. */
 static void slot_step(fp_tcp_family *k, int family, fp_tcp_slot *s, uint64_t now) {
     if (s->target < 0) return;
     unsigned index = (unsigned)s->target;
@@ -650,8 +606,6 @@ static void slot_step(fp_tcp_family *k, int family, fp_tcp_slot *s, uint64_t now
         op_addr echo;
         unsigned obs_ttl = 0;
         parsed = fp_tcp_echo_response_ext(s->response, s->received, &echo, &obs_ttl);
-        /* A probe only samples its own family; an echo of the other family (or
-         * of a legacy gateway with different framing) is not a sample. */
         if (parsed > 0 && op_family_index(op_addr_family(&echo)) != family) parsed = -1;
         if (parsed > 0) {
             mapped = echo;
@@ -683,9 +637,8 @@ static void slot_step(fp_tcp_family *k, int family, fp_tcp_slot *s, uint64_t now
         slot_release(k, s);
     }
 }
-/* Append the batch's answers in target order and publish the verdict. */
 static void cycle_finish(fp_tcp_family *k, uint64_t now) {
-    for (unsigned i = 0; i < k->target_count; ++i) {
+    for (unsigned i = 0; i < k->target_count && k->collected < FP_TCP_PROBE_MAX; ++i) {
         if (!k->cycle_ok[i]) continue;
         int known_ip = 0;
         for (unsigned q = 0; q < k->collected; ++q)
@@ -704,11 +657,6 @@ static void cycle_finish(fp_tcp_family *k, uint64_t now) {
         for (unsigned i = 1; i < k->samples; ++i)
             if (op_addr_port(&k->mapped[i]) != op_addr_port(&k->mapped[0]) ||
                 !op_addr_equal(&k->mapped[i], &k->mapped[0])) k->type = FP_NAT_DEPENDENT;
-        /* Quasi-cone carrier NAT (e.g. mobile 5G preserving ~73% of ports across
-         * 11 witnesses with occasional 5-tuple collisions): when >= 2/3 of samples
-         * (at least 3) across >= 3 distinct destination IPs map to the exact same
-         * external (IP, port), treat the NAT as FP_NAT_STABLE so per-tunnel probes
-         * run punch_sample and assign OPENER/DIALER symmetrically. */
         if (k->type == FP_NAT_DEPENDENT && k->samples >= 4 && k->destinations >= 3) {
             unsigned best = 0;
             for (unsigned i = 0; i < k->samples; ++i) {
@@ -758,9 +706,10 @@ int fp_tcp_echo_response_ext(const uint8_t *p, size_t n, op_addr *out, unsigned 
     if (obs_ttl_out)
         *obs_ttl_out = 0;
     const uint8_t *end = memchr(p, '\n', n);
-    if (!end) return n < 191 ? 0 : -1;
+    if (!end) return n < 192 ? 0 : -1;
     size_t length = (size_t)(end - p);
     if (length >= 192 || memchr(p, 0, length)) return -1;
+    if (length > 0 && p[length - 1] == '\r') --length;
     char text[192], address[INET6_ADDRSTRLEN + 1];
     memcpy(text, p, length); text[length] = 0;
     if (text[0] == '{') {
@@ -801,8 +750,6 @@ int fp_tcp_echo_response_ext(const uint8_t *p, size_t n, op_addr *out, unsigned 
     }
     const char *ip, *port_text;
     if (text[0] == '[') {
-        /* SPEC §3 probeV3: an IPv6 echo record is bracketed so the address and
-         * port boundary is unambiguous. */
         const char *close = strchr(text, ']');
         if (!close || close == text + 1 || close[1] != ':') return -1;
         size_t used = (size_t)(close - text - 1);
@@ -829,7 +776,7 @@ int fp_tcp_echo_response_ext(const uint8_t *p, size_t n, op_addr *out, unsigned 
     op_addr parsed;
     if (op_addr_from_text(&parsed, ip, (uint16_t)port)) return -1;
     if (op_addr_family(&parsed) == AF_INET) {
-        if (!parsed.u.in.sin_addr.s_addr) return -1; /* the old 0.0.0.0 rejection */
+        if (!parsed.u.in.sin_addr.s_addr) return -1;
     } else {
         static const uint8_t unspecified[16] = {0};
         if (!memcmp(parsed.u.in6.sin6_addr.s6_addr, unspecified, sizeof(unspecified))) return -1;
@@ -840,12 +787,6 @@ int fp_tcp_echo_response_ext(const uint8_t *p, size_t n, op_addr *out, unsigned 
 int fp_tcp_echo_response(const uint8_t *p, size_t n, op_addr *out) {
     return fp_tcp_echo_response_ext(p, n, out, NULL);
 }
-/* One request/reply step of a family's TCP mapping discovery. The sequence of stages is
- * the old single-socket one (bound source port held for the whole batch, one marker byte
- * per probe, quiet-period boundary for legacy echoes); what changed is that up to
- * FP_TCP_PROBE_SLOTS probes run at the same time, each on its own target, so a witness
- * list costs one round trip per batch instead of one per destination. Nothing here blocks:
- * every socket is non-blocking and a slot advances at most one stage per call. */
 static int family_step(fp_tcp_family *k, int family, uint64_t now) {
     if (!k->prepared) return 0;
     if (!k->phase) {
@@ -872,8 +813,6 @@ static int family_step(fp_tcp_family *k, int family, uint64_t now) {
     return 0;
 }
 int fp_tcp_nat_step(fp_tcp_nat *s, uint64_t now) {
-    /* Answers first: the worker has been resolving in parallel with everything else, and the
-     * drain is a try-lock plus a bounded copy, so this call never waits for it. */
     uint64_t entered = op_monotonic_ns();
     fp_tcp_resolve_answer batch[FP_TCP_RESOLVE_QUEUE];
     unsigned answered = resolver_drain(s, batch, FP_TCP_RESOLVE_QUEUE);
@@ -881,14 +820,10 @@ int fp_tcp_nat_step(fp_tcp_nat *s, uint64_t now) {
         family_apply_answers(&s->family[OP_FAM_V4], batch, answered);
     int done = 0;
     for (int f = 0; f < OP_FAM_COUNT; ++f) {
-        /* The fallback walk still resolves at most one name per call, and the probe ladder
-         * only runs once the family is prepared. */
         family_resolve_step(&s->family[f], f, s->servers, s->server_count, now,
                             s->resolve ? s->resolve : platform_resolve);
         if (family_step(&s->family[f], f, now)) done |= 1 << f;
     }
-    /* What the caller needs to correlate a stalled tick with a closed session. Two clock
-     * reads per step are nothing next to a socket operation. */
     uint64_t spent = op_monotonic_ns() - entered;
     s->step_last_ns = spent;
     if (spent > s->step_max_ns)
@@ -917,7 +852,6 @@ fp_tcp_family *fp_tcp_punch_sample_start(const fp_tcp_family *catalog, const op_
                                        const op_addr *first_mapping) {
     if (catalog->target_count < 3)
         return NULL;
-    /* Sample distinct destination IPs. The first result came from 27180. */
     fp_tcp_probe_target targets[FP_TCP_PROBE_MAX];
     unsigned count = 0;
     for (unsigned i = 1; i < catalog->target_count; ++i) {
@@ -953,7 +887,19 @@ fp_tcp_family *fp_tcp_punch_sample_start(const fp_tcp_family *catalog, const op_
 }
 
 int fp_tcp_punch_sample_step(fp_tcp_family *sample, uint64_t now, unsigned *mapping, uint16_t *port) {
-    if (!family_step(sample, OP_FAM_V4, now))
+    unsigned local_map = FP_TCP_MAP_NONE;
+    uint16_t local_port = 0;
+    if (mapping)
+        *mapping = FP_TCP_MAP_NONE;
+    if (port)
+        *port = 0;
+    if (!sample)
+        return 1;
+    int fam = sample->target_count ? op_family_index(op_addr_family(&sample->targets[0].address))
+                                   : op_family_index(op_addr_family(&sample->source));
+    if (fam < 0)
+        fam = OP_FAM_V4;
+    if (!family_step(sample, fam, now))
         return 0;
     if (sample->samples < 2 || sample->destinations < 2)
         return 1;
@@ -966,14 +912,15 @@ int fp_tcp_punch_sample_step(fp_tcp_family *sample, uint64_t now, unsigned *mapp
                 strict_ok = 0;
         }
         if (strict_ok) {
-            *mapping = step == 0 ? FP_TCP_MAP_STABLE : step > 0 ? FP_TCP_MAP_INCREMENT : FP_TCP_MAP_DECREMENT;
-            *port = op_addr_port(&sample->mapped[sample->samples - 1]);
+            local_map = step == 0 ? FP_TCP_MAP_STABLE : step > 0 ? FP_TCP_MAP_INCREMENT : FP_TCP_MAP_DECREMENT;
+            local_port = op_addr_port(&sample->mapped[sample->samples - 1]);
+            if (mapping)
+                *mapping = local_map;
+            if (port)
+                *port = local_port;
             return 1;
         }
     }
-    /* In-round Majority Vote (Mode) across all returned ports (covering quasi-cone
-     * carrier NATs, multi-WAN port-preserving NATs, and single-point TIME_WAIT
-     * collisions on the gateway probe). Equal vote counts prefer port == local_port. */
     {
         unsigned best = 0, valid = 0;
         uint16_t best_port = 0;
@@ -998,25 +945,35 @@ int fp_tcp_punch_sample_step(fp_tcp_family *sample, uint64_t now, unsigned *mapp
             ((valid >= 3 && best >= 2 && best * 3u >= valid * 2u) ||
              (valid >= 2 && sample->source_port && best_port == sample->source_port &&
               best * 2u >= valid))) {
-            *mapping = FP_TCP_MAP_STABLE;
-            *port = best_port;
+            local_map = FP_TCP_MAP_STABLE;
+            local_port = best_port;
+            if (mapping)
+                *mapping = local_map;
+            if (port)
+                *port = local_port;
         }
     }
     return 1;
 }
 
 int fp_tcp_alloc_delta(const op_addr *mapped, unsigned count, int *step, uint16_t *port) {
-    *step = 0;
+    if (step)
+        *step = 0;
+    if (port)
+        *port = 0;
     if (count < 3 || !mapped)
         return -1;
-    *port = op_addr_port(&mapped[count - 1]);
+    uint16_t last_port = op_addr_port(&mapped[count - 1]);
+    if (port)
+        *port = last_port;
     int delta = (int)op_addr_port(&mapped[1]) - (int)op_addr_port(&mapped[0]);
     if (delta == 0 || delta > 4096 || delta < -4096)
         return 0;
     for (unsigned i = 2; i < count; ++i)
         if ((int)op_addr_port(&mapped[i]) - (int)op_addr_port(&mapped[i - 1]) != delta)
             return 0;
-    *step = delta;
+    if (step)
+        *step = delta;
     return 1;
 }
 
@@ -1077,7 +1034,6 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
             if (ad > max_abs_diff) max_abs_diff = ad;
         }
     }
-    /* Stage 1: strict stable or strict arithmetic progression */
     if (all_zero) {
         out->kind = FP_TCP_MAP_STABLE;
         out->confidence = 95;
@@ -1089,7 +1045,6 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
         out->confidence = 90;
         return 0;
     }
-    /* Stage 2: monotone drift with background noise */
     int mono_inc = (neg_cnt == 0 && pos_cnt >= 2 && zero_cnt <= 1);
     int mono_dec = (pos_cnt == 0 && neg_cnt >= 2 && zero_cnt <= 1);
     if ((mono_inc || mono_dec) && max_abs_diff <= FP_DRIFT_SPIKE_MAX) {
@@ -1114,8 +1069,6 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
             return 0;
         }
     }
-    /* Stage 3: CGNAT aligned PBA block (binary power-of-2, carrier decimal 1000-base,
-     * or tight unaligned 128/256-port subscriber block crossing a binary boundary) */
     uint32_t span = (uint32_t)max_p - (uint32_t)min_p;
     static const uint16_t pba_sizes[] = {64, 128, 256, 512, 1024, 2048, 4096};
     if (n >= 4) {
@@ -1225,7 +1178,6 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
             return 0;
         }
     }
-    /* Stage 4: unpredictable */
     out->kind = FP_TCP_MAP_UNPREDICTABLE;
     out->confidence = 20;
     return 0;
@@ -1259,12 +1211,23 @@ fp_tcp_family *fp_tcp_alloc_sample_start(const op_addr *gateway, unsigned count)
 }
 
 int fp_tcp_alloc_sample_step(fp_tcp_family *sample, uint64_t now, int *step, uint16_t *port) {
-    *step = 0;
-    if (!family_step(sample, OP_FAM_V4, now))
+    int local_step = 0;
+    uint16_t local_port = 0;
+    if (step)
+        *step = 0;
+    if (port)
+        *port = 0;
+    if (!sample)
+        return 1;
+    int fam = sample->target_count ? op_family_index(op_addr_family(&sample->targets[0].address))
+                                   : OP_FAM_V4;
+    if (fam < 0)
+        fam = OP_FAM_V4;
+    if (!family_step(sample, fam, now))
         return 0;
     if (sample->samples >= 3) {
-        fp_tcp_alloc_delta(sample->mapped, sample->samples, step, port);
-        if (*step == 0) {
+        fp_tcp_alloc_delta(sample->mapped, sample->samples, &local_step, &local_port);
+        if (local_step == 0) {
             uint16_t ports[FP_TCP_PROBE_MAX];
             unsigned n = sample->samples < FP_TCP_PROBE_MAX ? sample->samples : FP_TCP_PROBE_MAX;
             for (unsigned i = 0; i < n; ++i)
@@ -1272,10 +1235,14 @@ int fp_tcp_alloc_sample_step(fp_tcp_family *sample, uint64_t now, int *step, uin
             fp_tcp_port_model model;
             if (!fp_tcp_classify_ports(ports, n, sample->addr_only_dep, &model) &&
                 model.kind == FP_TCP_MAP_DRIFT && model.step != 0) {
-                *step = model.step;
-                *port = model.base_port;
+                local_step = model.step;
+                local_port = model.base_port;
             }
         }
+        if (step)
+            *step = local_step;
+        if (port)
+            *port = local_port;
     }
     return 1;
 }
@@ -1467,9 +1434,6 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
     if (ccount < 2u || ccount > 5u || max_p <= min_p || (unsigned)(max_p - min_p) <= 1024u ||
         total_dests < ccount + 2u)
         return NULL;
-    /* A rotating compact-PBA CGNAT (e.g. 64- or 128-port block exhausted mid-ladder, such as
-     * probe 0 at 21503 followed by probes 1..14 at 17408..17426) switches clusters exactly once
-     * with zero interleaving; keep it on the sequential step allocator instead of subpool mode. */
     if (ccount == 2u && cluster_switches == 1u && valid_samples >= 8u &&
         (unsigned)(cl[0].hi - cl[0].lo) < 128u && (unsigned)(cl[1].hi - cl[1].lo) < 128u)
         return NULL;

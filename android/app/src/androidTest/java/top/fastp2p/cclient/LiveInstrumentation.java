@@ -6,7 +6,6 @@ import android.content.Intent;
 import android.os.Bundle;
 import org.json.JSONObject;
 
-/** Opt-in device test with a private numeric token provided by the operator. */
 public final class LiveInstrumentation extends Instrumentation {
     private Bundle arguments;
     @Override public void onCreate(Bundle bundle) { arguments = bundle; start(); }
@@ -33,6 +32,7 @@ public final class LiveInstrumentation extends Instrumentation {
             Intent start = new Intent(context, InstallActivity.class).putExtra("token", token)
                 .putExtra("migrate", migrate)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (migrate) InstallActivity.authorizeMigrate(token);
             startActivitySync(start);
             long deadline = System.currentTimeMillis() + 40000;
             while ((!SecretStore.enrolled(context) || FastP2PService.state != 2) && System.currentTimeMillis() < deadline) Thread.sleep(100);

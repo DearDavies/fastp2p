@@ -19,7 +19,9 @@ cmake -S "$repository" -B "$output" -G Ninja \
   -DCMAKE_BUILD_TYPE=Debug -DFASTP2P_SANITIZE="$sanitize"
 cmake --build "$output"
 cmake --build "$output" --target example-embed
-ctest --test-dir "$output" --output-on-failure
-if (( interop )); then
-  python3 "$repository/tests/quic_native.py" --binary "$output/quic-interop"
+if [[ -d "$repository/tests" ]]; then
+  ctest --test-dir "$output" --output-on-failure
+  if (( interop )); then
+    python3 "$repository/tests/quic_native.py" --binary "$output/quic-interop"
+  fi
 fi

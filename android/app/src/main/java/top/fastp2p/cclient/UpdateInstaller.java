@@ -13,7 +13,6 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 
-/** Installs a verified upgrade package through the interactive system installer. */
 final class UpdateInstaller {
     static final String ACTION_INSTALLED = "top.fastp2p.cclient.UPDATE_INSTALLED";
     private static final String TAG = "fastp2p";
@@ -21,8 +20,6 @@ final class UpdateInstaller {
 
     static File stagedPackage(Context context, String path) {
         if (path == null || path.isEmpty()) return null;
-        // The launcher activity is exported. Only accept the verified cache
-        // file from the native updater, never a path supplied by another app.
         try {
             File expected = new File(context.getCacheDir().getCanonicalFile(), "fastp2p-update.apk");
             return expected.isFile() && expected.equals(new File(path).getCanonicalFile()) ? expected : null;
@@ -39,15 +36,11 @@ final class UpdateInstaller {
     static void install(Context context, String path) {
         File packageFile = stagedPackage(context, path);
         if (packageFile == null) return;
-        // Without this the installer rejects the session outright; the user must
-        // grant it once in system settings.
         if (!context.getPackageManager().canRequestPackageInstalls()) {
             android.util.Log.w(TAG, "install unknown apps is not allowed for this app");
             openInstallSettings(context);
             return;
         }
-        // Android refuses to replace an app with the same versionCode, and the
-        // rejection is silent. Say so instead of failing without explanation.
         try {
             PackageInfo staged = context.getPackageManager().getPackageArchiveInfo(packageFile.getAbsolutePath(), 0);
             PackageInfo current = context.getPackageManager()
@@ -97,7 +90,6 @@ final class UpdateInstaller {
                 try {
                     context.getPackageManager().getPackageInstaller().abandonSession(session);
                 } catch (Exception ignored) {
-                    // Nothing further to do: the session is already gone.
                 }
             }
         }
@@ -107,7 +99,6 @@ final class UpdateInstaller {
         new File(context.getCacheDir(), "fastp2p-update.apk").delete();
     }
 
-    /** Sends the operator to the per-app "install unknown apps" toggle. */
     private static void openInstallSettings(Context context) {
         try {
             Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -115,7 +106,6 @@ final class UpdateInstaller {
             settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(settings);
         } catch (Exception ignored) {
-            // Some builds have no such screen; the log entry above still explains it.
         }
     }
 }

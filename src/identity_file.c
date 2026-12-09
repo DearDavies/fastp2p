@@ -38,18 +38,22 @@ static int directory(const char *path) {
     if (lstat(path, &status))
         return -1;
 #ifdef __APPLE__
-    /* Darwin exposes /etc as a system-owned link. Keep all other parent
-     * symlinks disallowed, and only accept the standard target for /etc. */
-    if (S_ISLNK(status.st_mode) && !strcmp(path, "/etc") && status.st_uid == 0) {
-        char target[32];
+    if (S_ISLNK(status.st_mode) && status.st_uid == 0 &&
+        (!strcmp(path, "/etc") || !strcmp(path, "/var") || !strcmp(path, "/tmp"))) {
+        char target[32], want_rel[32], want_abs[32];
         ssize_t size = readlink(path, target, sizeof(target) - 1);
         if (size < 0 || (size_t)size >= sizeof(target) - 1)
             return -1;
         target[size] = 0;
-        if (strcmp(target, "private/etc") && strcmp(target, "/private/etc"))
+        snprintf(want_rel, sizeof(want_rel), "private%s", path);
+        snprintf(want_abs, sizeof(want_abs), "/private%s", path);
+        if (strcmp(target, want_rel) && strcmp(target, want_abs))
             return -1;
-        return !lstat("/private/etc", &status) && S_ISDIR(status.st_mode) &&
-               !status.st_uid && !(status.st_mode & 0022) ? 0 : -1;
+        if (lstat(want_abs, &status) || !S_ISDIR(status.st_mode) || status.st_uid)
+            return -1;
+        if (!strcmp(path, "/tmp"))
+            return (status.st_mode & S_ISVTX) || !(status.st_mode & 0022) ? 0 : -1;
+        return !(status.st_mode & 0022) ? 0 : -1;
     }
 #endif
     return S_ISDIR(status.st_mode) ? 0 : -1;
@@ -98,17 +102,28 @@ int op_cli_identity(fastp2p_client *client, const char *file, const char *config
     else if (config && *config)
         length = snprintf(path, sizeof(path), "%s.identity", config);
     else {
+        char safe_host[256];
+        if (!host || !*host || strlen(host) >= sizeof(safe_host))
+            return -1;
+        size_t hi = 0;
+        for (const char *p = host; *p; ++p) {
+            char ch = *p;
+            if (ch == ':' || ch == '/' || ch == '\\')
+                ch = '_';
+            safe_host[hi++] = ch;
+        }
+        safe_host[hi] = 0;
 #ifdef _WIN32
         const char *home = getenv("LOCALAPPDATA");
         if (!home || !*home)
             return -1;
-        length = snprintf(path, sizeof(path), "%s/fastp2p/%s-%u.identity", home, host, port);
+        length = snprintf(path, sizeof(path), "%s/fastp2p/%s-%u.identity", home, safe_host, port);
 #else
         const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
         if (state && *state)
-            length = snprintf(path, sizeof(path), "%s/fastp2p/%s-%u.identity", state, host, port);
+            length = snprintf(path, sizeof(path), "%s/fastp2p/%s-%u.identity", state, safe_host, port);
         else if (home && *home)
-            length = snprintf(path, sizeof(path), "%s/.local/state/fastp2p/%s-%u.identity", home, host, port);
+            length = snprintf(path, sizeof(path), "%s/.local/state/fastp2p/%s-%u.identity", home, safe_host, port);
         else
             return -1;
 #endif
@@ -128,8 +143,6 @@ int op_cli_identity(fastp2p_client *client, const char *file, const char *config
 #endif
         if (close(fd)) ok = 0;
         if (!ok) {
-            /* A short file can never be read back, so every later start would
-             * fail; remove it while we still know it is ours. */
 #ifdef _WIN32
             WCHAR name[4096];
             if (!wide(path, name)) DeleteFileW(name);

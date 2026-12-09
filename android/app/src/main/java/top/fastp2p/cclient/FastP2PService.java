@@ -30,12 +30,14 @@ public final class FastP2PService extends VpnService {
     static volatile String status = "未连接";
     private final AtomicBoolean stopping = new AtomicBoolean();
     private final AtomicBoolean reconfigure = new AtomicBoolean();
+    private final AtomicBoolean workerExiting = new AtomicBoolean();
     private static final AtomicBoolean UPDATE_IN_PROGRESS = new AtomicBoolean();
     private final Handler main = new Handler(Looper.getMainLooper());
     private Thread worker;
+    private Intent pendingStartIntent;
+    private boolean explicitStop;
     private volatile boolean vpnPending;
     private volatile String sdwanStatus = "";
-    // Owned by the native client's step thread.
     private static final String[] MANAGED_FIELDS = {"apps", "socks5", "sdwan"};
     private JSONObject configurationBase, managedFields;
     private JSONObject effectiveManaged;
@@ -76,12 +78,16 @@ public final class FastP2PService extends VpnService {
         return a != null && b != null && a.equals(b);
     }
 
+    private static final class NoopListener {
+        public void onNativeEvent(int type, int newState, int code, String id, String message) {}
+    }
+
     public int onGatewayConfig(long handle, byte[] bytes, long revision) {
         if (revision <= 0 || configurationBase == null) return -1;
         if (managedReloadAt != 0) return 1;
         try {
             JSONObject patch = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
-            JSONObject desired = new JSONObject(managedFields.toString());
+            JSONObject desired = new JSONObject(effectiveManaged.toString());
             for (String key : MANAGED_FIELDS) {
                 if (patch.has(key)) desired.put(key, patch.get(key));
             }
@@ -95,7 +101,6 @@ public final class FastP2PService extends VpnService {
                 int result = NativeClient.prepareGatewayRules(handle,
                         candidate.toString().getBytes(StandardCharsets.UTF_8));
                 if (result != 0) return result;
-                // JNI commits this prepared plan only after the callback returns success.
                 SecretStore.saveManaged(this, record.toString());
                 managedFields = effectiveManaged = desired;
                 managedRevision = revision;
@@ -103,7 +108,7 @@ public final class FastP2PService extends VpnService {
                 return 0;
             }
             long test = NativeClient.create(candidate.toString().getBytes(StandardCharsets.UTF_8),
-                    configurationToken, configurationCa, this);
+                    configurationToken, configurationCa, new NoopListener());
             if (test == 0) return -1;
             NativeClient.destroy(test);
             SecretStore.saveManaged(this, record.put("fallback", effectiveManaged).toString());
@@ -141,7 +146,6 @@ public final class FastP2PService extends VpnService {
     private boolean canNotify() {
         return Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
     }
-    /** Offers a verified upgrade package; tapping it opens the installer. */
     private void notifyUpdate(String path) {
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager == null) return;
@@ -186,28 +190,94 @@ public final class FastP2PService extends VpnService {
         getSystemService(NotificationManager.class).createNotificationChannel(
             new NotificationChannel(CHANNEL, "fastp2p 连接", NotificationManager.IMPORTANCE_LOW));
     }
+    private void enterForeground() {
+        if (Build.VERSION.SDK_INT >= 34)
+            startForeground(1, notification(true), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        else
+            startForeground(1, notification(true));
+    }
+    private String savedToken() {
+        try { return SecretStore.token(this); }
+        catch (Exception error) { return ""; }
+    }
+    private int startWorker(Intent intent) {
+        String enrollment = intent == null ? null : intent.getStringExtra("token");
+        final boolean migrate = intent != null && intent.getBooleanExtra("migrate", false);
+        boolean enrolled = SecretStore.enrolled(this);
+        if (enrollment == null && !enrolled) {
+            try {
+                enterForeground();
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } catch (RuntimeException ignored) { }
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (enrollment != null && enrolled && !migrate && !enrollment.equals(savedToken())) {
+            AppLog.warning(this, "ignoring unmigrated token replacement while enrolled", null);
+            enrollment = null;
+        }
+        final String effectiveEnrollment = enrollment;
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager != null) manager.cancel(3);
+        running = true; state = 1; status = "正在校验网关";
+        stopping.set(false); reconfigure.set(false); workerExiting.set(false);
+        explicitStop = false;
+        enterForeground();
+        worker = new Thread(() -> runClient(effectiveEnrollment, migrate), "fastp2p-owner");
+        worker.start();
+        return START_STICKY;
+    }
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && STOP.equals(intent.getAction())) {
+        String action = intent == null ? null : intent.getAction();
+        if (STOP.equals(action)) {
             SecretStore.preferences(this).edit().putBoolean("enabled", false).apply();
-            stopping.set(true); if (worker == null) stopSelf(); return START_NOT_STICKY;
+            pendingStartIntent = null;
+            explicitStop = true;
+            stopping.set(true);
+            if (worker == null) stopSelf();
+            return START_NOT_STICKY;
         }
         if (worker != null) {
-            if (intent != null && RECONFIGURE.equals(intent.getAction())) reconfigure.set(true);
+            if (RECONFIGURE.equals(action)) {
+                if (explicitStop) return START_NOT_STICKY;
+                if (stopping.get() || workerExiting.get()) {
+                    if (pendingStartIntent == null)
+                        pendingStartIntent = new Intent(this, FastP2PService.class);
+                } else {
+                    reconfigure.set(true);
+                }
+                return START_STICKY;
+            }
+            String token = intent == null ? null : intent.getStringExtra("token");
+            if (token != null) {
+                boolean migrate = intent.getBooleanExtra("migrate", false);
+                if (SecretStore.enrolled(this) && !migrate && !token.equals(savedToken()))
+                    return START_STICKY;
+                pendingStartIntent = new Intent(intent);
+                explicitStop = false;
+                stopping.set(true);
+                return START_STICKY;
+            }
+            if (stopping.get() || workerExiting.get()) {
+                pendingStartIntent = intent == null ? new Intent(this, FastP2PService.class) : new Intent(intent);
+                explicitStop = false;
+            }
             return START_STICKY;
         }
-        final String enrollment = intent == null ? null : intent.getStringExtra("token");
-        final boolean migrate = intent != null && intent.getBooleanExtra("migrate", false);
-        if (enrollment == null && !SecretStore.enrolled(this)) { stopSelf(); return START_NOT_STICKY; }
-        running = true; state = 1; status = "正在校验网关"; stopping.set(false); reconfigure.set(false);
-        if (Build.VERSION.SDK_INT >= 34) startForeground(1, notification(true), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-        else startForeground(1, notification(true));
-        worker = new Thread(() -> runClient(enrollment, migrate), "fastp2p-owner"); worker.start();
-        return START_STICKY;
+        return startWorker(intent);
     }
     private void runClient(String enrollment, boolean migrate) {
         long handle = 0; SdwanTun tun = null; String failure = null;
         try {
-            Bootstrap pending = enrollment == null ? null : Bootstrap.decode(this, enrollment, migrate);
+            Bootstrap pending = null;
+            if (enrollment != null) {
+                try {
+                    pending = Bootstrap.decode(this, enrollment, migrate);
+                } catch (Exception error) {
+                    if (!SecretStore.enrolled(this)) throw error;
+                    AppLog.warning(this, "invalid enrollment update, keeping saved credentials", error);
+                }
+            }
             boolean restart;
             do {
                 restart = false;
@@ -236,11 +306,25 @@ public final class FastP2PService extends VpnService {
                 JSONObject nativeConfig = applyManaged(configurationBase, effectiveManaged)
                         .put("UpdateDir", getCacheDir().getAbsolutePath());
                 JSONObject sdwan = nativeConfig.optJSONObject("sdwan");
-                handle = NativeClient.create(nativeConfig.toString().getBytes(StandardCharsets.UTF_8), token, ca, this);
-                if (handle == 0 && rejectManaged(saved)) { restart = true; continue; }
-                if (handle == 0) throw new IllegalArgumentException("接入配置无效");
                 vpnPending = false;
                 sdwanStatus = "";
+                handle = NativeClient.create(nativeConfig.toString().getBytes(StandardCharsets.UTF_8), token, ca, this);
+                if (handle == 0 && rejectManaged(saved)) { restart = true; continue; }
+                if (handle == 0 && sdwan != null && localSdwan.length() > 0 && !effectiveManaged.has("sdwan")) {
+                    nativeConfig.remove("sdwan");
+                    sdwan = null;
+                    sdwanStatus = "SD-WAN 配置与规则冲突，已回退基础连接";
+                    handle = NativeClient.create(nativeConfig.toString().getBytes(StandardCharsets.UTF_8), token, ca, this);
+                }
+                if (handle == 0) {
+                    if (pending != null && SecretStore.enrolled(this) && !stopping.get()) {
+                        AppLog.warning(this, "rejected new enrollment config, keeping saved credentials", null);
+                        pending = null;
+                        restart = true;
+                        continue;
+                    }
+                    throw new IllegalArgumentException("接入配置无效");
+                }
                 SdwanTun.Plan plan = null;
                 boolean exportingSubnet = sdwan != null && sdwan.optJSONArray("LocalRoutes") != null
                         && sdwan.optJSONArray("LocalRoutes").length() > 0;
@@ -280,12 +364,23 @@ public final class FastP2PService extends VpnService {
                 if (NativeClient.enableConfigPush(handle) != 0) throw new IllegalStateException();
                 if ((tun != null && NativeClient.attachSdwanTun(handle, tun.device.getFd()) != 0) ||
                         NativeClient.start(handle) != 0) {
-                    if (!rejectManaged(saved)) throw new IllegalStateException();
-                    NativeClient.destroy(handle);
-                    handle = 0;
-                    if (tun != null) { tun.close(); tun = null; }
-                    restart = true;
-                    continue;
+                    if (rejectManaged(saved)) {
+                        NativeClient.destroy(handle);
+                        handle = 0;
+                        if (tun != null) { tun.close(); tun = null; }
+                        restart = true;
+                        continue;
+                    }
+                    if (pending != null && SecretStore.enrolled(this) && !stopping.get()) {
+                        AppLog.warning(this, "could not start new enrollment, keeping saved credentials", null);
+                        NativeClient.destroy(handle);
+                        handle = 0;
+                        if (tun != null) { tun.close(); tun = null; }
+                        pending = null;
+                        restart = true;
+                        continue;
+                    }
+                    throw new IllegalStateException();
                 }
                 JSONObject network = enrollmentConfig.getJSONObject("network");
                 int portToSave = network.optInt("PublicIPPort") == 0 ? NativeClient.publicPort(handle) : 0;
@@ -343,13 +438,20 @@ public final class FastP2PService extends VpnService {
                             dnsTransitionSince = 0;
                         }
                     }
-                    if (state == 2 && (pending != null || portToSave != 0)) {
+                    if (!stopping.get() && state == 2 && (pending != null || portToSave != 0)) {
                         if (portToSave != 0) network.put("PublicIPPort", portToSave);
                         if (pending != null) { pending.commit(this, enrollmentConfig.toString()); pending = null; }
                         else SecretStore.saveConfig(this, enrollmentConfig.toString());
                         portToSave = 0;
-                    } else if (pending != null && SystemClock.elapsedRealtime() > deadline)
+                    } else if (pending != null && SystemClock.elapsedRealtime() > deadline) {
+                        if (SecretStore.enrolled(this) && !stopping.get()) {
+                            AppLog.warning(this, "new enrollment verification timed out, keeping saved credentials", null);
+                            pending = null;
+                            restart = true;
+                            break;
+                        }
                         throw new IllegalArgumentException("无法校验网关证书或安装 Token");
+                    }
                     if (restart) break;
                 }
                 NativeClient.destroy(handle);
@@ -360,6 +462,7 @@ public final class FastP2PService extends VpnService {
             failure = error instanceof IllegalArgumentException ? error.getMessage() : "连接或配置保存失败";
             AppLog.warning(this, "client stopped: " + failure, error);
         } finally {
+            workerExiting.set(true);
             configurationBase = null;
             configurationToken = null;
             configurationCa = null;
@@ -367,10 +470,23 @@ public final class FastP2PService extends VpnService {
             if (tun != null) tun.close();
             final String finalStatus = failure == null ? "已停止" : failure;
             final boolean failed = failure != null;
+            final Thread self = Thread.currentThread();
             main.post(() -> {
-                state = 0; status = finalStatus; worker = null; running = false; sdwanStatus = ""; vpnPending = false;
+                if (worker != self) return;
+                worker = null;
+                Intent next = pendingStartIntent;
+                pendingStartIntent = null;
+                boolean wantReconfigure = reconfigure.getAndSet(false);
+                if (next == null && wantReconfigure && !explicitStop && SecretStore.enrolled(this)) {
+                    next = new Intent(this, FastP2PService.class);
+                }
+                if (next != null) {
+                    startWorker(next);
+                    return;
+                }
+                state = 0; status = finalStatus; running = false; sdwanStatus = ""; vpnPending = false;
                 stopForeground(STOP_FOREGROUND_REMOVE);
-                if (failed && canNotify()) getSystemService(NotificationManager.class).notify(2, notification(false));
+                if (failed && canNotify()) getSystemService(NotificationManager.class).notify(3, notification(false));
                 stopSelf();
             });
         }

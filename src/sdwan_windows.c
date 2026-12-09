@@ -28,6 +28,7 @@ typedef struct fp_sdwan_windows {
     GUID guid;
     void (*wakeup)(void *user);
     void *wakeup_user;
+    SRWLOCK wakeup_lock;
     unsigned char route_installed[FP_SDWAN_MAX_ROUTES];
     int address_installed;
     int forwarding_enabled;
@@ -52,8 +53,10 @@ static unsigned __stdcall wintun_wait_worker(void *arg) {
             break;
         if (WaitForMultipleObjects(2, read_handles, FALSE, INFINITE) != WAIT_OBJECT_0)
             break;
+        AcquireSRWLockShared(&win->wakeup_lock);
         void (*cb)(void *) = win->wakeup;
         void *cb_user = win->wakeup_user;
+        ReleaseSRWLockShared(&win->wakeup_lock);
         if (cb)
             cb(cb_user);
     }
@@ -96,10 +99,6 @@ const char *fp_sdwan_check(void) {
     return NULL;
 }
 
-/* Each run extracts wintun.dll into its own %SystemRoot%\Temp\fastp2p-wintun-* directory
- * and nothing removed them, so a machine that starts the client often accumulated
- * hundreds. Only directories with this exact prefix are touched, the delete fails safely
- * for one still in use, and anything younger than a day is left alone. */
 static void remove_stale_directories(const WCHAR *root) {
     WCHAR pattern[MAX_PATH];
     if (swprintf(pattern, MAX_PATH, L"%ls\\Temp\\fastp2p-wintun-*", root) < 0)
@@ -116,7 +115,6 @@ static void remove_stale_directories(const WCHAR *root) {
             continue;
         ULARGE_INTEGER written = {entry.ftLastWriteTime.dwLowDateTime,
                                   entry.ftLastWriteTime.dwHighDateTime};
-        /* FILETIME counts 100 ns ticks: a day is 864000000000 of them. */
         if (now.QuadPart > written.QuadPart &&
             now.QuadPart - written.QuadPart < 864000000000ull)
             continue;
@@ -242,7 +240,6 @@ static DWORD configure_link(fp_sdwan *state) {
         return error;
     row.NlMtu = FP_SDWAN_MTU;
     int want_fwd = 0;
-    /* Forward through the virtual interface when this node exports a subnet. */
     for (unsigned i = 0; i < state->route_count; ++i)
         if (state->routes[i].owner == FP_SDWAN_LOCAL && state->routes[i].network != state->address) {
             row.ForwardingEnabled = TRUE;
@@ -286,8 +283,8 @@ static DWORD win_set_interface_dns(GUID guid, const WCHAR *nameserver) {
         fp_set_iface_dns_fn fn;
         memcpy(&fn, &proc, sizeof(proc));
         fp_win_dns_interface_settings cfg = {0};
-        cfg.Version = 1; /* DNS_INTERFACE_SETTINGS_VERSION1 */
-        cfg.Flags = 1ULL; /* DNS_SETTING_NAMESERVER */
+        cfg.Version = 1;
+        cfg.Flags = 1ULL;
         cfg.NameServer = (PWSTR)(nameserver ? nameserver : L"");
         err = fn(guid, &cfg);
     }
@@ -353,13 +350,19 @@ static DWORD assign_address(fp_sdwan *state) {
     if (error)
         return error;
     MIB_UNICASTIPADDRESS_ROW address = address_row(state);
+    int already_ours = 0;
     for (ULONG i = 0; i < table->NumEntries; ++i) {
         if (table->Table[i].Address.Ipv4.sin_addr.s_addr == address.Address.Ipv4.sin_addr.s_addr) {
-            error = ERROR_OBJECT_ALREADY_EXISTS;
+            if (table->Table[i].InterfaceLuid.Value == state->windows->luid.Value)
+                already_ours = 1;
+            else
+                error = ERROR_OBJECT_ALREADY_EXISTS;
             break;
         }
     }
     FreeMibTable(table);
+    if (already_ours)
+        return NO_ERROR;
     return error ? error : CreateUnicastIpAddressEntry(&address);
 }
 
@@ -378,6 +381,8 @@ static DWORD add_routes(fp_sdwan *state) {
             }
         }
     }
+    memset(state->route_skipped, 0, sizeof(state->route_skipped));
+    memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
     for (unsigned i = 0; !error && i < state->route_count; ++i) {
         const fp_sdwan_route *route = &state->routes[i];
         if (route->owner >= 0) {
@@ -398,6 +403,8 @@ static DWORD add_routes(fp_sdwan *state) {
                 }
             }
             if (!error && skip_local) {
+                if (i < FP_SDWAN_MAX_ROUTES)
+                    state->route_skipped[i] = 1;
                 if ((int)i == dns_lpm)
                     state->dns_skipped_local = 1;
                 snprintf(state->nat_warning, sizeof(state->nat_warning),
@@ -407,6 +414,8 @@ static DWORD add_routes(fp_sdwan *state) {
                          route->bits);
             } else if (!error) {
                 error = CreateIpForwardEntry2(&row);
+                if (error == ERROR_OBJECT_ALREADY_EXISTS)
+                    error = NO_ERROR;
                 if (!error)
                     state->windows->route_installed[i] = 1;
             }
@@ -421,13 +430,6 @@ static const char *failure(fp_sdwan *state, const char *action, DWORD code) {
     snprintf(state->error, sizeof(state->error), "SD-WAN %s (Windows error %lu)", action, (unsigned long)code);
     return state->error;
 }
-
-/* Windows hands packets a TUN writes to the stack as *inbound* traffic on that
- * interface, and the Public profile's default policy drops them - an ICMP echo request
- * addressed to this node's overlay address never reaches the stack, so the hub looks
- * like it silently discards packets while every rule inside the client is correct.
- * Allow inbound traffic on the overlay adapter only: nothing but packets this client
- * wrote into it can arrive there. */
 
 const char *fp_sdwan_start(fp_sdwan *state) {
     state->error[0] = '\0';
@@ -449,13 +451,13 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     fp_sdwan_windows *win = calloc(1, sizeof(*win));
     if (!win)
         return "SD-WAN cannot allocate the Windows adapter state";
+    InitializeSRWLock(&win->wakeup_lock);
     state->windows = win;
     DWORD error = load_driver(win);
     if (error) {
         state->permanent_error = 1;
         return failure(state, "cannot load the bundled Wintun DLL", error);
     }
-    /* Keep Windows' network profile identity stable across service restarts. */
     static const GUID adapter_id = {0x2e865e8a, 0xe84b, 0x4c4b,
                                     {0x8c, 0xe5, 0x2a, 0x0f, 0x78, 0xe9, 0xbf, 0x31}};
     win->adapter = win->create_adapter(L"fastp2p0", L"FastP2P", &adapter_id);
@@ -474,7 +476,6 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     error = configure_link(state);
     if (error)
         return failure(state, "cannot configure the Wintun interface", error);
-    /* Wipe any stale Registry NameServer left by an unclean shutdown before routes come up. */
     (void)win_set_interface_dns(win->guid, L"");
     error = assign_address(state);
     if (error == ERROR_OBJECT_ALREADY_EXISTS) {
@@ -491,6 +492,9 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     }
     if (error)
         return failure(state, "cannot install the Windows routes", error);
+    if (win->forwarding_enabled && !state->nat_warning[0])
+        snprintf(state->nat_warning, sizeof(state->nat_warning),
+                 "SD-WAN LocalRoutes on Windows requires host LAN forwarding or NAT to reach LAN hosts");
     win->wakeup = state->wakeup;
     win->wakeup_user = state->wakeup_user;
     win->read_event = win->get_read_wait_event ? win->get_read_wait_event(win->session) : NULL;
@@ -576,7 +580,6 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
     }
     FreeMibTable(table);
 
-    /* Remove routes that were installed on old_state but are absent in new_state. */
     for (unsigned k = 0; k < old_state->route_count && k < FP_SDWAN_MAX_ROUTES; ++k) {
         if (!win->route_installed[k] || old_state->routes[k].owner < 0)
             continue;
@@ -601,11 +604,12 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
     if (dns_changed && old_state->dns_applied)
         (void)fp_sdwan_set_dns(old_state, 0);
 
-    /* Transfer live Wintun handle ownership to new_state without touching NDIS/session. */
     old_state->windows = NULL;
     new_state->windows = win;
+    AcquireSRWLockExclusive(&win->wakeup_lock);
     win->wakeup = new_state->wakeup;
     win->wakeup_user = new_state->wakeup_user;
+    ReleaseSRWLockExclusive(&win->wakeup_lock);
     if (old_state->ifname[0] && !new_state->ifname[0])
         snprintf(new_state->ifname, sizeof(new_state->ifname), "%s", old_state->ifname);
     new_state->rx_from_peer = old_state->rx_from_peer;
@@ -617,6 +621,8 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
         new_state->dns_skipped_local = old_state->dns_skipped_local;
     }
 
+    memset(new_state->route_skipped, 0, sizeof(new_state->route_skipped));
+    memset(new_state->route_cache_valid, 0, sizeof(new_state->route_cache_valid));
     unsigned char next_installed[FP_SDWAN_MAX_ROUTES] = {0};
     for (unsigned i = 0; i < new_state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
         const fp_sdwan_route *nr = &new_state->routes[i];
@@ -627,6 +633,7 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
             continue;
         }
         if (skip_local[i]) {
+            new_state->route_skipped[i] = 1;
             if ((int)i == dns_lpm)
                 new_state->dns_skipped_local = 1;
             snprintf(new_state->nat_warning, sizeof(new_state->nat_warning),
@@ -638,8 +645,15 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
         }
         MIB_IPFORWARD_ROW2 add_row = route_row(new_state, nr);
         DWORD rc = CreateIpForwardEntry2(&add_row);
-        if (rc == NO_ERROR || rc == ERROR_OBJECT_ALREADY_EXISTS)
+        if (rc == NO_ERROR || rc == ERROR_OBJECT_ALREADY_EXISTS) {
             next_installed[i] = 1;
+        } else {
+            snprintf(new_state->nat_warning, sizeof(new_state->nat_warning),
+                     "SD-WAN failed to add peer route %u.%u.%u.%u/%u (Windows error %lu)",
+                     (unsigned)(nr->network >> 24), (unsigned)((nr->network >> 16) & 255),
+                     (unsigned)((nr->network >> 8) & 255), (unsigned)(nr->network & 255),
+                     nr->bits, (unsigned long)rc);
+        }
     }
     memcpy(win->route_installed, next_installed, sizeof(win->route_installed));
 
@@ -650,6 +664,9 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
             want_fwd = 1;
     if (want_fwd != win->forwarding_enabled)
         (void)configure_link(new_state);
+    if (want_fwd && !new_state->nat_warning[0])
+        snprintf(new_state->nat_warning, sizeof(new_state->nat_warning),
+                 "SD-WAN LocalRoutes on Windows requires host LAN forwarding or NAT to reach LAN hosts");
     return 1;
 }
 
@@ -712,7 +729,7 @@ void fp_sdwan_stop(fp_sdwan *state) {
         CloseHandle(win->stop_event);
         win->stop_event = NULL;
     }
-    win->read_event = NULL; /* Owned by Wintun session; do not CloseHandle. */
+    win->read_event = NULL;
     for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
         if (!win->route_installed[i] || state->routes[i].owner < 0)
             continue;
@@ -741,26 +758,28 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
     fp_sdwan_windows *win = state->windows;
     if (!win || !win->session)
         return -1;
-    DWORD size;
-    BYTE *data = win->receive_packet(win->session, &size);
-    if (!data) {
-        DWORD err = GetLastError();
-        if (err == ERROR_NO_MORE_ITEMS) {
-            if (win->armed_event)
-                SetEvent(win->armed_event);
-            errno = EAGAIN;
-        } else {
-            errno = EIO;
+    for (;;) {
+        DWORD size = 0;
+        BYTE *data = win->receive_packet(win->session, &size);
+        if (!data) {
+            DWORD err = GetLastError();
+            if (err == ERROR_NO_MORE_ITEMS) {
+                if (win->armed_event)
+                    SetEvent(win->armed_event);
+                errno = EAGAIN;
+            } else {
+                errno = EIO;
+            }
+            return -1;
         }
-        return -1;
+        if (size >= 20 && size <= FP_SDWAN_MTU) {
+            memcpy(packet, data, size);
+            win->release_packet(win->session, data);
+            return (int)size;
+        }
+        ++state->drop_parse;
+        win->release_packet(win->session, data);
     }
-    int length = 1; /* Let the caller skip an oversized packet and drain the next one. */
-    if (size >= 20 && size <= FP_SDWAN_MTU) {
-        memcpy(packet, data, size);
-        length = (int)size;
-    }
-    win->release_packet(win->session, data);
-    return length;
 }
 
 void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {

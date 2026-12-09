@@ -21,14 +21,11 @@ void op_buffer_consume(op_buffer *b, size_t len);
 void op_buffer_clear(op_buffer *b);
 size_t op_buffer_size(const op_buffer *b);
 int op_frame_add(op_buffer *b, uint16_t main, uint16_t sub, const void *data, size_t len);
-/* 1: complete frame, 0: incomplete, -1: invalid. Caller frees *body. */
 int op_frame_take(op_buffer *b, uint16_t *main, uint16_t *sub, uint8_t **body, size_t *len);
 json_object *op_json(const void *data, size_t len);
 json_object *op_get(json_object *obj, const char *name);
 const char *op_string(json_object *obj, const char *name);
 uint64_t op_integer(json_object *obj, const char *name);
-/* A console switch is a JSON boolean, and json-c reports a boolean as 0 through
- * the integer accessor, so a switch the operator turned on read as off. */
 int op_flag(json_object *obj, const char *name);
 void op_js(json_object *obj, const char *name, const char *value);
 void op_ju(json_object *obj, const char *name, uint64_t value);

@@ -69,11 +69,25 @@ static int buffer_reserve(op_buffer *b, size_t len, size_t limit) {
     return 0;
 }
 int op_buffer_add(op_buffer *b, const void *data, size_t len, size_t limit) {
-    if ((len && !data) || buffer_reserve(b, len, limit))
+    if (len && !data)
         return -1;
+    uint8_t *alias = NULL;
+    if (len && b->data && (uintptr_t)data >= (uintptr_t)b->data &&
+        (uintptr_t)data - (uintptr_t)b->data < b->capacity) {
+        size_t offset = (size_t)((uintptr_t)data - (uintptr_t)b->data);
+        if (len > b->capacity - offset || !(alias = malloc(len)))
+            return -1;
+        memcpy(alias, data, len);
+        data = alias;
+    }
+    if (buffer_reserve(b, len, limit)) {
+        free(alias);
+        return -1;
+    }
     if (len)
         memcpy(b->data + b->len, data, len);
     b->len += len;
+    free(alias);
     return 0;
 }
 void op_buffer_consume(op_buffer *b, size_t len) {
@@ -91,9 +105,6 @@ int op_frame_add(op_buffer *b, uint16_t main, uint16_t sub, const void *data, si
         return -1;
     if (len && !data)
         return -1;
-    /* Normal callers encode straight into the queue. Preserve the old ability
-     * to frame bytes from this same allocation, even if reserve compacts or
-     * reallocates it. Only that uncommon aliasing case needs a temporary copy. */
     uint8_t *alias = NULL;
     if (len && b->data && (uintptr_t)data >= (uintptr_t)b->data &&
         (uintptr_t)data - (uintptr_t)b->data < b->capacity) {
@@ -162,16 +173,103 @@ static int has_high_byte(const unsigned char *data, size_t len) {
             return 1;
     return 0;
 }
+static void emit_u16_escape(char *out, size_t *pos, uint32_t unit) {
+    static const char hex[] = "0123456789abcdef";
+    out[(*pos)++] = '\\';
+    out[(*pos)++] = 'u';
+    out[(*pos)++] = hex[(unit >> 12) & 0x0Fu];
+    out[(*pos)++] = hex[(unit >> 8) & 0x0Fu];
+    out[(*pos)++] = hex[(unit >> 4) & 0x0Fu];
+    out[(*pos)++] = hex[unit & 0x0Fu];
+}
+static char *escape_utf8_json_strings(const unsigned char *bytes, size_t len, size_t *out_len) {
+    if (len > (SIZE_MAX - 1) / 3)
+        return NULL;
+    char *out = malloc(len * 3 + 1);
+    if (!out)
+        return NULL;
+    size_t i = 0, j = 0;
+    int in_string = 0, escaped = 0;
+    while (i < len) {
+        unsigned char c = bytes[i];
+        if (!in_string) {
+            if (c >= 0x80u) {
+                free(out);
+                return NULL;
+            }
+            if (c == '"')
+                in_string = 1;
+            out[j++] = (char)c;
+            ++i;
+            continue;
+        }
+        if (escaped) {
+            if (c >= 0x80u) {
+                free(out);
+                return NULL;
+            }
+            out[j++] = (char)c;
+            escaped = 0;
+            ++i;
+            continue;
+        }
+        if (c == '\\') {
+            out[j++] = '\\';
+            escaped = 1;
+            ++i;
+            continue;
+        }
+        if (c == '"') {
+            out[j++] = '"';
+            in_string = 0;
+            ++i;
+            continue;
+        }
+        if (c < 0x80u) {
+            out[j++] = (char)c;
+            ++i;
+            continue;
+        }
+        uint32_t cp = 0;
+        if ((c & 0xE0u) == 0xC0u && i + 1 < len) {
+            cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(bytes[i + 1] & 0x3Fu);
+            i += 2;
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < len) {
+            cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(bytes[i + 1] & 0x3Fu) << 6) |
+                 (uint32_t)(bytes[i + 2] & 0x3Fu);
+            i += 3;
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < len) {
+            cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(bytes[i + 1] & 0x3Fu) << 12) |
+                 ((uint32_t)(bytes[i + 2] & 0x3Fu) << 6) | (uint32_t)(bytes[i + 3] & 0x3Fu);
+            i += 4;
+        } else {
+            free(out);
+            return NULL;
+        }
+        if (cp <= 0xFFFFu) {
+            emit_u16_escape(out, &j, cp);
+        } else {
+            uint32_t u = cp - 0x10000u;
+            emit_u16_escape(out, &j, 0xD800u | (u >> 10));
+            emit_u16_escape(out, &j, 0xDC00u | (u & 0x3FFu));
+        }
+    }
+    out[j] = 0;
+    *out_len = j;
+    return out;
+}
 json_object *op_json(const void *data, size_t len) {
     if (!data || len > OP_FRAME_LIMIT || len > INT_MAX || !fp_utf8_valid(data,len))
         return NULL;
     json_object *o = parse_exact(data, len, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
     if (!o && has_high_byte(data, len)) {
-        /* json-c 0.18 (and distro builds of it) compare a signed char in strict
-         * string parsing, so raw non-ASCII text is rejected as a control
-         * sequence. The bytes were validated as UTF-8 above, so retry without
-         * the strict checks instead of refusing a legitimate configuration. */
-        o = parse_exact(data, len, JSON_TOKENER_VALIDATE_UTF8);
+        size_t escaped_len = 0;
+        char *escaped = escape_utf8_json_strings(data, len, &escaped_len);
+        if (escaped) {
+            if (escaped_len <= INT_MAX)
+                o = parse_exact(escaped, escaped_len, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
+            free(escaped);
+        }
     }
     return o;
 }

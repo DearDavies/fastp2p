@@ -5,33 +5,35 @@ import android.net.LocalSocketAddress;
 import android.os.ParcelFileDescriptor;
 import java.io.File;
 import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
-/** Invoked only via the user's su grant. The Android service keeps its own UID. */
 public final class RootTunBridge {
     private static final String TUN = "fastp2p0";
-    // After secure VPN policy, before Android's implicit network lookup.
+    private static final String TABLE = "42183";
     private static final String PRIORITY = "18500";
-    // Above Android netd's RULE_PRIORITY_EXPLICIT_NETWORK (13000) solely for the DNATed DNS IP.
     private static final String DNS_RULE_PRIORITY = "10500";
     private static final String DNS_CHAIN = "FASTP2P_SDWAN_DNS";
+    private static final String FWD_CHAIN = "FASTP2P_SDWAN_FWD";
+    private static final String NAT_CHAIN = "FASTP2P_SDWAN_NAT";
     private RootTunBridge() {}
     private static native int openTun();
 
     public static void main(String[] args) throws Exception {
-        if (android.os.Process.myUid() != 0 || args.length < 6 || args.length > 134 ||
-            !args[1].matches("arm64-v8a|x86_64") || !args[2].matches("fastp2p-[a-f0-9-]{36}"))
+        if (android.os.Process.myUid() != 0 || args.length < 7 || args.length > 135 ||
+            !args[1].matches("arm64-v8a|x86_64") || !args[2].matches("fastp2p-[a-f0-9-]{36}") ||
+            (!"0".equals(args[6]) && !"1".equals(args[6])))
             throw new IllegalArgumentException();
         int uid = Integer.parseInt(args[3]);
         if (uid < 10000) throw new IllegalArgumentException();
         String address = SdwanTun.ipv4(args[4]);
         String dns = "-".equals(args[5]) ? null : SdwanTun.ipv4(args[5]);
-        String table = Integer.toString(40000 + Math.floorMod(args[2].hashCode(), 20000));
-        String[] routes = Arrays.copyOfRange(args, 6, args.length);
+        boolean exportingSubnet = "1".equals(args[6]);
+        String[] routes = Arrays.copyOfRange(args, 7, args.length);
         boolean dnsInTun = false;
         long dnsIp = dns == null ? 0L : SdwanTun.ipv4Bits(dns);
         for (int i = 0; i < routes.length; ++i) {
@@ -45,34 +47,45 @@ public final class RootTunBridge {
             if (app.getPeerCredentials().getUid() != uid) throw new SecurityException();
             int fd = openTun();
             if (fd < 0) throw new IOException("cannot create the root TUN");
-            try (ParcelFileDescriptor tun = ParcelFileDescriptor.adoptFd(fd)) {
-                boolean ruleInstalled = false;
+            ParcelFileDescriptor tun = ParcelFileDescriptor.adoptFd(fd);
+            try {
                 boolean dnsActive = false;
-                try {
-                    disableDns(dns, table);
-                    checkIp("link", "set", "dev", TUN, "mtu", "1280", "up");
-                    checkIp("-4", "addr", "add", address + "/32", "dev", TUN);
-                    for (String route : routes)
-                        checkIp("-4", "route", "add", route, "dev", TUN, "src", address, "table", table);
-                    checkIp("-4", "rule", "add", "priority", PRIORITY, "lookup", table);
-                    ruleInstalled = true;
-                    app.setFileDescriptorsForSend(new FileDescriptor[]{tun.getFileDescriptor()});
-                    app.getOutputStream().write(1);
-                    // The socket closes on a normal stop or when the app process dies.
-                    int cmd;
-                    while ((cmd = app.getInputStream().read()) != -1) {
-                        if (cmd == 2 && dns != null && !dnsActive) {
-                            dnsActive = enableDns(dns, uid, table, dnsInTun);
-                        } else if (cmd == 3 && dnsActive) {
-                            disableDns(dns, table);
+                disableDns(dns, TABLE);
+                disableForwardingAndNat();
+                for (int i = 0; i < 4 && runIp("-4", "rule", "del", "priority", PRIORITY, "lookup", TABLE); ++i) {}
+                runIp("-4", "route", "flush", "table", TABLE);
+                checkIp("link", "set", "dev", TUN, "mtu", "1280", "up");
+                checkIp("-4", "addr", "add", address + "/32", "dev", TUN);
+                for (String route : routes)
+                    checkIp("-4", "route", "add", route, "dev", TUN, "src", address, "table", TABLE);
+                checkIp("-4", "rule", "add", "priority", PRIORITY, "lookup", TABLE);
+                if (exportingSubnet)
+                    enableForwardingAndNat(routes);
+                app.setFileDescriptorsForSend(new FileDescriptor[]{tun.getFileDescriptor()});
+                app.getOutputStream().write(1);
+                app.getOutputStream().flush();
+                int cmd;
+                while ((cmd = app.getInputStream().read()) != -1) {
+                    if (cmd == 2) {
+                        if (dns != null && !dnsActive)
+                            dnsActive = enableDns(dns, uid, TABLE, dnsInTun);
+                        app.getOutputStream().write(dnsActive ? 1 : 0);
+                        app.getOutputStream().flush();
+                    } else if (cmd == 3) {
+                        if (dnsActive) {
+                            disableDns(dns, TABLE);
                             dnsActive = false;
                         }
+                        app.getOutputStream().write(1);
+                        app.getOutputStream().flush();
                     }
-                } finally {
-                    disableDns(dns, table);
-                    if (ruleInstalled)
-                        runIp("-4", "rule", "del", "priority", PRIORITY, "lookup", table);
                 }
+            } finally {
+                try { tun.close(); } catch (IOException ignored) { }
+                try { disableDns(dns, TABLE); } catch (IOException | InterruptedException ignored) { }
+                try { disableForwardingAndNat(); } catch (IOException | InterruptedException ignored) { }
+                try { runIp("-4", "rule", "del", "priority", PRIORITY, "lookup", TABLE); } catch (IOException | InterruptedException ignored) { }
+                try { runIp("-4", "route", "flush", "table", TABLE); } catch (IOException | InterruptedException ignored) { }
             }
         }
     }
@@ -109,6 +122,47 @@ public final class RootTunBridge {
         runIptables("-w", "2", "-t", "nat", "-X", DNS_CHAIN);
         if (dns != null)
             runIp("-4", "rule", "del", "priority", DNS_RULE_PRIORITY, "to", dns + "/32", "lookup", table);
+        runIp("-4", "rule", "del", "priority", DNS_RULE_PRIORITY, "lookup", table);
+    }
+
+    private static void enableForwardingAndNat(String[] routes) throws IOException, InterruptedException {
+        try (FileOutputStream out = new FileOutputStream("/proc/sys/net/ipv4/ip_forward")) {
+            out.write('1');
+            out.write('\n');
+        } catch (IOException ignored) { }
+        runIptables("-w", "2", "-N", FWD_CHAIN);
+        boolean fwdOk = runIptables("-w", "2", "-F", FWD_CHAIN)
+                && runIptables("-w", "2", "-A", FWD_CHAIN, "-i", TUN, "-j", "ACCEPT")
+                && runIptables("-w", "2", "-A", FWD_CHAIN, "-o", TUN, "-j", "ACCEPT")
+                && (runIptables("-w", "2", "-C", "FORWARD", "-j", FWD_CHAIN)
+                    || runIptables("-w", "2", "-I", "FORWARD", "1", "-j", FWD_CHAIN));
+        if (!fwdOk) {
+            disableForwardingAndNat();
+            return;
+        }
+        runIptables("-w", "2", "-t", "nat", "-N", NAT_CHAIN);
+        boolean natOk = runIptables("-w", "2", "-t", "nat", "-F", NAT_CHAIN);
+        for (int i = 0; natOk && i < routes.length; ++i) {
+            natOk = runIptables("-w", "2", "-t", "nat", "-A", NAT_CHAIN,
+                    "-s", routes[i], "!", "-o", TUN, "-j", "MASQUERADE");
+        }
+        if (natOk && !runIptables("-w", "2", "-t", "nat", "-C", "POSTROUTING", "-j", NAT_CHAIN))
+            natOk = runIptables("-w", "2", "-t", "nat", "-I", "POSTROUTING", "1", "-j", NAT_CHAIN);
+        if (!natOk)
+            disableNat();
+    }
+
+    private static void disableNat() throws IOException, InterruptedException {
+        runIptables("-w", "2", "-t", "nat", "-D", "POSTROUTING", "-j", NAT_CHAIN);
+        runIptables("-w", "2", "-t", "nat", "-F", NAT_CHAIN);
+        runIptables("-w", "2", "-t", "nat", "-X", NAT_CHAIN);
+    }
+
+    private static void disableForwardingAndNat() throws IOException, InterruptedException {
+        disableNat();
+        runIptables("-w", "2", "-D", "FORWARD", "-j", FWD_CHAIN);
+        runIptables("-w", "2", "-F", FWD_CHAIN);
+        runIptables("-w", "2", "-X", FWD_CHAIN);
     }
 
     private static void checkIp(String... args) throws IOException, InterruptedException {
@@ -130,7 +184,7 @@ public final class RootTunBridge {
         Process process = new ProcessBuilder(command).redirectErrorStream(true)
                 .redirectOutput(new File("/dev/null")).start();
         try {
-            return process.waitFor(2, TimeUnit.SECONDS) && process.exitValue() == 0;
+            return process.waitFor(5, TimeUnit.SECONDS) && process.exitValue() == 0;
         } finally {
             if (process.isAlive()) process.destroyForcibly();
         }

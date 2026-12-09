@@ -1,10 +1,3 @@
-/* A small terminal + message-box experience for the double-clicked installer.
- *
- * Explorer starts the GUI subsystem exe with no console, so the elevated copy
- * allocates one, prints its progress in UTF-8, and finishes with a native result
- * dialog. Pressing OK returns from the dialog and the process exits, which closes
- * the console automatically: no "press any key" prompt is needed.
- */
 #include "install.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -29,10 +22,6 @@ void fastp2p_console_prepare(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--")) break;
         if (!strcmp(argv[i], "--background") || !strcmp(argv[i], "-background") || !strcmp(argv[i], "-b")) {
-            /* Started by the logon Run key. Windows allocates a console for a console
-             * binary and this mode never needs one, so drop it - otherwise a black
-             * window stays on screen for as long as the client runs. A start made with
-             * CREATE_NO_WINDOW (the installer) has no console, so this is a no-op. */
             if (FreeConsole()) {
                 (void)freopen("NUL", "r", stdin);
                 (void)freopen("NUL", "w", stdout);
@@ -41,8 +30,6 @@ void fastp2p_console_prepare(int argc, char **argv) {
             return;
         }
     }
-    /* Capture CRT state before attaching: AttachConsole may replace Win32
-     * standard handles. Preserve inherited pipes/files used by CLI automation. */
     int input_missing = stream_missing(stdin);
     int output_missing = stream_missing(stdout);
     int error_missing = stream_missing(stderr);
@@ -60,7 +47,6 @@ static WCHAR *utf8_to_wide(const char *text, WCHAR *buffer, size_t count) {
 }
 
 void fastp2p_installer_ui_begin(void) {
-    /* Reuse a console when launched from a shell; otherwise create one. */
     if (!GetConsoleWindow()) {
         if (AllocConsole())
             console_owned = 1;
@@ -68,7 +54,6 @@ void fastp2p_installer_ui_begin(void) {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     SetConsoleTitleW(L"fastp2p installer");
-    /* freopen keeps the standard handles working for mingw and MSVC alike. */
     if (freopen("CONOUT$", "w", stdout))
         setvbuf(stdout, NULL, _IONBF, 0);
     if (freopen("CONOUT$", "w", stderr))

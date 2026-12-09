@@ -3,6 +3,7 @@
 #include "bootstrap.h"
 #include <jni.h>
 #include <inttypes.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +22,6 @@ typedef struct {
 
 enum { STEP_RESTART_REQUESTED = 1 };
 
-/* Defined below; create() binds before the client can ever be started. */
 static int bind_config(JNIEnv *env, binding *b);
 
 static void request_restart(void *user) {
@@ -61,6 +61,60 @@ static int receive_config(const char *fields, uint64_t revision, void *user) {
     return result;
 }
 
+static jstring utf8_to_jstring(JNIEnv *env, const char *s) {
+    if (!s)
+        s = "";
+    size_t len = strlen(s);
+    if (len > (size_t)INT32_MAX / 2)
+        return NULL;
+    jchar *buf = malloc((len + 1) * sizeof(*buf));
+    if (!buf)
+        return NULL;
+    const unsigned char *p = (const unsigned char *)s;
+    const unsigned char *end = p + len;
+    jsize out = 0;
+    while (p < end) {
+        uint32_t cp = 0xFFFD;
+        unsigned char c0 = *p++;
+        if (c0 < 0x80) {
+            cp = c0;
+        } else if ((c0 & 0xE0) == 0xC0 && p < end && (p[0] & 0xC0) == 0x80) {
+            uint32_t v = ((uint32_t)(c0 & 0x1F) << 6) | (uint32_t)(p[0] & 0x3F);
+            if (v >= 0x80) {
+                cp = v;
+                ++p;
+            }
+        } else if ((c0 & 0xF0) == 0xE0 && end - p >= 2 &&
+                   (p[0] & 0xC0) == 0x80 && (p[1] & 0xC0) == 0x80) {
+            uint32_t v = ((uint32_t)(c0 & 0x0F) << 12) |
+                         ((uint32_t)(p[0] & 0x3F) << 6) | (uint32_t)(p[1] & 0x3F);
+            if (v >= 0x800 && (v < 0xD800 || v > 0xDFFF)) {
+                cp = v;
+                p += 2;
+            }
+        } else if ((c0 & 0xF8) == 0xF0 && end - p >= 3 &&
+                   (p[0] & 0xC0) == 0x80 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            uint32_t v = ((uint32_t)(c0 & 0x07) << 18) |
+                         ((uint32_t)(p[0] & 0x3F) << 12) |
+                         ((uint32_t)(p[1] & 0x3F) << 6) | (uint32_t)(p[2] & 0x3F);
+            if (v >= 0x10000 && v <= 0x10FFFF) {
+                cp = v;
+                p += 3;
+            }
+        }
+        if (cp <= 0xFFFF) {
+            buf[out++] = (jchar)cp;
+        } else {
+            cp -= 0x10000;
+            buf[out++] = (jchar)(0xD800 + (cp >> 10));
+            buf[out++] = (jchar)(0xDC00 + (cp & 0x3FF));
+        }
+    }
+    jstring result = (*env)->NewString(env, buf, out);
+    free(buf);
+    return result;
+}
+
 static void notify(fastp2p_client *client, const fastp2p_event *event, void *user) {
     (void)client;
     binding *b = user;
@@ -69,13 +123,22 @@ static void notify(fastp2p_client *client, const fastp2p_event *event, void *use
         b->callback_failed = 1;
         return;
     }
+    if ((*env)->ExceptionCheck(env)) {
+        b->callback_failed = 1;
+        return;
+    }
     char id[32];
     snprintf(id, sizeof(id), "%" PRIu64, event->id);
-    jstring jid = (*env)->NewStringUTF(env, id);
-    jstring message = (*env)->NewStringUTF(env, event->message ? event->message : "");
-    if (jid && message)
+    jstring jid = utf8_to_jstring(env, id);
+    jstring message = jid && !(*env)->ExceptionCheck(env)
+                          ? utf8_to_jstring(env, event->message ? event->message : "")
+                          : NULL;
+    if (jid && message && !(*env)->ExceptionCheck(env)) {
         (*env)->CallVoidMethod(env, b->listener, b->callback, (jint)event->type, (jint)event->state,
                                (jint)event->code, jid, message);
+    } else {
+        b->callback_failed = 1;
+    }
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         b->callback_failed = 1;
@@ -110,17 +173,34 @@ JNIEXPORT jlong JNICALL Java_top_fastp2p_cclient_NativeClient_create(JNIEnv *env
         free(b);
         return 0;
     }
-    (*env)->GetJavaVM(env, &b->vm);
+    if ((*env)->GetJavaVM(env, &b->vm) != JNI_OK) {
+        free(text);
+        free(b);
+        return 0;
+    }
     b->listener = (*env)->NewGlobalRef(env, listener);
-    jclass cls = (*env)->GetObjectClass(env, listener);
-    b->callback = (*env)->GetMethodID(env, cls, "onNativeEvent",
-                                      "(IIILjava/lang/String;Ljava/lang/String;)V");
-    (*env)->DeleteLocalRef(env, cls);
+    jclass cls = b->listener ? (*env)->GetObjectClass(env, listener) : NULL;
+    if (cls) {
+        b->callback = (*env)->GetMethodID(env, cls, "onNativeEvent",
+                                          "(IIILjava/lang/String;Ljava/lang/String;)V");
+        (*env)->DeleteLocalRef(env, cls);
+    }
+    if (!b->listener || !b->callback || (*env)->ExceptionCheck(env)) {
+        if ((*env)->ExceptionCheck(env))
+            (*env)->ExceptionClear(env);
+        if (b->listener)
+            (*env)->DeleteGlobalRef(env, b->listener);
+        free(text);
+        free(b);
+        return 0;
+    }
     const char *secret = (*env)->GetStringUTFChars(env, token, NULL);
-    const char *certificate = ca ? (*env)->GetStringUTFChars(env, ca, NULL) : NULL;
+    const char *certificate = ca && secret ? (*env)->GetStringUTFChars(env, ca, NULL) : NULL;
     int result = FASTP2P_EINVAL;
-    if (b->listener && b->callback && secret && (!ca || certificate))
+    if (secret && (!ca || certificate) && !(*env)->ExceptionCheck(env))
         result = fastp2p_client_create_json(text, secret, certificate, notify, b, &b->client);
+    if ((*env)->ExceptionCheck(env))
+        (*env)->ExceptionClear(env);
     if (secret)
         (*env)->ReleaseStringUTFChars(env, token, secret);
     if (certificate)
@@ -133,8 +213,6 @@ JNIEXPORT jlong JNICALL Java_top_fastp2p_cclient_NativeClient_create(JNIEnv *env
         return 0;
     }
     fastp2p_client_set_restart_handler(b->client, request_restart, b);
-    /* Earliest point that has both the client and the listener: from here on the session
-     * advertises configuration support no matter which Java path created it. */
     (void)bind_config(env, b);
     return (jlong)(intptr_t)b;
 }
@@ -145,8 +223,6 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_start(JNIEnv *env, 
     binding *b = (binding *)(intptr_t)handle;
     if (!b)
         return FASTP2P_EINVAL;
-    /* Last chance before the login frame is built: a Java path that skipped create-time binding
-     * (or a listener whose method appeared late) still ends up advertising support. */
     (void)bind_config(env, b);
     return fastp2p_client_start(b->client);
 }
@@ -175,11 +251,6 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_sdwanDnsReady(
     return b ? fastp2p_client_sdwan_dns_ready(b->client) : 0;
 }
 
-/* Bind the configuration channel. It has to happen before start(): the login frame advertises
- * configPush from the presence of a handler, and the gateway only pushes to clients that
- * advertised it - so registering after start (or not at all) leaves the node on the witness
- * list it was built with while the console shows the pushed one. Idempotent on purpose: create,
- * the explicit enableConfigPush call and start all run it. */
 static int bind_config(JNIEnv *env, binding *b) {
     if (!b || !b->client)
         return FASTP2P_EINVAL;
@@ -187,19 +258,18 @@ static int bind_config(JNIEnv *env, binding *b) {
         jclass listener = (*env)->GetObjectClass(env, b->listener);
         if (listener) {
             b->config_callback = (*env)->GetMethodID(env, listener, "onGatewayConfig", "(J[BJ)I");
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+                b->config_callback = NULL;
+            }
             (*env)->DeleteLocalRef(env, listener);
         }
     }
     if (b->config_callback &&
         fastp2p_client_set_config_handler(b->client, receive_config, b) == FASTP2P_OK) {
-        /* The Java layer applies and persists through SecretStore, so there is no C-side profile
-         * to hand over; the label says where the document really lives, and the binding line in
-         * the log is the one a support session looks for. */
         (void)fastp2p_client_set_config_path(b->client, "secretstore");
         return FASTP2P_OK;
     }
-    /* This listener cannot take a configuration (an embedder without onGatewayConfig): the
-     * library's built-in applier takes the hot knobs in memory instead of nothing at all. */
     b->config_callback = NULL;
     return fastp2p_client_set_config_path(b->client, NULL);
 }
@@ -267,9 +337,9 @@ JNIEXPORT void JNICALL Java_top_fastp2p_cclient_NativeClient_destroy(JNIEnv *env
 JNIEXPORT jstring JNICALL Java_top_fastp2p_cclient_NativeClient_version(JNIEnv *env,
                                                                            jclass cls) {
     (void)cls;
-    return (*env)->NewStringUTF(env, fastp2p_version());
+    return utf8_to_jstring(env, fastp2p_version());
 }
 JNIEXPORT jstring JNICALL Java_top_fastp2p_cclient_NativeClient_bootstrap(JNIEnv *env, jclass cls) {
     (void)cls;
-    return (*env)->NewStringUTF(env, fastp2p_default_gateway());
+    return utf8_to_jstring(env, fastp2p_default_gateway());
 }

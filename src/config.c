@@ -11,7 +11,6 @@
 #include <string.h>
 
 #ifdef FASTP2P_BUILTIN_TRUST
-/* Older official installs may still store the bundled root as a PEM file. */
 static int matches_builtin_ca(const char *path, const char *pem) {
     FILE *file = pem ? fopen(path, "rb") : NULL;
     if (!file)
@@ -148,14 +147,19 @@ static int create_json(const char *text, const char *token_text, const char *ca,
     const char *ca_file = ca ? ca : op_string(root, "CACertFile");
     const char *ca_pem = NULL;
     json_object *builtin = NULL;
-    if ((!ca || !*ca) && json_object_object_get_ex(root, "CACertBuiltin", &builtin)) {
+    if ((!ca || !*ca) && json_object_object_get_ex(root, "CACertBuiltin", &builtin) && builtin) {
 #ifdef FASTP2P_BUILTIN_TRUST
         if (!*ca_file && json_object_is_type(builtin, json_type_string) &&
             json_object_get_string_len(builtin) == 64 &&
             !strcmp(json_object_get_string(builtin), fastp2p_builtin_ca_hash()))
             ca_pem = fastp2p_builtin_ca(host, port ? (unsigned)port : 27183);
 #endif
-        if (!ca_pem) {
+        if (!*ca_file && !ca_pem) {
+            json_object_put(root);
+            return FASTP2P_EINVAL;
+        }
+        if (*ca_file && !json_object_is_type(builtin, json_type_string) &&
+            !json_object_is_type(builtin, json_type_boolean)) {
             json_object_put(root);
             return FASTP2P_EINVAL;
         }
@@ -163,7 +167,7 @@ static int create_json(const char *text, const char *token_text, const char *ca,
     json_object *automatic = op_get(network, "AutoNode");
     json_object *port_mapping = NULL;
     if (network && json_object_object_get_ex(network, "AutoPortMapping", &port_mapping) &&
-        !json_object_is_type(port_mapping, json_type_boolean)) {
+        port_mapping && !json_object_is_type(port_mapping, json_type_boolean)) {
         json_object_put(root);
         return FASTP2P_EINVAL;
     }
@@ -201,8 +205,6 @@ static int create_json(const char *text, const char *token_text, const char *ca,
     if (!rv) rv = fp_client_stun_config(*out, op_get(network, "UDPSTUNServers"));
     if (!rv) rv = fp_client_tcp_level_config(*out, op_get(network, "TCPNatProbe"));
     if (!rv && validate) fp_client_validation_mode(*out);
-    /* Android cannot replace its own package, so the embedding app names a
-     * writable directory here for staging a downloaded upgrade. */
 #ifdef __ANDROID__
     const char *update_dir = op_string(root, "UpdateDir");
     if (*update_dir && !validate) fp_update_set_dir(update_dir);
@@ -219,17 +221,15 @@ static int create_json(const char *text, const char *token_text, const char *ca,
         const char *strings[]={"AppName","BindIP","PeerNode","DstHost","Protocol","UnderlayProtocol","RelayNode"};
         for(unsigned k=0;k<sizeof(strings)/sizeof(strings[0]);++k) {
             json_object *value=NULL;
-            if(json_object_object_get_ex(a,strings[k],&value)&&
+            if(json_object_object_get_ex(a,strings[k],&value)&&value&&
                (!json_object_is_type(value,json_type_string)||(size_t)json_object_get_string_len(value)!=strlen(json_object_get_string(value)))) {
                 rv=FASTP2P_EINVAL;break;
             }
         }
         if(rv)break;
         json_object *enabled = op_get(a, "Enabled");
-        if(json_object_object_get_ex(a,"Enabled",&enabled)&&
+        if(json_object_object_get_ex(a,"Enabled",&enabled)&&enabled&&
            !json_object_is_type(enabled,json_type_boolean)&&!json_object_is_type(enabled,json_type_int)) {rv=FASTP2P_EINVAL;break;}
-        /* JSON true is the natural spelling, and op_integer reads it as 0, which
-         * would silently disable the rule. */
         if (enabled && !(json_object_is_type(enabled, json_type_boolean)
                              ? json_object_get_boolean(enabled)
                              : json_object_get_int64(enabled) != 0))
@@ -269,7 +269,7 @@ static int create_json(const char *text, const char *token_text, const char *ca,
             break;
         }
         const char *string_fields[] = {"Name",     "PeerNode", "BindIP",     "UnderlayProtocol",
-                                       "Username", "Password", "PasswordEnv"};
+                                       "Username", "Password", "PasswordEnv", "RelayNode"};
         for (size_t q = 0; q < sizeof(string_fields) / sizeof(string_fields[0]); ++q) {
             json_object *v = op_get(p, string_fields[q]);
             if (v && (!json_object_is_type(v, json_type_string) ||
@@ -311,19 +311,20 @@ static int create_json(const char *text, const char *token_text, const char *ca,
                              .username = op_string(p, "Username"),
                              .password = password,
                              .relay_node = op_string(p,"RelayNode"),
-                             /* A console switch arrives as a JSON boolean and the integer
-                              * accessor reads that as 0, so a rule saved as "no relay" came
-                              * back as "auto" on every reload and the client kept asking for
-                              * a relay the operator had already refused. */
                              .no_relay = (op_flag(p,"NoRelay") || op_flag(p,"noRelay")) ? 1 : 0};
         uint64_t rule_id = 0;
         rv = fastp2p_client_add_socks5(*out, &proxy, &rule_id);
         if (!rv && prefer_v4)
             fp_client_set_rule_prefer_ipv4(*out, rule_id, 1);
     }
-    json_object *sdwan;
-    if (!rv && json_object_object_get_ex(root, "sdwan", &sdwan) && sdwan)
-        rv = fp_client_sdwan_config(*out, sdwan);
+    json_object *sdwan = NULL;
+    if (!rv && json_object_object_get_ex(root, "sdwan", &sdwan) && sdwan &&
+        !json_object_is_type(sdwan, json_type_null)) {
+        if (!json_object_is_type(sdwan, json_type_object))
+            rv = FASTP2P_EINVAL;
+        else
+            rv = fp_client_sdwan_config(*out, sdwan);
+    }
     if (!rv)
         fp_client_mark_profile_rules(*out);
     json_object_put(root);

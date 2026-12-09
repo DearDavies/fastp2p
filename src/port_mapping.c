@@ -58,7 +58,7 @@ typedef struct {
     size_t response_len;
     uint64_t cleanup_deadline;
     char local[OP_ADDR_TEXT], description[40];
-    uint32_t local_ipv4; /* network byte order */
+    uint32_t local_ipv4;
     unsigned char pcp_nonce[12];
     lease ports[MAP_COUNT];
 } mapper;
@@ -123,8 +123,6 @@ static size_t router_response(char *data, size_t size, size_t count, void *arg) 
     return bytes;
 }
 
-/* Keep the entire HTTP transaction within the deadline even if the router
- * sends a partial response. Only the validated, local gateway can be dialed. */
 static long router_http(mapper *m, const char *url, const char *body, const char *action) {
     long timeout = request_timeout(m, HTTP_TIMEOUT_MS);
     if (!timeout)
@@ -246,8 +244,6 @@ static void discover_igd(mapper *m, const op_addr *local) {
 }
 
 static int pmp_reply(mapper *m, natpmpresp_t *reply, int deleting) {
-    /* The request is already on the wire. Give its reply a bounded chance to
-     * arrive so a lease acquired just as stop was requested can be deleted. */
     uint64_t deadline = op_monotonic_ns() + (deleting ? 333 : 1000) * NS_PER_MS;
     if (m->cleanup_deadline && m->cleanup_deadline < deadline)
         deadline = m->cleanup_deadline;
@@ -281,23 +277,19 @@ static int pmp_mapping(mapper *m, int index, uint16_t port, uint32_t duration, l
     return (int)(lifetime > LEASE_SECONDS ? LEASE_SECONDS : lifetime);
 }
 
-/* RFC 6887 PCP v2 MAP (opcode=1) fallback for carrier / home CPEs that replaced
- * legacy NAT-PMP v0 with PCP v2 (including DS-Lite / NAT444 CPEs). */
 static int pcp_mapping(mapper *m, int index, uint16_t suggested_ext, uint32_t duration,
                        lease *value, uint32_t *wan_out) {
     if (!m || m->pmp.s < 0 || !m->pmp.gateway || !request_timeout(m, 1000))
         return -1;
     uint8_t req[60];
     memset(req, 0, sizeof(req));
-    req[0] = 2; /* PCP version 2 */
-    req[1] = 1; /* R=0, Opcode=1 (MAP) */
+    req[0] = 2;
+    req[1] = 1;
     uint32_t life_net = htonl(duration);
     memcpy(req + 4, &life_net, 4);
-    /* Client's IPv4-mapped IPv6 address (::ffff:a.b.c.d) */
     req[18] = 0xff;
     req[19] = 0xff;
     memcpy(req + 20, &m->local_ipv4, 4);
-    /* MAP opcode payload (36 bytes): nonce(12), proto(1), rsvd(3), int_port(2), ext_port(2), ext_ip(16) */
     memcpy(req + 24, m->pcp_nonce, 12);
     req[36] = (uint8_t)(index == MAP_TCP ? IPPROTO_TCP : IPPROTO_UDP);
     uint16_t int_net = htons(value->internal);
@@ -309,10 +301,13 @@ static int pcp_mapping(mapper *m, int index, uint16_t suggested_ext, uint32_t du
     if (value->wan)
         memcpy(req + 56, &value->wan, 4);
 
-    struct sockaddr_in gw = {.sin_family = AF_INET, .sin_port = htons(5351)};
-    gw.sin_addr.s_addr = m->pmp.gateway;
-    if (op_sendto(m->pmp.s, req, sizeof(req), 0, (const struct sockaddr *)&gw, sizeof(gw)) !=
-        (op_ssize)sizeof(req))
+    op_ssize sent = op_send(m->pmp.s, req, sizeof(req), 0);
+    if (sent < 0 && (errno == ENOTCONN || errno == EDESTADDRREQ)) {
+        struct sockaddr_in gw = {.sin_family = AF_INET, .sin_port = htons(5351)};
+        gw.sin_addr.s_addr = m->pmp.gateway;
+        sent = op_sendto(m->pmp.s, req, sizeof(req), 0, (const struct sockaddr *)&gw, sizeof(gw));
+    }
+    if (sent != (op_ssize)sizeof(req))
         return -1;
     uint64_t deadline = op_monotonic_ns() + (duration ? 600 : 300) * NS_PER_MS;
     if (m->cleanup_deadline && m->cleanup_deadline < deadline)
@@ -325,16 +320,20 @@ static int pcp_mapping(mapper *m, int index, uint16_t suggested_ext, uint32_t du
             break;
         if (!ready)
             continue;
-        uint8_t resp[128];
+        uint8_t resp[1100];
         struct sockaddr_in from;
+        memset(&from, 0, sizeof(from));
         op_socklen flen = sizeof(from);
         op_ssize n = op_recvfrom(m->pmp.s, resp, sizeof(resp), 0, (struct sockaddr *)&from, &flen);
-        if (n < 60 || from.sin_family != AF_INET || from.sin_addr.s_addr != m->pmp.gateway)
+        if (n < 60 || flen < (op_socklen)sizeof(from) ||
+            from.sin_family != AF_INET || from.sin_addr.s_addr != m->pmp.gateway)
             continue;
-        if (resp[0] != 2 || resp[1] != 0x81 || resp[3] != 0)
-            return -1;
+        if (resp[0] != 2 || resp[1] != 0x81)
+            continue;
         if (memcmp(resp + 24, m->pcp_nonce, 12) != 0 || resp[36] != req[36])
             continue;
+        if (resp[3] != 0)
+            return -1;
         uint16_t r_int = 0, r_ext = 0;
         uint32_t r_life = 0;
         memcpy(&r_life, resp + 4, 4);
@@ -348,7 +347,6 @@ static int pcp_mapping(mapper *m, int index, uint16_t suggested_ext, uint32_t du
         uint16_t assigned_port = ntohs(r_ext);
         if (!r_life || !assigned_port)
             return -1;
-        /* Verify IPv4-mapped IPv6 external address (::ffff:w.x.y.z) */
         static const uint8_t v4map_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
         if (wan_out && !memcmp(resp + 44, v4map_prefix, 12))
             memcpy(wan_out, resp + 56, 4);
@@ -392,7 +390,6 @@ static void igd_key(char out[128], int index, uint16_t external) {
              "<NewProtocol>%s</NewProtocol>", (unsigned)external, protocol_name(index));
 }
 
-/* 0 means this process owns the entry, 714 means the port is free. */
 static int igd_mapping_owner(mapper *m, const char *key, uint16_t internal, unsigned *duration) {
     struct NameValueParserData reply = {0};
     int rc = igd_command(m, "GetSpecificPortMappingEntry", key, &reply);
@@ -483,19 +480,25 @@ static void update_lease(mapper *m, int index, uint32_t now) {
     if (now >= value->expires) {
         value->backend = MAPPING_NONE;
         value->external = 0;
+        value->wan = 0;
     }
     int duration = -1;
     if (m->urls.controlURL && value->backend != MAPPING_PMP && value->backend != MAPPING_PCP &&
         !atomic_load(&m->owner->stopping)) {
         duration = igd_mapping(m, index, value, 0);
-        if (duration > 0)
+        if (duration > 0) {
             value->backend = MAPPING_IGD;
+        } else if (!m->ports[MAP_TCP].external && !m->ports[MAP_UDP].external) {
+            FreeUPNPUrls(&m->urls);
+            memset(&m->urls, 0, sizeof(m->urls));
+        }
     }
     if (duration < 0 && value->backend != MAPPING_IGD && value->backend != MAPPING_PCP &&
         !atomic_load(&m->owner->stopping)) {
-        duration = pmp_mapping(m, index, value->external, LEASE_SECONDS, value);
+        uint16_t pmp_sug = value->external ? value->external : value->internal;
+        duration = pmp_mapping(m, index, pmp_sug, LEASE_SECONDS, value);
         if (duration < 0 && !value->external && !atomic_load(&m->owner->stopping))
-            duration = pmp_mapping(m, index, value->internal, LEASE_SECONDS, value);
+            duration = pmp_mapping(m, index, 0, LEASE_SECONDS, value);
         if (duration > 0)
             value->backend = MAPPING_PMP;
     }
@@ -513,8 +516,7 @@ static void update_lease(mapper *m, int index, uint32_t now) {
         value->expires = now + seconds;
         value->renew = now + (seconds >= 5 ? seconds - seconds / 5 : 1);
         if (value->backend == MAPPING_PCP) {
-            if (pcp_wan)
-                value->wan = pcp_wan;
+            value->wan = pcp_wan;
         } else if (!atomic_load(&m->owner->stopping)) {
             value->wan = wan_address(m, value->backend);
         }
@@ -561,7 +563,7 @@ static void run_mapping(fp_port_mapping *owner) {
         if (!atomic_load(&owner->stopping))
             op_sleep_ms(100);
     }
-    m.cleanup_deadline = owner->stop_deadline; /* Published before stopping. */
+    m.cleanup_deadline = owner->stop_deadline;
     for (int i = 0; i < MAP_COUNT; ++i) {
         lease *value = &m.ports[i];
         if (value->backend == MAPPING_IGD)

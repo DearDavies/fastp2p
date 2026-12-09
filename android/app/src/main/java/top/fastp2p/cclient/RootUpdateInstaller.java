@@ -15,7 +15,6 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.concurrent.TimeUnit;
 
-/** Installs the app's own authenticated upgrade using the operator's su grant. */
 final class RootUpdateInstaller {
     private static final String ENABLED = "rootUpdates";
     private static final String SNAPSHOT = "fastp2p-root-update.apk";
@@ -42,8 +41,6 @@ final class RootUpdateInstaller {
         return false;
     }
 
-    // Called synchronously from the native update callback, before the native
-    // worker can replace its download with another update.
     static File snapshot(Context context, String path) throws IOException {
         File apk = UpdateInstaller.stagedPackage(context, path);
         if (apk == null) throw new IOException("verified update is missing");
@@ -62,10 +59,7 @@ final class RootUpdateInstaller {
             if (!enabled(context) || !isOwnUpgrade(context, apk)) return false;
             long size = apk.length();
             if (size <= 0) return false;
-            // Android reserves a range of 100000 UIDs for each user/profile.
             int user = android.os.Process.myUid() / 100000;
-            // Use a shell-owned pipe so Package Manager receives APK bytes
-            // without having to read the app-owned file descriptor.
             String command = "test \"$(/system/bin/id -u)\" = 0 && /system/bin/cat | /system/bin/pm install"
                     + " -r --user " + user + " -S " + size;
             String output = run(context, command, apk, 120);
@@ -82,7 +76,9 @@ final class RootUpdateInstaller {
 
     @SuppressWarnings("deprecation")
     private static boolean isOwnUpgrade(Context context, File apk) throws PackageManager.NameNotFoundException {
-        int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+        int flags = Build.VERSION.SDK_INT >= 28
+                ? (PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_SIGNATURES)
+                : PackageManager.GET_SIGNATURES;
         PackageManager packages = context.getPackageManager();
         String name = context.getPackageName();
         PackageInfo staged = packages.getPackageArchiveInfo(apk.getAbsolutePath(), flags);
@@ -101,8 +97,11 @@ final class RootUpdateInstaller {
 
     @SuppressWarnings("deprecation")
     private static Signature[] signers(PackageInfo info) {
-        if (Build.VERSION.SDK_INT < 28) return info.signatures;
-        return info.signingInfo == null ? null : info.signingInfo.getApkContentsSigners();
+        if (Build.VERSION.SDK_INT >= 28 && info.signingInfo != null) {
+            Signature[] certs = info.signingInfo.getApkContentsSigners();
+            if (certs != null && certs.length > 0) return certs;
+        }
+        return info.signatures;
     }
 
     private static String run(Context context, String command, File apk, int seconds)

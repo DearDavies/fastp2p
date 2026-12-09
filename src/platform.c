@@ -1,5 +1,6 @@
 #include "platform.h"
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #ifdef _WIN32
@@ -71,8 +72,17 @@ static int socket_error(void) {
     case WSAENOTCONN:
         errno = ENOTCONN;
         break;
+    case WSAEDESTADDRREQ:
+        errno = EDESTADDRREQ;
+        break;
     case WSAEMSGSIZE:
         errno = EMSGSIZE;
+        break;
+    case WSAEISCONN:
+        errno = EISCONN;
+        break;
+    case WSAEINVAL:
+        errno = EINVAL;
         break;
     default:
         errno = EIO;
@@ -115,7 +125,8 @@ int op_platform_init(void) {
     return 0;
 }
 static int nonblocking(op_socket fd) {
-    if (fcntl((int)fd, F_SETFL, fcntl((int)fd, F_GETFL, 0) | O_NONBLOCK) < 0 ||
+    int flags = fcntl((int)fd, F_GETFL, 0);
+    if (flags < 0 || fcntl((int)fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
         fcntl((int)fd, F_SETFD, FD_CLOEXEC) < 0)
         return -1;
 #ifdef SO_NOSIGPIPE
@@ -329,7 +340,23 @@ int op_set_ip_ttl(op_socket fd, int ttl) {
 #else
     int value = ttl;
 #endif
+#ifdef IPV6_UNICAST_HOPS
+    op_addr local;
+    if (!op_addr_socketname(fd, &local)) {
+        if (op_addr_family(&local) == AF_INET)
+            return op_setsockopt(fd, IPPROTO_IP, IP_TTL, &value, (op_socklen)sizeof(value));
+        if (op_addr_family(&local) == AF_INET6) {
+            int rv = op_setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &value, (op_socklen)sizeof(value));
+            (void)op_setsockopt(fd, IPPROTO_IP, IP_TTL, &value, (op_socklen)sizeof(value));
+            return rv;
+        }
+    }
+    int r6 = op_setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &value, (op_socklen)sizeof(value));
+    int r4 = op_setsockopt(fd, IPPROTO_IP, IP_TTL, &value, (op_socklen)sizeof(value));
+    return (!r6 || !r4) ? 0 : -1;
+#else
     return op_setsockopt(fd, IPPROTO_IP, IP_TTL, &value, (op_socklen)sizeof(value));
+#endif
 }
 int op_address_equal(const struct sockaddr *a, op_socklen alen, const struct sockaddr *b,
                      op_socklen blen) {
@@ -375,8 +402,6 @@ int op_addr_from_text(op_addr *out, const char *text, uint16_t port) {
         out->u.in6.sin6_family = AF_INET6;
         out->u.in6.sin6_port = htons(port);
         out->len = (op_socklen)sizeof(out->u.in6);
-        /* An IPv4-mapped literal carries no scope; normalize keeps both views
-         * of the same endpoint comparing equal. */
         return 0;
     }
     return -1;
@@ -423,9 +448,9 @@ void op_addr_normalize(op_addr *a) {
         if (bytes[i])
             mapped = 0;
     if (!mapped || bytes[10] != 0xff || bytes[11] != 0xff)
-        return; /* only ::ffff/a.b.c.d collapses; ::1 and others never match */
+        return;
     uint8_t v4[4] = {bytes[12], bytes[13], bytes[14], bytes[15]};
-    uint16_t port = a->u.in6.sin6_port; /* network order; preserved as-is */
+    uint16_t port = a->u.in6.sin6_port;
     memset(a, 0, sizeof(*a));
     a->u.in.sin_family = AF_INET;
     memcpy(&a->u.in.sin_addr, v4, sizeof(v4));
@@ -454,9 +479,6 @@ int op_addr_routable(const op_addr *a) {
     op_addr_normalize(&x);
     if (x.u.sa.sa_family == AF_INET) {
         uint32_t v = ntohl(x.u.in.sin_addr.s_addr);
-        /* Reject 0/8, loopback, link-local 169.254/16, site ranges and
-         * multicast/reserved; CGNAT 100.64/10 stays routable because a
-         * carrier peer behind it is still reachable through its mapping. */
         if (op_addr_private(&x))
             return 0;
         if (v < 0x01000000u)
@@ -473,10 +495,10 @@ int op_addr_routable(const op_addr *a) {
         const uint8_t *b = x.u.in6.sin6_addr.s6_addr;
         static const uint8_t zero[15] = {0};
         if (!memcmp(b, zero, sizeof(zero)))
-            return 0; /* :: and ::1 are not globally reachable */
+            return 0;
         if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80)
-            return 0; /* fe80::/10 link-local */
-        return (b[0] & 0xE0u) == 0x20u; /* 2000::/3 global unicast */
+            return 0;
+        return (b[0] & 0xE0u) == 0x20u;
     }
     return 0;
 }
@@ -492,7 +514,7 @@ int op_addr_private(const op_addr *a) {
     }
     if (x.u.sa.sa_family == AF_INET6) {
         const uint8_t *b = x.u.in6.sin6_addr.s6_addr;
-        return (b[0] & 0xFE) == 0xFC /* fc00::/7 ULA */ || b[0] == 0xFE && (b[1] & 0xC0) == 0x80;
+        return ((b[0] & 0xFE) == 0xFC) || (b[0] == 0xFE && (b[1] & 0xC0) == 0x80);
     }
     return 0;
 }
@@ -530,10 +552,26 @@ unsigned op_local_private_ipv4s(op_ipv4_if *out, unsigned max) {
     if (op_platform_init() == 0) {
         op_socket fd = op_socket_open(AF_INET, SOCK_DGRAM, 0);
         if (fd != OP_INVALID_SOCKET) {
-            INTERFACE_INFO info[64];
+            DWORD cap_if = 64;
+            INTERFACE_INFO *info = NULL;
             DWORD bytes = 0;
-            if (WSAIoctl((SOCKET)fd, SIO_GET_INTERFACE_LIST, NULL, 0, info, sizeof(info),
-                         &bytes, NULL, NULL) == 0) {
+            int ok = 0;
+            while (cap_if <= 512) {
+                INTERFACE_INFO *next = realloc(info, (size_t)cap_if * sizeof(*info));
+                if (!next)
+                    break;
+                info = next;
+                bytes = 0;
+                if (WSAIoctl((SOCKET)fd, SIO_GET_INTERFACE_LIST, NULL, 0, info,
+                             cap_if * (DWORD)sizeof(*info), &bytes, NULL, NULL) == 0) {
+                    ok = 1;
+                    break;
+                }
+                if (WSAGetLastError() != WSAEFAULT)
+                    break;
+                cap_if *= 2;
+            }
+            if (ok && info) {
                 DWORD n = bytes / (DWORD)sizeof(info[0]);
                 for (DWORD i = 0; i < n; ++i) {
                     if (!(info[i].iiFlags & IFF_UP) || (info[i].iiFlags & IFF_LOOPBACK) ||
@@ -546,6 +584,7 @@ unsigned op_local_private_ipv4s(op_ipv4_if *out, unsigned max) {
                     ipv4_if_append(buf, &count, cap, addr, mask);
                 }
             }
+            free(info);
             op_close(fd);
         }
     }
@@ -585,8 +624,14 @@ int op_addr_socketname(op_socket fd, op_addr *out) { return op_addr_socket(fd, 0
 int op_addr_peername(op_socket fd, op_addr *out) { return op_addr_socket(fd, 1, out); }
 int op_poll(op_pollfd *fds, unsigned count, int timeout) {
 #ifdef _WIN32
-    if (!count) {
-        Sleep((DWORD)(timeout < 0 ? 0 : timeout));
+    unsigned valid = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        fds[i].revents = 0;
+        if (fds[i].fd != INVALID_SOCKET)
+            ++valid;
+    }
+    if (!count || !valid) {
+        Sleep(timeout < 0 ? INFINITE : (DWORD)timeout);
         return 0;
     }
     int n = WSAPoll(fds, count, timeout);
@@ -596,7 +641,12 @@ int op_poll(op_pollfd *fds, unsigned count, int timeout) {
 #endif
 }
 void op_sleep_ms(unsigned ms) {
-    op_poll(NULL, 0, (int)ms);
+    unsigned remaining = ms;
+    while (remaining > (unsigned)INT_MAX) {
+        op_poll(NULL, 0, INT_MAX);
+        remaining -= (unsigned)INT_MAX;
+    }
+    op_poll(NULL, 0, (int)remaining);
 }
 op_ssize op_send(op_socket fd, const void *data, size_t length, int flags) {
     if (length > INT_MAX) {

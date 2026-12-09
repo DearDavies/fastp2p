@@ -10,7 +10,6 @@ final class NativeClient {
     static native int replaceSdwanTun(long handle, int fd);
     static native int sdwanDnsReady(long handle);
     static native int enableConfigPush(long handle);
-    // Called only during onGatewayConfig; returning success from that callback commits the plan.
     static native int prepareGatewayRules(long handle, byte[] jsonUtf8);
     static native int publicPort(long handle);
     static native int step(long handle);

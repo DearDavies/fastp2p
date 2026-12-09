@@ -5,7 +5,6 @@ import android.app.AlertDialog;
 import android.os.Bundle;
 import android.widget.Toast;
 
-/** Root update setup from the launcher or the foreground notification. */
 public final class RootUpdateActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);

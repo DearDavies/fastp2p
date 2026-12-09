@@ -79,7 +79,6 @@ static int add_route(fp_sdwan *state, uint32_t network, unsigned bits, int owner
             return -1;
     if (state->route_count == FP_SDWAN_MAX_ROUTES)
         return -1;
-    /* Keep routes sorted in descending prefix length so the first match is LPM. */
     unsigned pos = state->route_count;
     while (pos > 0 && state->routes[pos - 1].bits < bits) {
         state->routes[pos] = state->routes[pos - 1];
@@ -125,9 +124,6 @@ static int sdwan_reject(char *why, size_t why_len, const char *reason) {
     return -1;
 }
 
-/* `why` names the check that refused the section: the console only shows a count
- * and a revision, so a rejected push used to be impossible to diagnose from the
- * client log. */
 int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_len) {
     *state = (fp_sdwan){.fd = -1, .center_index = FP_SDWAN_NO_ROUTE};
     if (!json_object_is_type(config, json_type_object))
@@ -249,7 +245,8 @@ int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_l
         }
         for (size_t j = 0; j < i; ++j)
             if (!strcmp(state->peers[j].node, name)) {
-                snprintf(why && why_len ? why : NULL, why_len, "sdwan peer %s is listed twice", name);
+                if (why && why_len)
+                    snprintf(why, why_len, "sdwan peer %s is listed twice", name);
                 return -1;
             }
         strcpy(state->peers[i].node, name);
@@ -301,6 +298,8 @@ int fp_sdwan_owner(fp_sdwan *state, uint32_t address) {
     unsigned longest = 0;
     int owner = FP_SDWAN_NO_ROUTE;
     for (unsigned i = 0; i < state->route_count; ++i) {
+        if (i < FP_SDWAN_MAX_ROUTES && state->route_skipped[i])
+            continue;
         const fp_sdwan_route *route = &state->routes[i];
         if ((address & prefix_mask(route->bits)) == route->network) {
             if (state->routes_sorted) {
@@ -422,7 +421,6 @@ size_t fp_sdwan_format_pf_rules(const fp_sdwan *state, const char *const *ext_if
     sdwan_cidr_text(overlay, state->subnet, state->subnet_bits);
     size_t used = 0;
     out[0] = '\0';
-    /* PF requires translation rules (nat) to precede filter rules (pass). */
     for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
         if (!ext_ifs[i] || !ext_ifs[i][0])
             continue;
@@ -430,8 +428,10 @@ size_t fp_sdwan_format_pf_rules(const fp_sdwan *state, const char *const *ext_if
         sdwan_cidr_text(dst, state->routes[i].network, state->routes[i].bits);
         int w = snprintf(out + used, cap - used,
                          "nat on %s from %s to %s -> (%s)\n", ext_ifs[i], overlay, dst, ext_ifs[i]);
-        if (w <= 0 || (size_t)w >= cap - used)
+        if (w <= 0 || (size_t)w >= cap - used) {
+            out[used] = '\0';
             break;
+        }
         used += (size_t)w;
     }
     for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
@@ -443,8 +443,10 @@ size_t fp_sdwan_format_pf_rules(const fp_sdwan *state, const char *const *ext_if
                          "pass in quick on %s inet from %s to %s keep state\n"
                          "pass out quick on %s inet from (%s) to %s keep state\n",
                          state->ifname, overlay, dst, ext_ifs[i], ext_ifs[i], dst);
-        if (w <= 0 || (size_t)w >= cap - used)
+        if (w <= 0 || (size_t)w >= cap - used) {
+            out[used] = '\0';
             break;
+        }
         used += (size_t)w;
     }
     return used;
@@ -551,6 +553,7 @@ static int posix_route_on_local_lan(uint32_t network, unsigned bits, const char 
 #include <spawn.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -586,19 +589,88 @@ static const char *resolvectl_command(void) {
 
 #define FP_RESOLV_TAG "# fastp2p-sdwan"
 
+static int linux_write_resolv_conf(const char *out, size_t out_len) {
+    struct stat st;
+    if (!lstat("/etc/resolv.conf", &st) && S_ISREG(st.st_mode) && st.st_nlink == 1) {
+        char tmp[64];
+        snprintf(tmp, sizeof(tmp), "/etc/.resolv.conf.fastp2p.%ld", (long)getpid());
+        int tfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+                       st.st_mode & 0777);
+        if (tfd >= 0) {
+            size_t off = 0;
+            int ok = 1;
+            while (off < out_len) {
+                ssize_t w = write(tfd, out + off, out_len - off);
+                if (w < 0 && errno == EINTR)
+                    continue;
+                if (w <= 0) {
+                    ok = 0;
+                    break;
+                }
+                off += (size_t)w;
+            }
+            if (ok && fchmod(tfd, st.st_mode & 0777))
+                ok = 0;
+            if (close(tfd))
+                ok = 0;
+            if (ok && !rename(tmp, "/etc/resolv.conf"))
+                return 0;
+            (void)unlink(tmp);
+        }
+    }
+    int wfd = open("/etc/resolv.conf", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (wfd < 0)
+        return -1;
+    size_t off = 0;
+    while (off < out_len) {
+        ssize_t w = write(wfd, out + off, out_len - off);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0) {
+            close(wfd);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    if (ftruncate(wfd, (off_t)out_len)) {
+        close(wfd);
+        return -1;
+    }
+    close(wfd);
+    return 0;
+}
+
 static void linux_resolv_conf_clean(void) {
     int fd = open("/etc/resolv.conf", O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return;
     char buf[16384];
     size_t used = 0;
+    int read_err = 0;
     while (used + 1 < sizeof(buf)) {
         ssize_t n = read(fd, buf + used, sizeof(buf) - 1 - used);
-        if (n <= 0)
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            read_err = 1;
+            break;
+        }
+        if (n == 0)
             break;
         used += (size_t)n;
     }
+    if (!read_err && used + 1 >= sizeof(buf)) {
+        char extra;
+        ssize_t more;
+        do {
+            more = read(fd, &extra, 1);
+        } while (more < 0 && errno == EINTR);
+        if (more != 0)
+            read_err = 1;
+    }
     close(fd);
+    if (read_err)
+        return;
     buf[used] = '\0';
     if (!strstr(buf, FP_RESOLV_TAG))
         return;
@@ -617,23 +689,15 @@ static void linux_resolv_conf_clean(void) {
                 }
             }
         }
-        if (!tagged && out_len + len < sizeof(out)) {
+        if (!tagged) {
+            if (out_len + len >= sizeof(out))
+                return;
             memcpy(out + out_len, p, len);
             out_len += len;
         }
         p += len;
     }
-    int wfd = open("/etc/resolv.conf", O_WRONLY | O_TRUNC | O_CLOEXEC);
-    if (wfd >= 0) {
-        size_t off = 0;
-        while (off < out_len) {
-            ssize_t w = write(wfd, out + off, out_len - off);
-            if (w <= 0)
-                break;
-            off += (size_t)w;
-        }
-        close(wfd);
-    }
+    (void)linux_write_resolv_conf(out, out_len);
 }
 
 static int linux_resolv_conf_append_backup(const char *dns_ip) {
@@ -642,13 +706,31 @@ static int linux_resolv_conf_append_backup(const char *dns_ip) {
         return -1;
     char buf[15360];
     size_t used = 0;
+    int read_err = 0;
     while (used + 1 < sizeof(buf)) {
         ssize_t n = read(fd, buf + used, sizeof(buf) - 1 - used);
-        if (n <= 0)
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            read_err = 1;
+            break;
+        }
+        if (n == 0)
             break;
         used += (size_t)n;
     }
+    if (!read_err && used + 1 >= sizeof(buf)) {
+        char extra;
+        ssize_t more;
+        do {
+            more = read(fd, &extra, 1);
+        } while (more < 0 && errno == EINTR);
+        if (more != 0)
+            read_err = 1;
+    }
     close(fd);
+    if (read_err)
+        return -1;
     buf[used] = '\0';
     char out[16384];
     size_t out_len = 0;
@@ -672,14 +754,13 @@ static int linux_resolv_conf_append_backup(const char *dns_ip) {
             if ((size_t)(end - s) > 11 && !memcmp(s, "nameserver", 10) &&
                 (s[10] == ' ' || s[10] == '\t'))
                 ++existing_ns;
-            if (out_len + len < sizeof(out) - 96) {
-                memcpy(out + out_len, p, len);
-                out_len += len;
-            }
+            if (out_len + len >= sizeof(out) - 96)
+                return -1;
+            memcpy(out + out_len, p, len);
+            out_len += len;
         }
         p += len;
     }
-    /* Never take the primary slot: only append as a secondary/fallback nameserver. */
     if (!existing_ns)
         return -1;
     if (out_len > 0 && out[out_len - 1] != '\n')
@@ -688,20 +769,7 @@ static int linux_resolv_conf_append_backup(const char *dns_ip) {
     if (n <= 0 || (size_t)n >= sizeof(out) - out_len)
         return -1;
     out_len += (size_t)n;
-    int wfd = open("/etc/resolv.conf", O_WRONLY | O_TRUNC | O_CLOEXEC);
-    if (wfd < 0)
-        return -1;
-    size_t off = 0;
-    while (off < out_len) {
-        ssize_t w = write(wfd, out + off, out_len - off);
-        if (w <= 0) {
-            close(wfd);
-            return -1;
-        }
-        off += (size_t)w;
-    }
-    close(wfd);
-    return 0;
+    return linux_write_resolv_conf(out, out_len);
 }
 
 static int run_cmd_capture(const char *path, char *const *arguments, char *err, size_t err_len) {
@@ -765,6 +833,110 @@ static int run_cmd_capture(const char *path, char *const *arguments, char *err, 
     return 0;
 }
 
+static int run_cmd_stdout(const char *path, char *const *arguments, char *out, size_t out_len) {
+    if (out && out_len)
+        out[0] = '\0';
+    int pipefd[2] = {-1, -1};
+    posix_spawn_file_actions_t actions;
+    if (pipe(pipefd))
+        return -1;
+    (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+    posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+    pid_t process;
+    int rc = posix_spawn(&process, path, &actions, NULL, arguments, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pipefd[1]);
+    if (rc) {
+        close(pipefd[0]);
+        return -1;
+    }
+    if (out && out_len > 1) {
+        size_t used = 0;
+        while (used + 1 < out_len) {
+            ssize_t n = read(pipefd[0], out + used, out_len - 1 - used);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
+            used += (size_t)n;
+        }
+        out[used] = '\0';
+    }
+    close(pipefd[0]);
+    int status;
+    while (waitpid(process, &status, 0) < 0)
+        if (errno != EINTR)
+            return -1;
+    return WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : -1;
+}
+
+static void linux_nft_clean_tagged(const char *nft, const char *family, const char *table,
+                                   const char *chain, const char *tag) {
+    char cmd[128], buf[8192];
+    snprintf(cmd, sizeof(cmd), "list chain %s %s %s", family, table, chain);
+    char *argv[] = {"nft", "-a", cmd, NULL};
+    if (run_cmd_stdout(nft, argv, buf, sizeof(buf)))
+        return;
+    const char *p = buf;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[512];
+        if (len < sizeof(line)) {
+            memcpy(line, p, len);
+            line[len] = '\0';
+            if (strstr(line, tag)) {
+                const char *h = strstr(line, "# handle ");
+                if (h) {
+                    char *end = NULL;
+                    unsigned long handle = strtoul(h + 9, &end, 10);
+                    if (end && end != h + 9 && handle > 0) {
+                        char del[160];
+                        snprintf(del, sizeof(del), "delete rule %s %s %s handle %lu",
+                                 family, table, chain, handle);
+                        char *dargv[] = {"nft", del, NULL};
+                        (void)run_cmd_capture(nft, dargv, NULL, 0);
+                    }
+                }
+            }
+        }
+        p += nl ? len + 1 : len;
+    }
+}
+
+static void linux_nft_ensure_forward_drop_accept(fp_sdwan *state, const char *nft) {
+    static const char *const fams[2] = {"inet", "ip"};
+    for (int f = 0; f < 2; ++f) {
+        linux_nft_clean_tagged(nft, fams[f], "filter", "forward", "fastp2p_sdwan");
+        char cmd[128], buf[8192];
+        snprintf(cmd, sizeof(cmd), "list chain %s filter forward", fams[f]);
+        char *argv[] = {"nft", cmd, NULL};
+        if (run_cmd_stdout(nft, argv, buf, sizeof(buf)))
+            continue;
+        if (!strstr(buf, "policy drop"))
+            continue;
+        char r1[192], r2[192];
+        snprintf(r1, sizeof(r1),
+                 "insert rule %s filter forward iifname \"" TUN_NAME "\" accept comment \"fastp2p_sdwan\"",
+                 fams[f]);
+        snprintf(r2, sizeof(r2),
+                 "insert rule %s filter forward oifname \"" TUN_NAME "\" accept comment \"fastp2p_sdwan\"",
+                 fams[f]);
+        char *a1[] = {"nft", r1, NULL};
+        char *a2[] = {"nft", r2, NULL};
+        if (run_cmd_capture(nft, a1, NULL, 0) || run_cmd_capture(nft, a2, NULL, 0)) {
+            if (!state->nat_warning[0])
+                snprintf(state->nat_warning, sizeof(state->nat_warning),
+                         "SD-WAN forward chain %s filter has policy drop and could not be updated",
+                         fams[f]);
+        }
+    }
+}
+
 static void linux_cleanup_nat(fp_sdwan *state);
 
 static void linux_enable_forwarding_and_nat(fp_sdwan *state) {
@@ -774,9 +946,6 @@ static void linux_enable_forwarding_and_nat(fp_sdwan *state) {
         close(fd);
     }
     char last_err[112] = "";
-    /* Prefer iptables first (with -w 5 for xtables lock safety across Docker/ufw):
-     * works on both iptables-legacy and iptables-nft and inserts a terminal ACCEPT
-     * at the top of filter/FORWARD even when FORWARD policy is DROP. */
     const char *ipt = iptables_command();
     if (ipt) {
         char *c1[] = {"iptables", "-w", "5", "-N", "FASTP2P_SDWAN_FWD", NULL};
@@ -807,7 +976,6 @@ static void linux_enable_forwarding_and_nat(fp_sdwan *state) {
         state->nat_backend = 2;
         linux_cleanup_nat(state);
     }
-    /* Pure-nftables fallback (e.g. minimal Debian or OpenWrt fw4 without iptables). */
     const char *nft = nft_command();
     if (nft) {
         char *del1[] = {"nft", "delete table inet fastp2p_sdwan", NULL};
@@ -834,6 +1002,7 @@ static void linux_enable_forwarding_and_nat(fp_sdwan *state) {
             }
         }
         if (ok) {
+            linux_nft_ensure_forward_drop_accept(state, nft);
             state->nat_backend = 1;
             return;
         }
@@ -854,6 +1023,8 @@ static void linux_cleanup_nat(fp_sdwan *state) {
     if (state->nat_backend == 1) {
         const char *nft = nft_command();
         if (nft) {
+            linux_nft_clean_tagged(nft, "inet", "filter", "forward", "fastp2p_sdwan");
+            linux_nft_clean_tagged(nft, "ip", "filter", "forward", "fastp2p_sdwan");
             char *del1[] = {"nft", "delete table inet fastp2p_sdwan", NULL};
             char *del2[] = {"nft", "delete table ip fastp2p_sdwan_nat", NULL};
             (void)run_cmd_capture(nft, del1, NULL, 0);
@@ -1015,7 +1186,6 @@ int fp_sdwan_set_dns(fp_sdwan *state, int enable) {
     sdwan_ipv4_text(ip_txt, state->dns);
     const char *rctl = resolvectl_command();
     if (rctl && state->ifname[0]) {
-        /* Secondary/fallback DNS only: do NOT set '~.' routing domain so primary NIC keeps priority. */
         char *cmd[] = {"resolvectl", "dns", state->ifname, ip_txt, NULL};
         if (!run_cmd_capture(rctl, cmd, NULL, 0)) {
             state->dns_backend = 1;
@@ -1269,7 +1439,7 @@ static int open_utun(char ifname[IFNAMSIZ]) {
     addr.sc_family = AF_SYSTEM;
     addr.ss_sysaddr = AF_SYS_CONTROL;
     addr.sc_id = info.ctl_id;
-    addr.sc_unit = 0; /* let kernel pick next available utunN */
+    addr.sc_unit = 0;
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         close(fd);
         return -1;
@@ -1307,14 +1477,30 @@ static int run_cmd_io(const char *path, char *const *arguments, const char *inpu
                       char *out, size_t out_len) {
     if (out && out_len)
         out[0] = '\0';
-    /* Never pipe both stdin and stdout simultaneously to avoid pipe-buffer deadlock. */
     if (input && out && out_len > 1)
         return -1;
     int in_pipe[2] = {-1, -1}, out_pipe[2] = {-1, -1};
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
-    int use_in = input && pipe(in_pipe) == 0;
-    int use_out = out && out_len > 1 && pipe(out_pipe) == 0;
+    int use_in = 0, use_out = 0;
+    if (input) {
+        if (pipe(in_pipe) != 0) {
+            posix_spawn_file_actions_destroy(&actions);
+            return -1;
+        }
+        use_in = 1;
+    }
+    if (out && out_len > 1) {
+        if (pipe(out_pipe) != 0) {
+            if (use_in) {
+                close(in_pipe[0]);
+                close(in_pipe[1]);
+            }
+            posix_spawn_file_actions_destroy(&actions);
+            return -1;
+        }
+        use_out = 1;
+    }
     if (use_in) {
         (void)fcntl(in_pipe[0], F_SETFD, FD_CLOEXEC);
         (void)fcntl(in_pipe[1], F_SETFD, FD_CLOEXEC);
@@ -1438,7 +1624,6 @@ static void macos_enable_pf_nat(fp_sdwan *state) {
                  "SD-WAN LocalRoutes NAT disabled: could not resolve outbound interface");
         return;
     }
-    /* Load into macOS built-in com.apple sub-anchor without modifying /etc/pf.conf. */
     char *load[] = {"pfctl", "-a", "com.apple/fastp2p", "-f", "-", NULL};
     int load_rc = run_cmd_io("/sbin/pfctl", load, rules, NULL, 0);
     free(rules);
@@ -1564,6 +1749,8 @@ const char *fp_sdwan_start(fp_sdwan *state) {
                  "SD-WAN could not configure %s (%s)", ifname, detail[0] ? detail : "ifconfig failed");
         return state->error;
     }
+    memset(state->route_skipped, 0, sizeof(state->route_skipped));
+    memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
     int dns_lpm = sdwan_dns_lpm_route(state);
     for (unsigned i = 0; i < state->route_count; ++i) {
         const fp_sdwan_route *route = &state->routes[i];
@@ -1571,6 +1758,8 @@ const char *fp_sdwan_start(fp_sdwan *state) {
             continue;
         char target[19];
         if (posix_route_on_local_lan(route->network, route->bits, ifname)) {
+            if (i < FP_SDWAN_MAX_ROUTES)
+                state->route_skipped[i] = 1;
             if ((int)i == dns_lpm)
                 state->dns_skipped_local = 1;
             cidr(target, route->network, route->bits);
@@ -1763,10 +1952,43 @@ int fp_sdwan_heal(fp_sdwan *state) {
 
 #ifndef _WIN32
 int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const char **error_out) {
-    (void)old_state;
-    (void)new_state;
     if (error_out)
         *error_out = NULL;
+#ifdef __ANDROID__
+    if (old_state && new_state && old_state->fd >= 0 &&
+        old_state->address == new_state->address &&
+        old_state->subnet == new_state->subnet &&
+        old_state->subnet_bits == new_state->subnet_bits &&
+        old_state->dns == new_state->dns &&
+        old_state->ignore_dns == new_state->ignore_dns &&
+        old_state->route_count == new_state->route_count) {
+        int same_routes = 1;
+        for (unsigned i = 0; i < old_state->route_count; ++i) {
+            if (old_state->routes[i].network != new_state->routes[i].network ||
+                old_state->routes[i].bits != new_state->routes[i].bits ||
+                (old_state->routes[i].owner < 0) != (new_state->routes[i].owner < 0)) {
+                same_routes = 0;
+                break;
+            }
+        }
+        if (same_routes) {
+            new_state->fd = old_state->fd;
+            old_state->fd = -1;
+            if (old_state->ifname[0] && !new_state->ifname[0])
+                snprintf(new_state->ifname, sizeof(new_state->ifname), "%s", old_state->ifname);
+            new_state->rx_from_peer = old_state->rx_from_peer;
+            new_state->rx_packets = old_state->rx_packets;
+            new_state->tx_packets = old_state->tx_packets;
+            new_state->dns_applied = old_state->dns_applied;
+            new_state->dns_backend = old_state->dns_backend;
+            new_state->dns_skipped_local = old_state->dns_skipped_local;
+            return 1;
+        }
+    }
+#else
+    (void)old_state;
+    (void)new_state;
+#endif
     return 0;
 }
 #endif

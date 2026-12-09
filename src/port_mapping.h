@@ -6,7 +6,7 @@ typedef struct fp_port_mapping fp_port_mapping;
 
 typedef struct {
     uint16_t tcp, udp;
-    uint32_t tcp_wan, udp_wan; /* network byte order */
+    uint32_t tcp_wan, udp_wan;
 } fp_mapped_ports;
 
 fp_port_mapping *fp_port_mapping_start(uint16_t tcp_port, uint16_t udp_port);

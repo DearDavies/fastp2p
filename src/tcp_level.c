@@ -8,13 +8,10 @@
 #define SO_REUSEPORT 0
 #endif
 
-/* Deadlines share the client clock, which counts nanoseconds (client.c: MS is one
- * millisecond), so every wait below is converted explicitly. */
 #define FP_NS_PER_MS UINT64_C(1000000)
-#define FP_TCP_LEVEL_CONNECT 3000 /* ms for the control connection */
-#define FP_TCP_LEVEL_PROBE 10000  /* ms: the server probes the callbacks one after another */
+#define FP_TCP_LEVEL_CONNECT 3000
+#define FP_TCP_LEVEL_PROBE 10000
 
-/* Temporary tracing: FASTP2P_TCP_LEVEL_DEBUG=1 shows each transition. */
 static int tracing(void) {
     static int cached = -1;
     if (cached < 0)
@@ -65,20 +62,49 @@ int fp_tcp_level_configure(fp_tcp_level *state, const char *text) {
     if (!text || !*text)
         return 0;
     char host[254];
-    const char *colon = strrchr(text, ':');
-    uint16_t port = 0;
-    if (colon) {
-        size_t length = (size_t)(colon - text);
-        if (length == 0 || length >= sizeof(host))
+    uint16_t port = 3479;
+    if (text[0] == '[') {
+        const char *close = strchr(text + 1, ']');
+        if (!close || close == text + 1)
             return -1;
-        memcpy(host, text, length);
+        size_t length = (size_t)(close - (text + 1));
+        if (length >= sizeof(host))
+            return -1;
+        memcpy(host, text + 1, length);
         host[length] = 0;
-        port = (uint16_t)strtoul(colon + 1, NULL, 10);
-    } else {
-        if (strlen(text) >= sizeof(host))
+        if (close[1] == ':') {
+            const char *p = close + 2;
+            if (*p < '1' || *p > '9')
+                return -1;
+            char *end = NULL;
+            unsigned long parsed = strtoul(p, &end, 10);
+            if (!end || *end || !parsed || parsed > 65535)
+                return -1;
+            port = (uint16_t)parsed;
+        } else if (close[1] != '\0') {
             return -1;
-        snprintf(host, sizeof(host), "%s", text);
-        port = 3479;
+        }
+    } else {
+        const char *colon = strrchr(text, ':');
+        if (colon && strchr(text, ':') == colon) {
+            size_t length = (size_t)(colon - text);
+            if (length == 0 || length >= sizeof(host))
+                return -1;
+            memcpy(host, text, length);
+            host[length] = 0;
+            const char *p = colon + 1;
+            if (*p < '1' || *p > '9')
+                return -1;
+            char *end = NULL;
+            unsigned long parsed = strtoul(p, &end, 10);
+            if (!end || *end || !parsed || parsed > 65535)
+                return -1;
+            port = (uint16_t)parsed;
+        } else {
+            if (strlen(text) >= sizeof(host))
+                return -1;
+            snprintf(host, sizeof(host), "%s", text);
+        }
     }
     if (!port)
         return -1;
@@ -90,9 +116,8 @@ int fp_tcp_level_configure(fp_tcp_level *state, const char *text) {
 void fp_tcp_level_start(fp_tcp_level *state) {
     if (state->phase)
         return;
+    fp_tcp_level_close(state);
     reset(state);
-    /* Resolve now: a hostname is normal here, and doing it at config time made
-     * every client wait on DNS during startup. A failure just disables the probe. */
     struct addrinfo hints, *found = NULL, *cursor, *pick = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -129,14 +154,7 @@ void fp_tcp_level_start(fp_tcp_level *state) {
         state->phase = 4;
         return;
     }
-    /* Non-blocking connect; completion is the first thing step() waits for. The
-     * listener is created only after this succeeds - putting it on the same port
-     * beforehand lets the kernel steer the SYN-ACK to the listener and the
-     * connect then never completes. */
-    if (state->fixed_port) {
-        /* Bind the outbound connection to the business port so the mapping the server
-         * records - and therefore the endpoint it calls back - is the one a peer would
-         * use. Another process may already own it; then the ephemeral port stays. */
+    if (state->fixed_port && state->attempt == 0) {
         op_addr any;
         memset(&any, 0, sizeof(any));
         any.u.sa.sa_family = (unsigned short)family;
@@ -156,8 +174,6 @@ void fp_tcp_level_start(fp_tcp_level *state) {
     state->deadline = 0;
 }
 
-/* Opens the listener on the port the outbound connection already occupies, so an
- * inbound SYN for the NAT mapping can actually be accepted. */
 static int listen_here(fp_tcp_level *state) {
     op_addr local;
     if (op_addr_socketname(state->dialer, &local))
@@ -184,21 +200,23 @@ static int listen_here(fp_tcp_level *state) {
 }
 
 static int read_line(fp_tcp_level *state) {
+    if (memchr(state->line, '\n', state->used))
+        return 1;
     char chunk[64];
-    ssize_t received = recv(state->dialer, chunk, sizeof(chunk), MSG_DONTWAIT);
-    if (received <= 0)
-        return 0;
+    op_ssize received = op_recv(state->dialer, chunk, sizeof(chunk), MSG_DONTWAIT);
+    if (received == 0)
+        return -1;
+    if (received < 0)
+        return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
     if (state->used + (size_t)received >= sizeof(state->line))
         return -1;
     memcpy(state->line + state->used, chunk, (size_t)received);
     state->used += (size_t)received;
     state->line[state->used] = 0;
-    return strchr(state->line, '\n') ? 1 : 0;
+    return memchr(state->line, '\n', state->used) ? 1 : 0;
 }
 
 static void verdict(fp_tcp_level *state) {
-    /* An alternate IP succeeding while the same-IP callback fails does not
-     * match any of the three expected filter behaviours. Measure it again. */
     if (!state->answered || (state->other_ip && !state->same_port))
         state->level = 0;
     else if (state->same_port && state->other_ip)
@@ -209,9 +227,6 @@ static void verdict(fp_tcp_level *state) {
         state->level = 3;
 }
 
-/* One retry with a fresh local port: the port the kernel hands to connect() can be
- * unusable for the co-located listener (another service may hold it), and that is a
- * reason to try again rather than to report "no verdict". */
 static void retry_or_finish(fp_tcp_level *state) {
     fp_tcp_level_close(state);
     if (state->attempt < 1) {
@@ -249,7 +264,8 @@ void fp_tcp_level_step(fp_tcp_level *state, uint64_t now) {
         }
         int error = 0;
         op_socklen length = sizeof(error);
-        if (op_getsockopt(state->dialer, SOL_SOCKET, SO_ERROR, &error, &length) || error) {
+        if ((item.revents & (POLLERR | POLLHUP | POLLNVAL)) || !(item.revents & POLLOUT) ||
+            op_getsockopt(state->dialer, SOL_SOCKET, SO_ERROR, &error, &length) || error) {
             TRACE("connect error %d", error);
             retry_or_finish(state);
             return;
@@ -271,21 +287,33 @@ void fp_tcp_level_step(fp_tcp_level *state, uint64_t now) {
             state->phase = 4;
             return;
         }
-        if (line > 0 && !strncmp(state->line, "mapped", 6)) {
-            /* Ask for the endpoint the server observed, not for a specific port.
-             * When the NAT allocates a port dynamically the published port does not
-             * exist on the public side, so requesting it measures nothing and reports
-             * a filtered path for a host that is actually full cone. */
-            static const char request[] = "probe\n";
-            if (send(state->dialer, request, sizeof(request) - 1, MSG_DONTWAIT) <= 0) {
+        if (line > 0) {
+            if (strncmp(state->line, "mapped", 6) != 0) {
                 fp_tcp_level_close(state);
                 state->phase = 4;
                 return;
             }
-            TRACE("greeting %s", state->line);
+            static const char request[] = "probe\n";
+            if (op_send(state->dialer, request, sizeof(request) - 1, MSG_DONTWAIT) !=
+                (op_ssize)(sizeof(request) - 1)) {
+                fp_tcp_level_close(state);
+                state->phase = 4;
+                return;
+            }
+            char *nl = strchr(state->line, '\n');
+            if (nl) {
+                size_t consumed = (size_t)(nl - state->line + 1);
+                size_t rest = state->used > consumed ? state->used - consumed : 0;
+                if (rest)
+                    memmove(state->line, nl + 1, rest);
+                state->used = rest;
+                state->line[rest] = 0;
+            } else {
+                state->used = 0;
+                state->line[0] = 0;
+            }
+            TRACE("greeting accepted");
             state->phase = 3;
-            state->used = 0;
-            state->line[0] = 0;
             state->deadline = now + (uint64_t)FP_TCP_LEVEL_PROBE * FP_NS_PER_MS;
             return;
         }
@@ -296,11 +324,10 @@ void fp_tcp_level_step(fp_tcp_level *state, uint64_t now) {
         return;
     }
 
-    /* phase 3: collect the inbound SYNs the NAT let through, plus the server's
-     * report of which callbacks it managed to establish. */
     for (;;) {
         op_addr from;
         memset(&from, 0, sizeof(from));
+        from.len = (op_socklen)sizeof(from.u.storage);
         op_socket peer = op_accept(state->listener, &from.u.sa, &from.len);
         if (peer < 0)
             break;

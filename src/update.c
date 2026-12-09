@@ -34,16 +34,57 @@
 #define FP_UPDATE_TEMP_FILE "/package"
 #endif
 
-/* Android hands the library a writable directory; everywhere else the package is
- * staged beside the executable. */
+static FILE *update_fopen_wb(const char *path) {
+#ifdef _WIN32
+    wchar_t wpath[4096];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, 4096)) {
+        errno = EINVAL;
+        return NULL;
+    }
+    return _wfopen(wpath, L"wb");
+#else
+    return fopen(path, "wb");
+#endif
+}
+static int update_remove_file(const char *path) {
+#ifdef _WIN32
+    wchar_t wpath[4096];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, 4096)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return _wremove(wpath);
+#else
+    return remove(path);
+#endif
+}
+static int ascii_hex_eq(const char *a, const char *b) {
+    for (size_t i = 0; i < 64; ++i) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (!ca || !cb)
+            return 0;
+        if (ca >= 'A' && ca <= 'F') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'F') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb)
+            return 0;
+    }
+    return a[64] == 0 && b[64] == 0;
+}
 static char update_stage_dir[1024];
 void fp_update_set_dir(const char *dir) {
-    snprintf(update_stage_dir, sizeof(update_stage_dir), "%s", dir ? dir : "");
+    if (!dir) {
+        update_stage_dir[0] = 0;
+        return;
+    }
+    int n = snprintf(update_stage_dir, sizeof(update_stage_dir), "%s", dir);
+    if (n < 0 || (size_t)n >= sizeof(update_stage_dir))
+        update_stage_dir[0] = 0;
 }
 void fp_update_discard(const char *path) {
     if (!path || !*path)
         return;
-    remove(path);
+    update_remove_file(path);
 #ifndef _WIN32
     if (!strncmp(path, FP_UPDATE_TEMP_PREFIX, sizeof(FP_UPDATE_TEMP_PREFIX) - 1)) {
         size_t length = strlen(path);
@@ -87,7 +128,7 @@ static size_t sink_write(char *data, size_t size, size_t count, void *user) {
     if (!length)
         return 0;
     if (sink->written + length > FP_UPDATE_DOWNLOAD_LIMIT)
-        return 0; /* aborts the transfer */
+        return 0;
     if (fwrite(data, 1, length, sink->file) != length)
         return 0;
     EVP_DigestUpdate(sink->digest, data, length);
@@ -111,7 +152,7 @@ int fp_update_download(const char *url, const char *ca, const char *ca_pem,
         set_error(error, error_length, "invalid update request");
         return -1;
     }
-    FILE *file = fopen(dest, "wb");
+    FILE *file = update_fopen_wb(dest);
     if (!file) {
         update_error(error, error_length, "cannot create the staging file", errno);
         return -1;
@@ -124,7 +165,7 @@ int fp_update_download(const char *url, const char *ca, const char *ca_pem,
         if (curl)
             curl_easy_cleanup(curl);
         fclose(file);
-        remove(dest);
+        update_remove_file(dest);
         set_error(error, error_length, "cannot start the download");
         return -1;
     }
@@ -157,19 +198,19 @@ int fp_update_download(const char *url, const char *ca, const char *ca_pem,
 
     if (result != CURLE_OK) {
         EVP_MD_CTX_free(digest);
-        remove(dest);
+        update_remove_file(dest);
         set_error(error, error_length, failure[0] ? failure : curl_easy_strerror(result));
         return -1;
     }
     if (status != 200) {
         EVP_MD_CTX_free(digest);
-        remove(dest);
+        update_remove_file(dest);
         set_error(error, error_length, "the gateway refused the download");
         return -1;
     }
     if (close_error) {
         EVP_MD_CTX_free(digest);
-        remove(dest);
+        update_remove_file(dest);
         set_error(error, error_length, "cannot finish writing the staging file");
         return -1;
     }
@@ -179,13 +220,13 @@ int fp_update_download(const char *url, const char *ca, const char *ca_pem,
     EVP_MD_CTX_free(digest);
     char got[65];
     update_hex(raw, raw_length, got);
-    if (strcmp(got, expect_sha)) {
-        remove(dest);
+    if (!ascii_hex_eq(got, expect_sha)) {
+        update_remove_file(dest);
         set_error(error, error_length, "package digest does not match");
         return -1;
     }
     if (expect_size && sink.written != expect_size) {
-        remove(dest);
+        update_remove_file(dest);
         set_error(error, error_length, "package size does not match");
         return -1;
     }
@@ -224,8 +265,8 @@ int fp_update_stage_path(char *out, size_t length) {
     if (!slash)
         return -1;
     slash[1] = 0;
-    snprintf(out, length, "%s.fastp2p-update-%lu.exe", own, (unsigned long)GetCurrentProcessId());
-    return 0;
+    int n = snprintf(out, length, "%s.fastp2p-update-%lu.exe", own, (unsigned long)GetCurrentProcessId());
+    return n >= 0 && (size_t)n < length ? 0 : -1;
 }
 static int service_state(SC_HANDLE service, DWORD *state) {
     SERVICE_STATUS status;
@@ -298,9 +339,6 @@ static int start_service(SC_HANDLE service) {
 }
 
 int fp_update_replace_file(const wchar_t *source, const wchar_t *target) {
-    /* SERVICE_STOPPED may be reported before the outgoing process has released
-     * its mapped executable. A single rename can therefore fail even after a
-     * successful stop. Keep the replacement and backup intact while waiting. */
     for (int attempt = 0; attempt < 100; ++attempt) {
         if (MoveFileExW(source, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
             return 0;
@@ -324,15 +362,11 @@ int fp_update_swap(const char *staged, const char *target, const char *service) 
     wchar_t previous[4200], replacement[4200], retired[4200];
     if (handle && swprintf(previous, 4200, L"%ls.old", wide_target) > 0 &&
         swprintf(replacement, 4200, L"%ls.new", wide_staged) > 0 && !stop_service(handle)) {
-        /* The helper is running the staged image. Use a separate copy for the
-         * replacement so the running file never has to be moved. */
         int replaced = CopyFileW(wide_target, previous, FALSE) &&
                        CopyFileW(wide_staged, replacement, FALSE) &&
                        !fp_update_replace_file(replacement, wide_target);
         if (replaced && !start_service(handle)) {
             ok = 1;
-            /* Retire only AFTER committing the new service. Its runtime can
-             * retry removal once this helper and any scanner release files. */
             if(swprintf(retired,4200,L"%ls.old",wide_staged)>0 &&
                !fp_update_replace_file(previous,retired))DeleteFileW(retired);
             else if(!DeleteFileW(previous))
@@ -380,8 +414,6 @@ int fp_update_apply(const char *staged, char *error, size_t error_length) {
         set_error(error, error_length, "package cannot run as a fastp2p executable");
         return -1;
     }
-    /* The running image cannot be overwritten, so a detached copy of the new
-     * build performs the swap once this service has stopped. */
     wchar_t command[12500];
     if (swprintf(command, 12500, L"\"%ls\" --apply-update \"%ls\" \"%ls\" \"%ls\"",
                  wide_staged, wide_staged, wide_self, L"" FP_UPDATE_SERVICE) < 0) {
@@ -421,7 +453,7 @@ void fp_update_cleanup(void) {
         if(errno || !pid || (wcscmp(end,L".exe") && wcscmp(end,L".exe.old") && wcscmp(end,L".exe.new")))continue;
         HANDLE process=OpenProcess(SYNCHRONIZE,FALSE,(DWORD)pid);
         if(process){DWORD state=WaitForSingleObject(process,0);CloseHandle(process);if(state!=WAIT_OBJECT_0)continue;}
-        else if(GetLastError()!=ERROR_INVALID_PARAMETER)continue; /* access denied means possibly active */
+        else if(GetLastError()!=ERROR_INVALID_PARAMETER)continue;
         wchar_t path[4200];
         if(swprintf(path,4200,L"%ls%ls",directory,name)>0)DeleteFileW(path);
     }while(FindNextFileW(search,&entry));
@@ -437,13 +469,17 @@ int fp_update_own_path(char *out, size_t length) {
     char resolved[4096];
     if (!realpath(buffer, resolved))
         return -1;
-    snprintf(out, length, "%s", resolved);
-    return 0;
+    int n = snprintf(out, length, "%s", resolved);
+    return n >= 0 && (size_t)n < length ? 0 : -1;
 #else
     ssize_t used = readlink("/proc/self/exe", out, length - 1);
     if (used <= 0 || (size_t)used >= length - 1)
         return -1;
     out[used] = 0;
+    static const char deleted[] = " (deleted)";
+    size_t dlen = sizeof(deleted) - 1;
+    if ((size_t)used > dlen && !strcmp(out + used - dlen, deleted))
+        out[used - dlen] = 0;
     return 0;
 #endif
 }
@@ -451,8 +487,8 @@ int fp_update_stage_path(char *out, size_t length) {
 #ifdef __ANDROID__
     if (!*update_stage_dir)
         return -1;
-    snprintf(out, length, "%s/fastp2p-update.apk", update_stage_dir);
-    return 0;
+    int n = snprintf(out, length, "%s/fastp2p-update.apk", update_stage_dir);
+    return n >= 0 && (size_t)n < length ? 0 : -1;
 #else
     char directory[128];
     snprintf(directory, sizeof(directory), FP_UPDATE_TEMP_PREFIX "%ld-XXXXXX", (long)getpid());
@@ -640,7 +676,6 @@ static int exchange_executables(const char *own, const char *staged) {
 #endif
 }
 
-/* Keep the install path populated across interruption and all error paths. */
 int fp_update_swap_files(const char *own, const char *staged, const char *previous,
                          char *rollback, size_t rollback_length, char *error,
                          size_t error_length) {
@@ -654,9 +689,6 @@ int fp_update_swap_files(const char *own, const char *staged, const char *previo
     rollback[0] = 0;
     const char *retired = staged;
     if (exchange_executables(own, staged)) {
-        /* Some filesystems and kernels cannot exchange entries. A hard link
-         * preserves the old inode without reserving a second image. A copy is
-         * required only if the filesystem also rejects the hard link. */
         if (backup_executable(own, backup)) {
             update_error(error, error_length, "cannot save the previous build", errno);
             return -1;
@@ -689,8 +721,6 @@ int fp_update_apply(const char *staged, char *error, size_t error_length) {
         return -1;
     }
     fp_update_discard(staged);
-    /* /tmp can be mounted noexec. Only execute the verified image after moving
-     * it to the filesystem from which the client will actually run. */
     if (probe_executable(adjacent)) {
         unlink(adjacent);
         set_error(error, error_length, "package cannot run as a fastp2p executable");
@@ -703,8 +733,6 @@ int fp_update_apply(const char *staged, char *error, size_t error_length) {
         return -1;
     }
     snprintf(pending_update.target, sizeof(pending_update.target), "%s", own);
-    /* Flush the directory entries before the running process gives up the old
-     * image. Some POSIX filesystems do not support syncing a directory. */
     char *slash = strrchr(own, '/');
     slash[1] = 0;
     int directory = open(own, O_RDONLY | O_DIRECTORY | O_CLOEXEC);

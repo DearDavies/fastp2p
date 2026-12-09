@@ -2,7 +2,6 @@
 #define FASTP2P_UTF8_H
 #include <stddef.h>
 #include <stdint.h>
-/* Unicode scalar UTF-8, excluding overlong encodings and surrogate codepoints. */
 static inline int fp_utf8_valid(const unsigned char *data,size_t len) {
     for(size_t i=0;i<len;) {
         unsigned lead=data[i++],remaining;uint32_t value,minimum;

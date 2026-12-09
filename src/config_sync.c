@@ -1,4 +1,3 @@
-/* CLI host adapter: the reusable C library never owns filesystem policy. */
 #include "config_sync.h"
 #include "config_internal.h"
 #include "config_merge.h"
@@ -17,6 +16,7 @@ static struct {
     uint64_t revision,deadline,reload_at;
     int machine,pending,reload,online;
 } sync_state;
+static int boot_rejection_cleared;
 static json_object *get(json_object *root,const char *key) {
     json_object *value=NULL;if(root)json_object_object_get_ex(root,key,&value);return value;
 }
@@ -40,8 +40,6 @@ static json_object *metadata(json_object *root) {
     return value;
 }
 static int save(const char *path,json_object *root) {
-    /* Indented JSON: the operator reads and edits this file, and the parser
-     * does not care about whitespace. */
     char *text=fp_profile_pretty(root);
     if(!text)return -1;
     int result=sync_state.machine?fastp2p_profile_write_machine(path,text):fastp2p_profile_write(path,text);
@@ -57,12 +55,11 @@ static int rollback(void) {
     if(!sync_state.pending||!sync_state.rollback)return 0;
     json_object *root=NULL;if(json_object_deep_copy(sync_state.rollback,&root,NULL))return 0;
     json_object *meta=metadata(root);
-    json_object_object_add(meta,"pending",json_object_new_boolean(0));
-    /* Do not remember the revision as rejected: the reason it failed to start may have
-     * been a network error, and a remembered rejection blocks the identical retry for
-     * good - the gateway keeps sending the same revision until it is accepted. */
-    json_object_object_del(meta,"rejectedRevision");
-    json_object_object_del(meta,"rejectedDigest");
+    if(meta) {
+        json_object_object_add(meta,"pending",json_object_new_boolean(0));
+        json_object_object_add(meta,"rejectedRevision",json_object_new_uint64(sync_state.revision));
+        json_object_object_add(meta,"rejectedDigest",json_object_new_string(sync_state.digest));
+    }
     int result=save(sync_state.path,root);json_object_put(root);
     if(result) {fputs("Cannot restore the previous configuration.\n",stderr);return 0;}
     sync_state.pending=sync_state.reload=0;
@@ -73,25 +70,16 @@ static int rollback(void) {
 static int rule_field(const char *key) {
     return !strcmp(key, "apps") || !strcmp(key, "socks5");
 }
-/* network subkeys the running client can adopt without being rebuilt. TCPSTUNServers is
- * included: its parser only stores text, and the step loop resolves the destinations on
- * its next tick, so a pushed change never blocks the control channel. */
 static int hot_network_field(const char *key) {
     return !strcmp(key, "UDPSTUNServers") || !strcmp(key, "TCPSTUNServers") ||
            !strcmp(key, "TCPNatProbe") || !strcmp(key, "AutoPortMapping");
 }
-/* Everything the running client can pick up in place: the rules, the overlay section and
- * a handful of per-machine probes. The remaining fields describe the connection itself
- * (gateway endpoint, token, node identity, certificate, listener port), so a change
- * there still has to rebuild the instance. Comparing in both directions catches a key
- * that one side has and the other does not. */
 static int unchanged_outside_hot(json_object *a, json_object *b) {
     json_object_object_foreach(a, key, value) {
         json_object *other = NULL;
         if (!strcmp(key, META))
             continue;
         if (!strcmp(key, "network")) {
-            /* Inside network only the hot subkeys may differ. */
             if (!json_object_is_type(value, json_type_object))
                 return 0;
             json_object_object_get_ex(b, key, &other);
@@ -113,17 +101,11 @@ static int unchanged_outside_hot(json_object *a, json_object *b) {
     }
     return 1;
 }
-/* How many entries a witness list holds after the merge: the number an oversized list shows up
- * as in the applied-configuration line below. */
 static unsigned list_count(json_object *network, const char *key) {
     json_object *list = get(network, key);
     return list && json_object_is_type(list, json_type_array)
                ? (unsigned)json_object_array_length(list) : 0;
 }
-/* One line per applied push. A push that only touched hot knobs is applied in place and keeps
- * the session; anything else reloads the instance. Which of the two happened, how big the
- * document was and how many witnesses it asked for are what a reconnect loop has to be read
- * against. */
 static void log_applied(fastp2p_client *client, uint64_t revision, size_t bytes, int hot,
                         json_object *next) {
     if (!client)
@@ -135,11 +117,6 @@ static void log_applied(fastp2p_client *client, uint64_t revision, size_t bytes,
              list_count(network, "UDPSTUNServers"), list_count(network, "TCPSTUNServers"));
     fp_client_event(client, note);
 }
-/* A profile that could not be written used to be silent here while the acknowledgement still
- * said "applied": the gateway then stopped resending the revision and the node kept running the
- * old settings - on Android, where the private directory is not always writable by the service,
- * that is exactly what happened. The failure is named once (last path component only) and the
- * caller turns it into a failed acknowledgement. */
 static void log_save_failure(fastp2p_client *client, const char *path, int error) {
     const char *leaf = path ? path : "";
     const char *slash = strrchr(leaf, '/');
@@ -154,8 +131,6 @@ static void log_save_failure(fastp2p_client *client, const char *path, int error
     fprintf(stderr, "%s\n", note);
     fp_client_event(client, note);
 }
-/* The verdict of the document check, right where it happens: "the push arrived and nothing
- * followed" has to be readable as either a refusal or a bug in the path. */
 static void log_validate(fastp2p_client *client, uint64_t revision, int result) {
     char note[128];
     snprintf(note, sizeof(note), "config: validate result=%d revision=%llu", result,
@@ -168,18 +143,12 @@ static json_object *section(json_object *root, const char *key) {    json_object
         json_object_object_get_ex(root, key, &value);
     return value;
 }
-/* True when both are absent, or both present and equal. */
 static int section_equal(json_object *a, json_object *b, const char *key) {
     json_object *left = section(a, key), *right = section(b, key);
     if (!left || !right)
         return left == right;
     return json_object_equal(left, right) ? 1 : 0;
 }
-/* Adopt the probe servers and the router-mapping switch. Each setter only retargets the
- * next measurement (no sockets are opened here), so applying them cannot leave the
- * client half-converted; the mapping worker itself is started or stopped by the step
- * loop, because joining its thread inside this callback would stall the event loop.
- * Only fields that really changed are touched, so a routine push does no work at all. */
 static void apply_runtime_knobs(fastp2p_client *client, json_object *next, json_object *active) {
     json_object *network = section(next, "network"), *running = section(active, "network");
     if (!section_equal(network, running, "UDPSTUNServers") &&
@@ -216,9 +185,6 @@ static int update_metadata(json_object *root, uint64_t revision, const char *has
 static int receive(const char *fields,uint64_t revision,void *user) {
     fastp2p_client *client = user;
     {
-        /* Entry record. A push that arrives and then leaves no line is indistinguishable from
-         * one that never arrived, which is how a node kept the old settings while the console
-         * showed the new list. bytes is the payload as sent, before any merge. */
         char note[192];
         snprintf(note, sizeof(note), "config: push received revision=%llu bytes=%llu",
                  (unsigned long long)revision, (unsigned long long)strlen(fields));
@@ -226,8 +192,6 @@ static int receive(const char *fields,uint64_t revision,void *user) {
         fp_client_event(client, note);
     }
     if(!sync_state.path[0]||!sync_state.active||sync_state.reload||strlen(fields)>65536) {
-        /* The branch that used to be silent: a client whose sync never bound - no profile path,
-         * or a profile that could not be read - drops every push right here. */
         char note[192];
         snprintf(note, sizeof(note), "config: push dropped (%s) revision=%llu",
                  !sync_state.path[0] ? "no profile path" :
@@ -258,8 +222,6 @@ static int receive(const char *fields,uint64_t revision,void *user) {
     }
     const char *text = json_object_to_json_string_ext(next, JSON_C_TO_STRING_PLAIN);
     if(json_object_equal(next,sync_state.active)) {
-        /* Nothing to do, but say so: a push that produces no line at all was indistinguishable
-         * from a platform where the profile cannot be written. */
         char note[192];
         snprintf(note, sizeof(note),
                  "config: push ignored (identical to running state) revision=%llu",
@@ -270,28 +232,23 @@ static int receive(const char *fields,uint64_t revision,void *user) {
         result=0;
         goto done;
     }
-    /* A push that only touches what the running client can adopt is applied in place:
-     * the rules, the overlay section, the probe servers and the router-mapping switch.
-     * The gate compares against the file just read, so an operator edit does not demote
-     * a hot push to a full reload; what is actually re-applied is decided against
-     * sync_state.active, which is what runs today. */
     int hot = sync_state.online && !sync_state.pending &&
-              unchanged_outside_hot(next, current) && unchanged_outside_hot(current, next);
+              unchanged_outside_hot(next, sync_state.active) &&
+              unchanged_outside_hot(sync_state.active, next);
     json_object *next_sdwan = section(next, "sdwan");
+    json_object *cur_sdwan = section(sync_state.active, "sdwan");
     int has_sdwan = next_sdwan && json_object_is_type(next_sdwan, json_type_object);
-    int sdwan_changed = has_sdwan && !section_equal(next, sync_state.active, "sdwan");
+    int cur_has_sdwan = cur_sdwan && json_object_is_type(cur_sdwan, json_type_object);
+    int sdwan_changed = !section_equal(next, sync_state.active, "sdwan") && (has_sdwan || cur_has_sdwan);
     int rules_changed = !section_equal(next, sync_state.active, "apps") ||
                         !section_equal(next, sync_state.active, "socks5");
     if (hot) {
-        /* Validate the whole document before adopting any part of it: a field the parser
-         * refuses must not leave the running client half-converted. */
         result = fp_config_validate_json(text);
         log_validate(client, revision, result);
         if (result) {
             fprintf(stderr, "Gateway configuration validation failed (%d).\n", result);
             goto done;
         }
-        apply_runtime_knobs(client, next, sync_state.active);
         if (rules_changed) {
             result = fp_client_rules_prepare(client, text, &rules);
             if (result) {
@@ -299,35 +256,29 @@ static int receive(const char *fields,uint64_t revision,void *user) {
                 goto done;
             }
         }
-        if (sdwan_changed) {
-            char detail[96] = "";
-            if (fp_client_sdwan_reconfigure(client, next_sdwan, detail, sizeof(detail))) {
-                /* The section was refused: take the reload path, which reports the
-                 * rejection the way every other configuration error is reported. */
-                fprintf(stderr, "Gateway SD-WAN section was refused; reloading the instance instead.\n");
-                goto reload;
-            }
+        if (update_metadata(next, revision, hash, 0) || save(sync_state.path, next)) {
+            int error = errno;
+            log_save_failure(client, sync_state.path, error);
+            result = FASTP2P_EIO;
+            goto done;
         }
-        /* The running client has the pushed settings from here on: the probe servers, the
-         * mapping switch, the rules and the overlay section were all handed over above. The
-         * acknowledgement and the log say that before persistence is attempted, because a
-         * profile that cannot be written is a durability problem, not an application one - and
-         * reporting it as "applied" is what let the gateway stop resending a revision the node
-         * was only running in memory. */
+        apply_runtime_knobs(client, next, sync_state.active);
         if (rules) {
             fp_client_rules_commit(rules);
             rules = NULL;
         }
-        log_applied(client, revision, strlen(text), 1, next);
-        if (update_metadata(next, revision, hash, 0) || save(sync_state.path, next)) {
-            int error = errno;
-            log_save_failure(client, sync_state.path, error);
-            /* Nothing is remembered as applied: the next push of this revision re-applies it,
-             * which is idempotent, and the gateway is told the truth. */
-            result = FASTP2P_EIO;
-            goto done;
+        if (sdwan_changed) {
+            if (has_sdwan) {
+                char detail[96] = "";
+                if (fp_client_sdwan_reconfigure(client, next_sdwan, detail, sizeof(detail))) {
+                    fprintf(stderr, "Gateway SD-WAN section was refused; reloading the instance instead.\n");
+                    goto reload;
+                }
+            } else if (cur_has_sdwan) {
+                fp_client_sdwan_disable(client);
+            }
         }
-        /* All fallible work is done. No step can run between save and commit. */
+        log_applied(client, revision, strlen(text), 1, next);
         json_object_put(sync_state.active);
         sync_state.active = json_object_get(next);
         sync_state.revision = revision;
@@ -338,8 +289,6 @@ static int receive(const char *fields,uint64_t revision,void *user) {
         goto done;
     }
 reload:
-    /* A new gateway endpoint, token, node identity, certificate or listener port still
-     * needs a fresh instance, so those reload the whole client. */
     result=fp_config_validate_json(text);
     log_validate(client, revision, result);
     if(result) {fprintf(stderr,"Gateway configuration validation failed (%d).\n",result);goto done;}
@@ -365,19 +314,9 @@ done:
     if(next)json_object_put(next);
     return result;
 }
-/* Write the node name the gateway assigned into the profile, once. The name is only
- * known after login, so a document parsed before that carries the hostname instead -
- * and every decision that compares the assigned name with a configuration value
- * (which node is the SD-WAN hub, which peer a rule slot belongs to) is then wrong.
- * Persisting it here makes the next parse - including the validator that runs on every
- * pushed document - start from the right name. */
 int fp_config_sync_persist_node(const char *node) {
     if (!sync_state.path[0] || !node || !*node)
         return -1;
-    /* Read through the same helper the writer below uses: a machine-scope Windows
-     * profile is "FPD1" + DPAPI, so a raw fopen + JSON parse only ever saw
-     * ciphertext there and the assigned name was never persisted.  The helper also
-     * keeps the 1 MiB bound this function used to duplicate on the stack. */
     json_object *root = fastp2p_profile_read(sync_state.path);
     if (!root || !json_object_is_type(root, json_type_object)) {
         if (root)
@@ -394,16 +333,17 @@ int fp_config_sync_persist_node(const char *node) {
         }
     }
     const char *current = string(network, "NodeHint");
-    if (!strcmp(current, node)) {
-        json_object_put(root);
-        return 0;
+    int saved = 0;
+    if (strcmp(current, node)) {
+        json_object_object_add(network, "NodeHint", json_object_new_string(node));
+        saved = save(sync_state.path, root);
     }
-    /* A hint, not a claim: the profile keeps logging in automatically (the gateway
-     * resolves the name from the device) while local code comparing names - the SD-WAN
-     * centre above all - starts from the name the gateway actually assigns. */
-    json_object_object_add(network, "NodeHint", json_object_new_string(node));
-    int saved = save(sync_state.path, root);
     json_object_put(root);
+    if (!saved && sync_state.active) {
+        json_object *active_net = get(sync_state.active, "network");
+        if (json_object_is_type(active_net, json_type_object))
+            json_object_object_add(active_net, "NodeHint", json_object_new_string(node));
+    }
     return saved;
 }
 
@@ -412,18 +352,18 @@ int fp_config_sync_bind(fastp2p_client *client,const char *path,json_object *act
     if(sync_state.path[0]&&strcmp(sync_state.path,path))fp_config_sync_close();
     snprintf(sync_state.path,sizeof(sync_state.path),"%s",path);
     snprintf(sync_state.previous,sizeof(sync_state.previous),"%s.previous",path);
-    char machine[4096];sync_state.machine=fastp2p_service_supported()&&!fastp2p_service_profile(machine)&&!strcmp(machine,path);
+    char machine[4096];sync_state.machine=fastp2p_service_supported()&&!fastp2p_service_profile(machine)&&fastp2p_paths_equal(machine,path);
     if(sync_state.active)json_object_put(sync_state.active);
     sync_state.active=json_object_get(active);sync_state.online=0;sync_state.reload=0;
     json_object *meta=get(active,META);
-    /* A "rejected" marker only describes the run that rejected it: the reason may have
-     * been a network failure, and leaving it on disk blocks the identical revision for
-     * good, because the gateway keeps resending it until it is accepted. */
-    if(meta&&(integer(meta,"rejectedRevision")||*string(meta,"rejectedDigest"))) {
-        json_object_object_del(meta,"rejectedRevision");
-        json_object_object_del(meta,"rejectedDigest");
-        if(save(path,active))fputs("Cannot clear the stale configuration rejection.\n",stderr);
-        else fputs("Cleared a stale configuration rejection marker.\n",stderr);
+    if(!boot_rejection_cleared) {
+        boot_rejection_cleared = 1;
+        if(meta&&(integer(meta,"rejectedRevision")||*string(meta,"rejectedDigest"))) {
+            json_object_object_del(meta,"rejectedRevision");
+            json_object_object_del(meta,"rejectedDigest");
+            if(save(path,active))fputs("Cannot clear the stale configuration rejection.\n",stderr);
+            else fputs("Cleared a stale configuration rejection marker.\n",stderr);
+        }
     }
     if(json_object_get_boolean(get(meta,"pending"))) {
         if(!sync_state.rollback)sync_state.rollback=fastp2p_profile_read(sync_state.previous);
@@ -434,6 +374,7 @@ int fp_config_sync_bind(fastp2p_client *client,const char *path,json_object *act
     if(!client)return 0;
     if(!fastp2p_profile_writable(path)) {
         fputs("Profile is not writable; managed configuration pushes are disabled.\n",stderr);
+        fastp2p_client_set_config_handler(client, NULL, NULL);
         return 0;
     }
     return fastp2p_client_set_config_handler(client, receive, client);
@@ -442,8 +383,6 @@ void fp_config_sync_online(uint16_t public_port) {
     sync_state.online=1;
     if(!sync_state.active||sync_state.reload)return;
     json_object *network=get(sync_state.active,"network");
-    /* Installed clients keep their first successfully reported port for the
-     * firewall rule. Re-read before adding it so an operator edit wins. */
     json_object *current=NULL;
     if(public_port && !integer(network,"PublicIPPort") &&
        !strcmp(string(sync_state.active,"product"),"fastp2p") &&
@@ -478,4 +417,5 @@ void fp_config_sync_close(void) {
     if(sync_state.active)json_object_put(sync_state.active);
     if(sync_state.rollback)json_object_put(sync_state.rollback);
     memset(&sync_state,0,sizeof(sync_state));
+    boot_rejection_cleared = 0;
 }

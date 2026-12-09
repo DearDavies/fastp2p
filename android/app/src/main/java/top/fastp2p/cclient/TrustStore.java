@@ -13,8 +13,6 @@ final class TrustStore {
     private TrustStore() {}
     static String resolve(Context context, String customCa) throws Exception {
         if (!customCa.isEmpty()) return customCa;
-        // Android 14+ moves roots into an updatable Conscrypt APEX. Export the
-        // platform store instead of relying on a hard-coded filesystem location.
         KeyStore store = KeyStore.getInstance("AndroidCAStore"); store.load(null);
         StringBuilder pem = new StringBuilder();
         Enumeration<String> aliases = store.aliases();

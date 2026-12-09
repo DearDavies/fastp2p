@@ -3,9 +3,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* One rendering buffer per kind. A unit is a few hundred bytes, so a fixed
- * buffer keeps this translation unit free of allocation policy and of the
- * snprintf(NULL, 0, ...) idiom that MSVC does not implement. */
 #define UNIT_SPACE 4096
 
 int fp_service_kind(const char *name) {
@@ -50,16 +47,9 @@ static char *duplicate(const char *text) {
     return copy;
 }
 
-/* Full path of the client plus the one command line every manager starts. The
- * profile is a fixed system path, so it is safe to place it unquoted; the
- * arguments are deliberately identical to what the old shell controller wrote,
- * which keeps an installed node's unit unchanged across this release. */
 static int render(int kind, const char *binary, const char *profile, char *out, size_t length) {
     switch (kind) {
     case FP_SERVICE_SYSTEMD:
-        /* ProtectSystem=full rather than the version-dependent strict: full is
-         * understood by every systemd, and the client only writes below its own
-         * directories and /tmp. */
         return snprintf(out, length,
                         "[Unit]\n"
                         "Description=FastP2P client\n"
@@ -75,7 +65,7 @@ static int render(int kind, const char *binary, const char *profile, char *out, 
                         "NoNewPrivileges=true\n"
                         "ProtectSystem=full\n"
                         "ProtectHome=true\n"
-                        "ReadWriteDirectories=/usr/local/fastp2p /etc/fastp2p /tmp\n"
+                        "ReadWriteDirectories=/usr/local/fastp2p /etc/fastp2p /tmp -/etc/resolv.conf\n"
                         "\n"
                         "[Install]\n"
                         "WantedBy=multi-user.target\n",
@@ -111,8 +101,6 @@ static int render(int kind, const char *binary, const char *profile, char *out, 
                         "depend() { need net; }\n",
                         binary, profile) < (int)length;
     case FP_SERVICE_LAUNCHD:
-        /* No StandardOutPath: --background already redirects the client's own
-         * streams to /tmp/fastp2p/fastp2p.log and rotates them. */
         return snprintf(out, length,
                         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "

@@ -58,7 +58,13 @@ int op_socks_address(const uint8_t *p, size_t n, char host[256], uint16_t *port)
 }
 int op_socks_step(op_socks *s, const uint8_t *p, size_t n, size_t *used, const char *user,
                   const char *password, uint8_t out[OP_SOCKS_MAX_REPLY], size_t *out_len) {
+    if (!s || !used || !out_len || !out || (!p && n))
+        return -1;
     *used = *out_len = 0;
+    if (!user)
+        user = "";
+    if (!password)
+        password = "";
     if (s->state == SOCKS_GREETING) {
         if (n < 2)
             return 0;
@@ -66,7 +72,7 @@ int op_socks_step(op_socks *s, const uint8_t *p, size_t n, size_t *used, const c
             return -1;
         if (n < (size_t)p[1] + 2)
             return 0;
-        unsigned method = *user ? 2 : 0;
+        unsigned method = (*user || *password) ? 2 : 0;
         int found = 0;
         for (unsigned i = 0; i < p[1]; ++i)
             if (p[i + 2] == method)
@@ -75,13 +81,15 @@ int op_socks_step(op_socks *s, const uint8_t *p, size_t n, size_t *used, const c
         out[1] = found ? (uint8_t)method : 255;
         *out_len = 2;
         *used = (size_t)p[1] + 2;
+        if (!found)
+            return -1;
         s->state = method ? SOCKS_AUTH : SOCKS_REQUEST;
-        return found ? 1 : -1;
+        return 1;
     }
     if (s->state == SOCKS_AUTH) {
         if (n < 2)
             return 0;
-        if (p[0] != 1 || !p[1])
+        if (p[0] != 1)
             return -1;
         size_t ulen = p[1], plen_offset = 2 + ulen;
         if (n <= plen_offset)
@@ -89,15 +97,17 @@ int op_socks_step(op_socks *s, const uint8_t *p, size_t n, size_t *used, const c
         size_t plen = p[plen_offset], total = plen_offset + 1 + plen;
         if (n < total)
             return 0;
-        int ok = plen && strlen(user) == ulen && strlen(password) == plen &&
-                 !CRYPTO_memcmp(p + 2, user, ulen) &&
-                 !CRYPTO_memcmp(p + plen_offset + 1, password, plen);
+        int ok = (*user || *password) && strlen(user) == ulen && strlen(password) == plen &&
+                 (!ulen || !CRYPTO_memcmp(p + 2, user, ulen)) &&
+                 (!plen || !CRYPTO_memcmp(p + plen_offset + 1, password, plen));
         out[0] = 1;
         out[1] = ok ? 0 : 1;
         *out_len = 2;
         *used = total;
+        if (!ok)
+            return -1;
         s->state = SOCKS_REQUEST;
-        return ok ? 1 : -1;
+        return 1;
     }
     if (s->state == SOCKS_REQUEST) {
         if (n < 4)

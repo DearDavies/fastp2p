@@ -41,6 +41,7 @@ final class SdwanTun implements AutoCloseable {
         final String address;
         final String dns;
         final boolean dnsRouted;
+        final boolean exportingSubnet;
         final List<String> routes = new ArrayList<>();
         Plan(JSONObject config) throws Exception {
             address = ipv4(config.getString("Address"));
@@ -53,6 +54,7 @@ final class SdwanTun implements AutoCloseable {
                 for (int i = 0; i < ownNets.length(); ++i)
                     localRoutes.add(prefixOrIp(ownNets.getString(i)));
             }
+            exportingSubnet = !localRoutes.isEmpty();
             List<String> skippedRoutes = new ArrayList<>();
             JSONArray peers = config.getJSONArray("Peers");
             if (peers.length() == 0 || peers.length() > 32) throw new IllegalArgumentException("对端节点数量无效");
@@ -220,7 +222,8 @@ final class SdwanTun implements AutoCloseable {
         String command = "CLASSPATH=" + apk + " exec /system/bin/app_process64 /system/bin "
                 + RootTunBridge.class.getName() + " " + apk + " " + shellWord(Build.SUPPORTED_64_BIT_ABIS[0])
                 + " " + shellWord(name) + " " + android.os.Process.myUid() + " " + shellWord(plan.address)
-                + " " + shellWord(plan.dns != null ? plan.dns : "-");
+                + " " + shellWord(plan.dns != null ? plan.dns : "-")
+                + " " + (plan.exportingSubnet ? "1" : "0");
         for (String route : plan.routes) command += " " + shellWord(route);
         Process process = null;
         LocalSocket connection = null;
@@ -236,7 +239,7 @@ final class SdwanTun implements AutoCloseable {
             if (Os.poll(new StructPollfd[]{ready}, 8000) != 1 || (ready.revents & OsConstants.POLLIN) == 0)
                 return null;
             connection = server.accept();
-            connection.setSoTimeout(8000);
+            connection.setSoTimeout(15000);
             if (connection.getPeerCredentials().getUid() != 0 || connection.getInputStream().read() != 1)
                 return null;
             FileDescriptor[] received = connection.getAncillaryFileDescriptors();
@@ -264,10 +267,9 @@ final class SdwanTun implements AutoCloseable {
         if (socket != null) try { socket.close(); } catch (IOException ignored) { }
         if (process == null) return;
         try {
-            // A connected helper owns policy rules. Let it remove them after EOF.
-            if (!process.waitFor(3, TimeUnit.SECONDS) && socket == null) process.destroyForcibly();
+            if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly();
         } catch (InterruptedException error) {
-            if (socket == null) process.destroyForcibly();
+            process.destroyForcibly();
             Thread.currentThread().interrupt();
         }
     }
@@ -275,9 +277,10 @@ final class SdwanTun implements AutoCloseable {
     boolean setRootDns(boolean enable) {
         if (!root || socket == null) return false;
         try {
+            socket.setSoTimeout(6000);
             socket.getOutputStream().write(enable ? 2 : 3);
             socket.getOutputStream().flush();
-            return true;
+            return socket.getInputStream().read() == 1;
         } catch (IOException error) {
             return false;
         }

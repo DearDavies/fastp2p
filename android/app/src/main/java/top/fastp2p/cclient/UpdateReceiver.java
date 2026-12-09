@@ -10,7 +10,6 @@ import android.content.Intent;
 import android.content.pm.PackageInstaller;
 import android.os.Build;
 
-/** Receives the system installer's verdict and drops the staged package. */
 public final class UpdateReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -43,7 +42,6 @@ public final class UpdateReceiver extends BroadcastReceiver {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (manager != null) manager.cancel("fastp2p-install", session);
         if (status != PackageInstaller.STATUS_SUCCESS) {
-            // Keep the package so the operator can retry from the console.
             return;
         }
         UpdateInstaller.discardStagedPackage(context);

@@ -60,6 +60,18 @@ public final class SdwanActivity extends Activity {
 
     private void validate(JSONObject sdwan) throws Exception {
         JSONObject profile = new JSONObject(SecretStore.config(this)).put("sdwan", sdwan);
+        String source = Bootstrap.digest(SecretStore.gatewayIdentity(this) + "\n" + SecretStore.token(this));
+        JSONObject saved = new JSONObject(SecretStore.managed(this));
+        if (source.equals(saved.optString("source"))) {
+            JSONObject active = saved.optBoolean("rejected")
+                    ? saved.optJSONObject("fallback") : saved.optJSONObject("fields");
+            if (active != null) {
+                if (active.has("apps") && !active.isNull("apps"))
+                    profile.put("apps", active.get("apps"));
+                if (active.has("socks5") && !active.isNull("socks5"))
+                    profile.put("socks5", active.get("socks5"));
+            }
+        }
         String ca = profile.has("CACertBuiltin") ? null
                 : TrustStore.resolve(this, SecretStore.ca(this));
         long handle = NativeClient.create(profile.toString().getBytes(StandardCharsets.UTF_8),
@@ -71,6 +83,9 @@ public final class SdwanActivity extends Activity {
     public void onNativeEvent(int type, int state, int code, String id, String message) { }
 
     private void reload() {
+        if (!SecretStore.enrolled(this)
+                || (!FastP2PService.running && !SecretStore.preferences(this).getBoolean("enabled", false)))
+            return;
         startForegroundService(new Intent(this, FastP2PService.class).setAction(FastP2PService.RECONFIGURE));
     }
 

@@ -18,7 +18,6 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 import org.json.JSONObject;
 
-/** App-private configuration, atomically encrypted with Android Keystore AES-GCM. */
 final class SecretStore {
     private static final String ALIAS = "fastp2p-client-token-v1";
     private static final int IV_BYTES = 12;

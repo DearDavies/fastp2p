@@ -7,9 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Sealed tunnel body: [u64 big-endian sequence][ciphertext][16-byte tag].
- * The sequence is public; it selects the nonce and drives replay detection.
- * Only a valid tag lets the receiver advance its window. */
 #define SEAL_HEADER 8
 
 static void put64(uint8_t *p, uint64_t v) {
@@ -38,7 +35,6 @@ static int hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *data, 
         return -1;
     return 0;
 }
-/* RFC 5869 extract, then one 32-byte expand block (T(1) only, info <= 64). */
 static int hkdf(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, size_t ikm_len,
                 const char *info, uint8_t out[32]) {
     uint8_t prk[32], block[65];
@@ -57,6 +53,8 @@ static int hkdf(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, size_t
 int fp_crypto_init(fp_crypto *c, const uint8_t secret[FP_SESSION_SECRET], uint64_t session,
                    uint64_t initiator_id, uint64_t responder_id, int local_initiator) {
     uint8_t salt[24], a2b[32], b2a[32];
+    if (!c)
+        return -1;
     memset(c, 0, sizeof(*c));
     if (!secret)
         return -1;
@@ -97,15 +95,18 @@ static int gcm(int encrypt, const uint8_t key[32], const uint8_t nonce[12], cons
         !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) ||
         !EVP_CipherInit_ex(ctx, NULL, NULL, key, nonce, encrypt))
         goto done;
+    uint8_t dummy = 0;
+    const uint8_t *src = len ? in : &dummy;
+    uint8_t *dst = len ? out : &dummy;
     if (!EVP_CipherUpdate(ctx, NULL, &n, aad, FP_AAD) ||
-        !EVP_CipherUpdate(ctx, out, &n, in, (int)len))
+        (len && !EVP_CipherUpdate(ctx, dst, &n, src, (int)len)))
         goto done;
     if (encrypt) {
-        if (!EVP_CipherFinal_ex(ctx, out + n, &tail) ||
+        if (!EVP_CipherFinal_ex(ctx, dst + n, &tail) ||
             !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, FP_TAG, tag))
             goto done;
     } else if (!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, FP_TAG, (void *)tag) ||
-               !EVP_CipherFinal_ex(ctx, out + n, &tail)) {
+               !EVP_CipherFinal_ex(ctx, dst + n, &tail)) {
         goto done;
     }
     ok = 1;
@@ -138,8 +139,16 @@ static void replay_mark(fp_crypto *c, uint64_t seq) {
 int fp_seal(fp_crypto *c, uint16_t sub, uint64_t overlay, const void *in, size_t len, uint8_t *out,
             size_t capacity, size_t *written) {
     uint8_t nonce[12] = {0}, aad[FP_AAD];
-    if (!c || c->broken || c->tx_seq == UINT64_MAX || capacity < len + SEAL_HEADER + FP_TAG)
+    if (!c || !out || !written || (len && !in) || c->broken || c->tx_seq == UINT64_MAX ||
+        len > SIZE_MAX - SEAL_HEADER - FP_TAG || capacity < len + SEAL_HEADER + FP_TAG)
         return -1;
+    if (len) {
+        const uint8_t *inp = in;
+        uintptr_t in_s = (uintptr_t)inp, in_e = in_s + len;
+        uintptr_t out_s = (uintptr_t)out, out_e = out_s + len + SEAL_HEADER + FP_TAG;
+        if (out_s < in_e && in_s < out_e)
+            return -1;
+    }
     put64(out, c->tx_seq);
     put64(nonce + 4, c->tx_seq);
     make_aad(aad, sub, overlay);
@@ -151,26 +160,29 @@ int fp_seal(fp_crypto *c, uint16_t sub, uint64_t overlay, const void *in, size_t
     *written = len + SEAL_HEADER + FP_TAG;
     return 0;
 }
-/* Returns 0 on success, -1 for a duplicate/stale frame (drop it), and -2 when
- * authentication fails (the tunnel must be torn down). */
 int fp_open(fp_crypto *c, uint16_t sub, uint64_t overlay, const void *in, size_t len, uint8_t *out,
             size_t capacity, size_t *written) {
     uint8_t nonce[12] = {0}, aad[FP_AAD];
-    if (!c || c->broken || len < SEAL_HEADER + FP_TAG)
+    if (!c || !in || !written || c->broken || len < SEAL_HEADER + FP_TAG)
         return -2;
     const uint8_t *p = in;
     size_t body = len - SEAL_HEADER - FP_TAG;
-    if (capacity < body)
+    if (capacity < body || (body && !out))
         return -2;
+    if (body) {
+        uintptr_t in_s = (uintptr_t)p, in_e = in_s + len;
+        uintptr_t out_s = (uintptr_t)out, out_e = out_s + body;
+        if (out_s < in_e && in_s < out_e)
+            return -2;
+    }
     uint64_t seq = get64(p);
     if (!replay_ok(c, seq))
         return -1;
     put64(nonce + 4, seq);
     make_aad(aad, sub, overlay);
     if (gcm(0, c->rx, nonce, aad, p + SEAL_HEADER, body, out, (uint8_t *)p + len - FP_TAG)) {
-        /* GCM releases plaintext before the tag is checked; never let a caller
-         * observe unauthenticated bytes. */
-        OPENSSL_cleanse(out, body);
+        if (body)
+            OPENSSL_cleanse(out, body);
         c->broken = 1;
         return -2;
     }
