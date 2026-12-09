@@ -204,6 +204,7 @@ static int receive(const char *fields,uint64_t revision,void *user) {
     }
     json_object *patch=json_tokener_parse(fields),*current=fastp2p_profile_read(sync_state.path),*next=NULL;
     fp_rule_update *rules = NULL;
+    char *text = NULL;
     int result=FASTP2P_EINVAL;char hash[65];digest(fields,hash);
     json_object *forbidden=NULL;
     if(!patch||!current||!*hash||json_object_object_get_ex(patch,META,&forbidden)) {
@@ -220,7 +221,14 @@ static int receive(const char *fields,uint64_t revision,void *user) {
        (!json_object_is_type(product,json_type_string)||strcmp(json_object_get_string(product),"fastp2p"))) {
         fputs("Gateway configuration product mismatch.\n",stderr);goto done;
     }
-    const char *text = json_object_to_json_string_ext(next, JSON_C_TO_STRING_PLAIN);
+    const char *raw_text = json_object_to_json_string_ext(next, JSON_C_TO_STRING_PLAIN);
+    size_t text_len = raw_text ? strlen(raw_text) : 0;
+    text = raw_text ? malloc(text_len + 1) : NULL;
+    if (!text) {
+        result = FASTP2P_ENOMEM;
+        goto done;
+    }
+    memcpy(text, raw_text, text_len + 1);
     if(json_object_equal(next,sync_state.active)) {
         char note[192];
         snprintf(note, sizeof(note),
@@ -228,7 +236,7 @@ static int receive(const char *fields,uint64_t revision,void *user) {
                  (unsigned long long)revision);
         fprintf(stderr, "%s\n", note);
         fp_client_event(client, note);
-        log_applied(client, revision, strlen(text), 1, next);
+        log_applied(client, revision, text_len, 1, next);
         result=0;
         goto done;
     }
@@ -278,7 +286,7 @@ static int receive(const char *fields,uint64_t revision,void *user) {
                 fp_client_sdwan_disable(client);
             }
         }
-        log_applied(client, revision, strlen(text), 1, next);
+        log_applied(client, revision, text_len, 1, next);
         json_object_put(sync_state.active);
         sync_state.active = json_object_get(next);
         sync_state.revision = revision;
@@ -305,9 +313,10 @@ reload:
     sync_state.pending=sync_state.reload=1;sync_state.online=0;
     sync_state.reload_at=op_monotonic_ns()+UINT64_C(200000000);
     sync_state.deadline=op_monotonic_ns()+UINT64_C(25000000000);
-    log_applied(client, revision, strlen(text), 0, next);
+    log_applied(client, revision, text_len, 0, next);
     result=1;
 done:
+    free(text);
     if (rules) fp_client_rules_abort(rules);
     if(patch)json_object_put(patch);
     if(current)json_object_put(current);
