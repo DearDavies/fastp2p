@@ -179,7 +179,11 @@ static int windows_temp_directory(wchar_t path[4096]) {
     return length > 0 && length < 4096 ? 0 : -1;
 }
 
-static int restrict_handle_acl(HANDLE handle) {
+static int restrict_file_path(WCHAR *wide_path) {
+    DWORD attributes = GetFileAttributesW(wide_path);
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return -1;
     EXPLICIT_ACCESSW entries[2] = {0};
     for (int i = 0; i < 2; ++i) {
         entries[i].grfAccessPermissions = GENERIC_ALL;
@@ -201,10 +205,11 @@ static int restrict_handle_acl(HANDLE handle) {
     PACL acl = NULL;
     if (SetEntriesInAclW(2, entries, NULL, &acl) != ERROR_SUCCESS || !acl)
         goto done;
-    if (SetSecurityInfo(handle, SE_FILE_OBJECT,
-                        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
-                            PROTECTED_DACL_SECURITY_INFORMATION,
-                        admins_sid, NULL, acl, NULL) == ERROR_SUCCESS)
+    if (SetNamedSecurityInfoW(wide_path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, admins_sid, NULL,
+                              NULL, NULL) == ERROR_SUCCESS &&
+        SetNamedSecurityInfoW(wide_path, SE_FILE_OBJECT,
+                              DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL,
+                              acl, NULL) == ERROR_SUCCESS)
         rv = 0;
     LocalFree(acl);
 done:
@@ -222,16 +227,21 @@ int fastp2p_windows_log(wchar_t path[4096]) {
         !WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8, sizeof(utf8), NULL, NULL) ||
         fastp2p_service_prepare(utf8))
         return -1;
-    HANDLE file = CreateFileW(path, FILE_READ_ATTRIBUTES | WRITE_DAC | WRITE_OWNER,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE file = CreateFileW(path, FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               NULL, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED) {
+        if (restrict_file_path(path) == 0)
+            file = CreateFileW(path, FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    }
     if (file == INVALID_HANDLE_VALUE) return -1;
     BY_HANDLE_FILE_INFORMATION info;
     int trusted = GetFileInformationByHandle(file, &info) && info.nNumberOfLinks == 1 &&
-                  !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
-                  restrict_handle_acl(file) == 0;
+                  !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
     CloseHandle(file);
-    return trusted ? 0 : -1;
+    return trusted && restrict_file_path(path) == 0 ? 0 : -1;
 }
 
 int fastp2p_service_install(const char *profile, const char *ca) {
