@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -42,12 +43,14 @@ cache=work/'downloads'
 sources=work/'sources'
 build=work/'build'/args.target
 prefix=work/'prefix'/args.target
-for p in (cache,sources,build,prefix): p.mkdir(parents=True,exist_ok=True)
 stamp=prefix/'fastp2p-dependencies.json'
 fingerprint={'sources':manifest,'recipe_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
 if stamp.exists() and json.loads(stamp.read_text())==fingerprint:
     print('Dependencies already built:',prefix)
     raise SystemExit(0)
+shutil.rmtree(build,ignore_errors=True)
+shutil.rmtree(prefix,ignore_errors=True)
+for p in (cache,sources,build,prefix): p.mkdir(parents=True,exist_ok=True)
 paths={}
 for name,item in manifest.items():
     archive=cache/item['file']
@@ -93,11 +96,11 @@ elif text.count(fixed)!=1:
 environment=os.environ.copy()
 environment['PKG_CONFIG_LIBDIR']=str(prefix/'lib/pkgconfig')
 environment['PKG_CONFIG_PATH']=str(prefix/'lib/pkgconfig')
-build_type='Release'
+build_type='MinSizeRel'
 cmake_common=['-G','Ninja','-DCMAKE_INSTALL_PREFIX='+str(prefix),
     '-DCMAKE_INSTALL_LIBDIR=lib','-DCMAKE_POSITION_INDEPENDENT_CODE=ON','-DBUILD_SHARED_LIBS=OFF','-DBUILD_TESTING=OFF',
     '-DCMAKE_NO_SYSTEM_FROM_IMPORTED=ON']
-environment['CFLAGS']='-O2 -fPIC'
+environment['CFLAGS']='-Os -g0 -fPIC -ffunction-sections -fdata-sections'
 openssl_target='linux-x86_64'
 openssl_extra=[]
 if args.target=='windows-x86_64':
@@ -106,7 +109,7 @@ if args.target=='windows-x86_64':
     environment['CC']='x86_64-w64-mingw32-gcc'
     environment['AR']='x86_64-w64-mingw32-ar'
     environment['RANLIB']='x86_64-w64-mingw32-ranlib'
-    environment['CFLAGS']='-O2 -D_WIN32_WINNT=0x0A00'
+    environment['CFLAGS']='-Os -g0 -ffunction-sections -fdata-sections -D_WIN32_WINNT=0x0A00'
 elif args.target.startswith('android-'):
     ndk=Path(args.ndk).resolve()
     if not (ndk/'build/cmake/android.toolchain.cmake').exists(): raise SystemExit('Provide --ndk or ANDROID_NDK_HOME')
@@ -117,6 +120,7 @@ elif args.target.startswith('android-'):
     environment['AR']=str(toolbin/'llvm-ar')
     environment['RANLIB']=str(toolbin/'llvm-ranlib')
     environment['CC']=str(toolbin/('aarch64-linux-android26-clang' if abi=='arm64-v8a' else 'x86_64-linux-android26-clang'))
+    environment['CFLAGS']='-Os -g0 -fPIC -ffunction-sections -fdata-sections'
     openssl_target='android-arm64' if abi=='arm64-v8a' else 'android-x86_64'
     openssl_extra=['-D__ANDROID_API__=26']
     cmake_common+=['-DCMAKE_TOOLCHAIN_FILE='+str(ndk/'build/cmake/android.toolchain.cmake'),
@@ -148,24 +152,22 @@ elif args.target.endswith('-musl'):
     environment['CC']=str(compiler)
     environment['AR']=str(archiver)
     environment['RANLIB']=str(ranlib)
-    build_type='MinSizeRel'
-    environment['CFLAGS']=('-Os -fPIC -ffunction-sections -fdata-sections '+arch_flags).strip()
+    environment['CFLAGS']=('-Os -g0 -fPIC -ffunction-sections -fdata-sections '+arch_flags).strip()
     environment['LDFLAGS']='-static'
     cmake_common+=['-DCMAKE_TOOLCHAIN_FILE='+str(project/'cmake/linux-musl.cmake'),
                    '-DFASTP2P_TARGET_ARCH='+arch,
                    '-DCMAKE_C_COMPILER='+str(compiler),
                    '-DCMAKE_AR='+str(archiver),
                    '-DCMAKE_RANLIB='+str(ranlib),
-                   '-DCMAKE_C_FLAGS='+environment['CFLAGS'],
                    '-DCMAKE_EXE_LINKER_FLAGS=-static']
 elif args.target.startswith('macos-'):
     if sys.platform!='darwin': raise SystemExit('macOS dependencies require an Apple SDK on macOS')
     arch=args.target.removeprefix('macos-')
     environment['CC']='clang'
-    environment['CFLAGS']='-O2 -fPIC -arch '+arch+' -mmacosx-version-min=13.0'
+    environment['CFLAGS']='-Os -g0 -fPIC -ffunction-sections -fdata-sections -arch '+arch+' -mmacosx-version-min=13.0'
     openssl_target='darwin64-arm64-cc' if arch=='arm64' else 'darwin64-x86_64-cc'
     cmake_common+=['-DCMAKE_OSX_ARCHITECTURES='+arch,'-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0']
-cmake_common.append('-DCMAKE_BUILD_TYPE='+build_type)
+cmake_common+=['-DCMAKE_BUILD_TYPE='+build_type,'-DCMAKE_C_FLAGS='+environment['CFLAGS']]
 
 def run(command,directory,label):
     print(args.target+': '+label,flush=True)
@@ -178,7 +180,20 @@ def run(command,directory,label):
 
 openssl_build=build/'openssl'
 openssl_build.mkdir(exist_ok=True)
-openssl_flags=['no-shared','no-tests','no-apps','no-module']
+openssl_flags=[
+    'no-shared','no-tests','no-apps','no-docs','no-module','no-dso',
+    'no-legacy','no-engine','no-static-engine','no-capieng','no-padlockeng','no-afalgeng',
+    'no-argon2','no-aria','no-autoload-config','no-bf','no-blake2',
+    'no-camellia','no-cast','no-cmac','no-cmp','no-cms','no-comp',
+    'no-ct','no-des','no-dsa','no-dtls','no-ec2m','no-filenames',
+    'no-gost','no-http','no-idea','no-md4','no-mdc2','no-ml-dsa',
+    'no-ml-kem','no-multiblock','no-nextprotoneg','no-ocb','no-ocsp',
+    'no-rc2','no-rc4','no-rfc3779','no-rmd160','no-scrypt','no-seed',
+    'no-siphash','no-siv','no-slh-dsa','no-sm2','no-sm2-precomp',
+    'no-sm3','no-sm4','no-srp','no-srtp','no-ssl-trace','no-ssl3',
+    'no-thread-pool','no-tls1','no-tls1_1','no-tls-deprecated-ec',
+    'no-ts','no-ui-console','no-whirlpool',
+]
 if args.target.endswith('-musl') and args.target.split('-')[1] not in ('x86_64','aarch64'):
     openssl_flags.append('no-asm')
 run(['perl',paths['openssl']/'Configure',openssl_target,*openssl_flags,
@@ -209,11 +224,12 @@ curl=['-DBUILD_CURL_EXE=OFF','-DBUILD_EXAMPLES=OFF','-DBUILD_LIBCURL_DOCS=OFF','
       '-DUSE_LIBIDN2=OFF','-DCURL_USE_LIBPSL=OFF','-DCURL_BROTLI=OFF','-DCURL_ZSTD=OFF','-DCURL_ZLIB=OFF',
       '-DCURL_USE_LIBSSH2=OFF','-DCURL_USE_LIBSSH=OFF','-DUSE_NGHTTP2=OFF','-DUSE_NGTCP2=OFF',
       '-DENABLE_THREADED_RESOLVER=OFF','-DENABLE_ARES=OFF','-DENABLE_WEBSOCKETS=ON']
-if args.target.endswith('-musl'):
-    # The static CLI only uses curl for HTTPS downloads and WSS gateway traffic.
-    curl += [f'-DCURL_DISABLE_{protocol}=ON' for protocol in
-             ('DICT', 'FILE', 'FTP', 'GOPHER', 'IMAP', 'IPFS', 'MQTT', 'POP3',
-              'RTSP', 'SMTP', 'TELNET', 'TFTP')]
+curl += [f'-DCURL_DISABLE_{item}=ON' for item in (
+    'ALTSVC', 'AWS', 'COOKIES', 'DICT', 'DOH', 'FILE', 'FTP', 'GETOPTIONS',
+    'GOPHER', 'HEADERS_API', 'HSTS', 'HTTP_AUTH', 'IMAP', 'IPFS',
+    'KERBEROS_AUTH', 'LIBCURL_OPTION', 'MIME', 'MQTT', 'NEGOTIATE_AUTH',
+    'NETRC', 'OPENSSL_AUTO_LOAD_CONFIG', 'POP3', 'PROGRESS_METER', 'RTSP',
+    'SMTP', 'TELNET', 'TFTP')]
 if args.target=='windows-x86_64':
     curl+=['-DCURL_USE_SCHANNEL=ON','-DCURL_USE_OPENSSL=OFF']
 else:

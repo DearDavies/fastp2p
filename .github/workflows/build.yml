@@ -67,10 +67,11 @@ jobs:
           key: c-deps-${{ matrix.target }}-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
       - name: Build CLI and C SDK
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/${{ matrix.target }}" -DCMAKE_INSTALL_PREFIX="$PWD/dist/${{ matrix.target }}"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/${{ matrix.target }}" -DCMAKE_INSTALL_PREFIX="$PWD/dist/${{ matrix.target }}"
           cmake --build build --parallel 3
           cmake --build build --target example-embed
-          cmake --install build
+          cmake --install build --strip
+          codesign --force --sign - dist/${{ matrix.target }}/bin/fastp2p dist/${{ matrix.target }}/lib/libfastp2p*.dylib
           if [ -d tests/sdk-consumer ]; then
             cmake -S tests/sdk-consumer -B build/consumer -G Ninja -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_PREFIX_PATH="$PWD/dist/${{ matrix.target }}"
             cmake --build build/consumer
@@ -169,9 +170,11 @@ jobs:
       - name: Windows CLI and SDK
         run: |
           python3 scripts/build-deps.py windows-x86_64
-          cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/windows-x86_64.cmake" -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/windows-x86_64"
+          cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/windows-x86_64.cmake" -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/windows-x86_64"
           cmake --build build/windows --parallel 4
-          cmake --install build/windows --prefix "$PWD/dist/windows-x86_64"
+          cmake --install build/windows --prefix "$PWD/dist/windows-x86_64" --strip
+          x86_64-w64-mingw32-strip --strip-all build/windows/fastp2p.exe
+          x86_64-w64-mingw32-strip --strip-unneeded build/windows/fastp2p.dll
           python3 scripts/sdk-metadata.py --sdk dist/windows-x86_64
       - uses: actions/upload-artifact@v4
         with:
@@ -464,9 +467,9 @@ jobs:
         run: python3 scripts/build-deps.py linux-x86_64
       - name: Package native C client SDK
         run: |
-          cmake -S . -B build/client-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/linux-x86_64" -DCMAKE_INSTALL_PREFIX="$PWD/dist/sdk-linux-x86_64"
+          cmake -S . -B build/client-release -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/linux-x86_64" -DCMAKE_INSTALL_PREFIX="$PWD/dist/sdk-linux-x86_64"
           cmake --build build/client-release --parallel 3
-          cmake --install build/client-release
+          cmake --install build/client-release --strip
           python3 scripts/sdk-metadata.py --sdk dist/sdk-linux-x86_64
           tar -C dist -czf dist/fastp2p-sdk-linux-x86_64.tar.gz sdk-linux-x86_64
       - uses: actions/upload-artifact@v4
