@@ -3565,6 +3565,7 @@ static int probe_synth_public_v4(fastp2p_client *c, tunnel *t) {
 }
 
 static void udp_pool_probe_start(fastp2p_client *c, uint64_t now);
+static int tcp_catalog_per_dest_hashed(const fp_tcp_family *f);
 
 static int start_probe(fastp2p_client *c, int index) {
     tunnel *t = &c->tunnels[index];
@@ -3674,13 +3675,17 @@ static int start_probe(fastp2p_client *c, int index) {
                 t->probes[family].state = PROBE_FREE;
                 continue;
             }
-            if (family == OP_FAM_V4 && !t->relay_wait && sym_window_kind(c->nat[family].type)) {
+            int suspect_hashed = family == OP_FAM_V4 &&
+                                 tcp_catalog_per_dest_hashed(&c->tcp_nat.family[OP_FAM_V4]);
+            if (family == OP_FAM_V4 && !t->relay_wait &&
+                (sym_window_kind(c->nat[family].type) || suspect_hashed)) {
                 t->probes[family].sample_udp_ports = 1;
                 for (uint16_t i = 1; i < UDP_MAPPING_SAMPLES; ++i) {
                     op_addr_set_port(&peer, (uint16_t)(UDP_MAPPING_PROBE_PORT + i));
                     udp_probe_packet(fd, &peer);
                 }
-                if (c->nat[family].udp_addr_only == 1 || c->nat[family].type == NAT_HARD_SYM) {
+                if (c->nat[family].udp_addr_only == 1 || c->nat[family].type == NAT_HARD_SYM ||
+                    suspect_hashed) {
                     op_addr gw0 = c->gateway_addr[family];
                     op_addr_set_port(&gw0, UDP_MAPPING_PROBE_PORT);
                     for (int k = 0; k < UDP_AUX_PROBES; ++k)
@@ -3995,7 +4000,28 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
     t->mapped_port = t->probes[adopt].mapped_port;
     address_copy(t->mapped_ip, t->probes[adopt].mapped_ip);
     if (adopt == OP_FAM_V4 && t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan) {
-        int port_preserved = t->local_port >= 1024u && t->mapped_port == t->local_port;
+        const nat_probe *vp = &t->probes[OP_FAM_V4];
+        int probe_moved = 0;
+        for (int si = 1; si < UDP_MAPPING_SAMPLES; ++si) {
+            if (vp->udp_ports[si] >= 1024u && t->mapped_port >= 1024u &&
+                vp->udp_ports[si] != t->mapped_port) {
+                probe_moved = 1;
+                break;
+            }
+        }
+        if (probe_moved &&
+            (c->nat[OP_FAM_V4].type == NAT_CONE || c->nat[OP_FAM_V4].type == NAT_UNKNOWN ||
+             c->nat[OP_FAM_V4].udp_addr_only == 1)) {
+            c->nat[OP_FAM_V4].type = NAT_HARD_SYM;
+            c->nat[OP_FAM_V4].addr_dep = 1;
+            c->nat[OP_FAM_V4].udp_addr_only = 0;
+            if (tcp_catalog_per_dest_hashed(&c->tcp_nat.family[OP_FAM_V4])) {
+                c->udp_dest_hashed = 1;
+                c->udp_easy_escalated = 1;
+            }
+        }
+        int port_preserved = !probe_moved &&
+                             t->local_port >= 1024u && t->mapped_port == t->local_port;
         int stable = c->nat[adopt].type == NAT_CONE ||
                      nat_filter_level(&c->udp_filter, now) >= 6 ||
                      port_preserved;
@@ -7624,6 +7650,9 @@ static void publish_tcp_mapping(const fastp2p_client *c, tunnel *t, json_object 
             op_ju(j, "tcpAddrOnly", 1);
         if (tcp_predict_next_port(t->tcp_mapping, t->tcp_last_port, t->tcp_step))
             op_ju(j, "tcpPunchPair", 1);
+        if (t->tcp_mapping != FP_TCP_MAP_STABLE &&
+            tcp_catalog_per_dest_hashed(&c->tcp_nat.family[OP_FAM_V4]))
+            op_ju(j, "tcpDestHashed", 1);
         publish_tcp_pba_if_applicable(c, t, j);
         publish_sample_age(sample_at, j);
         return;
@@ -7862,7 +7891,8 @@ static void learn_peer_v4_egress_pool(tunnel *t, json_object *j) {
 static void infer_peer_pba_from_size(tunnel *t) {
     if (!t || t->peer_tcp_pba_hi > t->peer_tcp_pba_lo)
         return;
-    if (t->peer_tcp_multi_subpool || t->peer_pool_span_count >= 2u || t->peer_pool_dir != 0)
+    if (t->peer_tcp_dest_hashed || t->peer_tcp_multi_subpool ||
+        t->peer_pool_span_count >= 2u || t->peer_pool_dir != 0)
         return;
     uint16_t raw_b = t->peer_pba_size;
     if (raw_b < 1u || raw_b > NAT_PBA_MAX_SPAN)
