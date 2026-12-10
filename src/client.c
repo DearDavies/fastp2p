@@ -24778,6 +24778,21 @@ static const char *sdwan_start_call(fp_sdwan *state) {
     return sdwan_start_hook ? sdwan_start_hook(state) : fp_sdwan_start(state);
 }
 
+/* A pushed profile can create Wintun after the port-only startup check.
+ * Recheck Windows' actual rules even when a recreated adapter has the same
+ * name. The registry fast path avoids adding duplicate rules. */
+static void sdwan_refresh_windows_firewall(fastp2p_client *c) {
+#if defined(_WIN32)
+    if (c->validate_only || !fp_sdwan_active(c->sdwan))
+        return;
+    c->fw_applied_set = 0;
+    const char *name = c->sdwan->ifname[0] ? c->sdwan->ifname : "fastp2p0";
+    client_firewall_open(c, c->public_port, has_udp_listener(c), name);
+#else
+    (void)c;
+#endif
+}
+
 static void sdwan_detach_tunnel(fastp2p_client *c, int ti, const char *reason) {
     if (ti < 0 || ti >= NT || !c->tunnels[ti].state || tunnel_has_users(c, ti))
         return;
@@ -25005,6 +25020,7 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
             sdwan_reconcile(c);
             sdwan_reconcile_apps_inplace(c, state);
             free(old);
+            sdwan_refresh_windows_firewall(c);
             c->sdwan_retry_at = 0;
             c->sdwan_retry_delay = 0;
             if (detail && detail_length)
@@ -25053,6 +25069,7 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
                     c->sdwan_retry_delay = 30 * NS;
                     c->sdwan_retry_at = mono() + c->sdwan_retry_delay;
                 } else {
+                    sdwan_refresh_windows_firewall(c);
                     emit(c, FASTP2P_EVENT_TUNNEL, 0, 0,
                          "SD-WAN update failed; restored previous SD-WAN configuration");
                 }
@@ -25061,6 +25078,7 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
         return FASTP2P_EIO;
     }
     free(old);
+    sdwan_refresh_windows_firewall(c);
     c->sdwan_retry_at = 0;
     c->sdwan_retry_delay = 0;
     if (detail && detail_length)
