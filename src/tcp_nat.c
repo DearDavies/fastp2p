@@ -1314,7 +1314,7 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
         fp_tcp_probe_target stun_targets[2];
         uint64_t stun_at[2];
         unsigned stun_count;
-    } cl[6];
+    } cl[8];
     memset(cl, 0, sizeof(cl));
     unsigned ccount = 0;
     unsigned valid_samples = 0;
@@ -1361,7 +1361,7 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
             }
         }
         if (placed < 0) {
-            if (ccount >= 5u)
+            if (ccount >= 8u)
                 return NULL;
             placed = (int)ccount++;
             cl[placed].lo = cl[placed].hi = p;
@@ -1431,7 +1431,7 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
             }
         }
     }
-    if (ccount < 2u || ccount > 5u || max_p <= min_p || (unsigned)(max_p - min_p) <= 1024u ||
+    if (ccount < 2u || ccount > 8u || max_p <= min_p || (unsigned)(max_p - min_p) <= 1024u ||
         total_dests < ccount + 2u)
         return NULL;
     if (ccount == 2u && cluster_switches == 1u && valid_samples >= 8u &&
@@ -1444,20 +1444,21 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
     }
     if (!multi_dest_clusters)
         return NULL;
-    fp_tcp_probe_target targets[FP_TCP_PROBE_SLOTS];
+    unsigned target_cap = ccount <= 4u ? FP_TCP_PROBE_SLOTS : 10u;
+    fp_tcp_probe_target targets[10];
     unsigned count = 0;
-    for (unsigned g = 0; g < 2u && count < FP_TCP_PROBE_SLOTS; ++g) {
+    for (unsigned g = 0; g < 2u && count < target_cap; ++g) {
         targets[count].address = *gateway;
         op_addr_set_port(&targets[count].address, 27180);
         targets[count].stun = 0;
         ++count;
     }
-    for (unsigned c = 0; c < ccount && count < FP_TCP_PROBE_SLOTS; ++c) {
+    for (unsigned c = 0; c < ccount && count < target_cap; ++c) {
         if (!cl[c].has_gw && cl[c].stun_count > 0u)
             targets[count++] = cl[c].stun_targets[0];
     }
-    for (unsigned pass_tier = 0; pass_tier < 3u && count < FP_TCP_PROBE_SLOTS; ++pass_tier) {
-        for (unsigned c = 0; c < ccount && count < FP_TCP_PROBE_SLOTS; ++c) {
+    for (unsigned pass_tier = 0; pass_tier < 3u && count < target_cap; ++pass_tier) {
+        for (unsigned c = 0; c < ccount && count < target_cap; ++c) {
             int match_tier = pass_tier == 0u ? (!cl[c].has_gw && cl[c].lo >= 32768u)
                            : pass_tier == 1u ? (!cl[c].has_gw && cl[c].lo < 32768u)
                                              : cl[c].has_gw;
