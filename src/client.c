@@ -8588,6 +8588,13 @@ static int announce_sym_window(fastp2p_client *c, tunnel *t, json_object *j, int
     int kind = sym_window_kind(c->nat[index].type);
     if (!kind)
         return 0;
+    if (index == OP_FAM_V4 && !c->udp_dest_hashed && !c->udp_multi_pool_seq &&
+        !c->udp_multi_pool_half_seq && !c->udp_split_eim &&
+        c->nat[OP_FAM_V4].udp_addr_only != 1 && c->tcp_pba_env_wide &&
+        tcp_catalog_per_dest_hashed(&c->tcp_nat.family[OP_FAM_V4])) {
+        c->udp_dest_hashed = 1;
+        c->udp_easy_escalated = 1;
+    }
     int rate_up = c->nat[index].type == NAT_EASY_SYM_DEC ? 0 : 1;
     uint16_t seq_alt = 0;
     int own_dual_seq = 0;
@@ -23693,6 +23700,12 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
                                  c->nat[OP_FAM_V4].port2 >= 33000u ||
                                  c->nat[OP_FAM_V4].dep_port >= 33000u ||
                                  c->nat[OP_FAM_V4].type == NAT_CONE;
+        int udp_proven_port_dep =
+            c->nat[OP_FAM_V4].udp_addr_only != 1 &&
+            ((pool_n_cl >= 2u && max_mp > min_mp && (unsigned)(max_mp - min_mp) > 512u) ||
+             (c->nat[OP_FAM_V4].port >= 1024u && c->nat[OP_FAM_V4].second >= 1024u &&
+              c->nat[OP_FAM_V4].port != c->nat[OP_FAM_V4].second) ||
+             (c->nat[OP_FAM_V4].type != NAT_CONE && c->nat[OP_FAM_V4].type != NAT_UNKNOWN));
         if (is_split_eim) {
             c->udp_split_eim = 1;
             c->udp_split_eim_pools = pool_n_cl;
@@ -23720,8 +23733,7 @@ static void udp_pool_probe_tick(fastp2p_client *c, uint64_t now) {
         } else if (!is_multi_queue_seq &&
                    ((pool_n_cl >= 3u && max_mp > min_mp &&
                      (unsigned)(max_mp - min_mp) > 4096u && full_range_or_cone) ||
-                    (tcp_says_dest_hashed && c->nat[OP_FAM_V4].type == NAT_HARD_SYM &&
-                     c->nat[OP_FAM_V4].udp_addr_only != 1))) {
+                    (tcp_says_dest_hashed && udp_proven_port_dep))) {
             c->udp_dest_hashed = 1;
             c->udp_multi_pool_half_seq = 0;
             c->udp_multi_pool_seq = 0;
