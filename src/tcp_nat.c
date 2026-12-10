@@ -310,6 +310,12 @@ static void v6_only(op_socket fd, int family) {
     op_setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
 }
 
+static inline unsigned slot_limit(const fp_tcp_family *k) {
+    if (!k || k->slot_cap <= FP_TCP_PROBE_SLOTS)
+        return FP_TCP_PROBE_SLOTS;
+    return k->slot_cap <= FP_TCP_SUBPOOL_SLOTS ? k->slot_cap : FP_TCP_SUBPOOL_SLOTS;
+}
+
 static void family_close(fp_tcp_family *k) {
     if (k->fd >= 0) op_close(k->fd);
     k->fd = -1;
@@ -318,7 +324,8 @@ static void family_close(fp_tcp_family *k) {
         k->held[i] = -1;
     }
     k->held_count = 0;
-    for (unsigned i = 0; i < FP_TCP_PROBE_SLOTS; ++i) {
+    unsigned sl = slot_limit(k);
+    for (unsigned i = 0; i < sl; ++i) {
         if (k->slots[i].fd >= 0) op_close(k->slots[i].fd);
         k->slots[i].fd = -1;
         k->slots[i].target = -1;
@@ -501,7 +508,8 @@ static int connected(op_socket fd) {
     return 1;
 }
 static fp_tcp_slot *slot_free(fp_tcp_family *k) {
-    for (unsigned i = 0; i < FP_TCP_PROBE_SLOTS; ++i)
+    unsigned sl = slot_limit(k);
+    for (unsigned i = 0; i < sl; ++i)
         if (k->slots[i].target < 0) return &k->slots[i];
     return NULL;
 }
@@ -679,7 +687,8 @@ static void cycle_finish(fp_tcp_family *k, uint64_t now) {
         k->held[i] = -1;
     }
     k->held_count = 0;
-    for (unsigned i = 0; i < FP_TCP_PROBE_SLOTS; ++i) {
+    unsigned sl = slot_limit(k);
+    for (unsigned i = 0; i < sl; ++i) {
         if (k->slots[i].fd >= 0) op_close(k->slots[i].fd);
         k->slots[i].fd = -1;
         k->slots[i].target = -1;
@@ -803,7 +812,8 @@ static int family_step(fp_tcp_family *k, int family, uint64_t now) {
     }
     while (k->next_target < k->target_count && slot_free(k) && (!k->sequential || k->inflight == 0))
         slot_launch(k, family, now);
-    for (unsigned i = 0; i < FP_TCP_PROBE_SLOTS; ++i) slot_step(k, family, &k->slots[i], now);
+    unsigned sl = slot_limit(k);
+    for (unsigned i = 0; i < sl; ++i) slot_step(k, family, &k->slots[i], now);
     while (k->next_target < k->target_count && slot_free(k) && (!k->sequential || k->inflight == 0))
         slot_launch(k, family, now);
     if (k->next_target == k->target_count && k->inflight == 0) {
@@ -1295,6 +1305,8 @@ fp_tcp_family *fp_tcp_blade_sample_start(const fp_tcp_family *catalog, unsigned 
         sample->slots[i].fd = -1;
         sample->slots[i].target = -1;
     }
+    if (count > FP_TCP_PROBE_SLOTS)
+        fp_tcp_sample_set_slot_cap(sample, count);
     sample->fresh_source = 1;
     sample->slot_timeout_ns = 1550 * UINT64_C(1000000);
     memcpy(sample->targets, targets, count * sizeof(targets[0]));
@@ -1459,8 +1471,8 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
     }
     for (unsigned pass_tier = 0; pass_tier < 3u && count < target_cap; ++pass_tier) {
         for (unsigned c = 0; c < ccount && count < target_cap; ++c) {
-            int match_tier = pass_tier == 0u ? (!cl[c].has_gw && cl[c].lo >= 32768u)
-                           : pass_tier == 1u ? (!cl[c].has_gw && cl[c].lo < 32768u)
+            int match_tier = pass_tier == 0u ? (!cl[c].has_gw && cl[c].lo >= 33280u)
+                           : pass_tier == 1u ? (!cl[c].has_gw && cl[c].lo < 33280u)
                                              : cl[c].has_gw;
             if (!match_tier)
                 continue;
@@ -1482,6 +1494,8 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
         sample->slots[i].fd = -1;
         sample->slots[i].target = -1;
     }
+    if (count > FP_TCP_PROBE_SLOTS)
+        fp_tcp_sample_set_slot_cap(sample, count);
     sample->fresh_source = 1;
     sample->started_at = op_monotonic_ns();
     sample->slot_timeout_ns = 850 * UINT64_C(1000000);
@@ -1489,6 +1503,20 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
     sample->target_count = count;
     sample->prepared = sample->phase = 1;
     return sample;
+}
+
+void fp_tcp_sample_set_slot_cap(fp_tcp_family *sample, unsigned slot_cap) {
+    if (!sample)
+        return;
+    unsigned cur = slot_limit(sample);
+    unsigned cap = slot_cap <= FP_TCP_PROBE_SLOTS ? FP_TCP_PROBE_SLOTS
+                 : (slot_cap <= FP_TCP_SUBPOOL_SLOTS ? slot_cap : FP_TCP_SUBPOOL_SLOTS);
+    for (unsigned i = cur; i < cap; ++i) {
+        sample->slots[i].fd = -1;
+        sample->slots[i].target = -1;
+        sample->slots[i].phase = 0;
+    }
+    sample->slot_cap = cap;
 }
 
 int fp_tcp_blade_sample_step(fp_tcp_family *sample, uint64_t now) {

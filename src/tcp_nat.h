@@ -38,6 +38,7 @@ typedef struct {
 } fp_tcp_resolve_answer;
 #define FP_TCP_RESOLVE_QUEUE 32
 #define FP_TCP_PROBE_SLOTS 6
+#define FP_TCP_SUBPOOL_SLOTS 14
 typedef struct {
     op_socket fd;
     uint16_t local_port;
@@ -64,8 +65,9 @@ typedef struct {
     int resolving;
     unsigned resolve_index, resolved, awaiting;
     uint64_t next_resolve_at, resolve_cost;
-    fp_tcp_slot slots[FP_TCP_PROBE_SLOTS];
+    fp_tcp_slot slots[FP_TCP_SUBPOOL_SLOTS];
     unsigned next_target, inflight, peak_inflight, held_count;
+    unsigned slot_cap;
     op_addr cycle_mapped[FP_TCP_PROBE_MAX];
     uint16_t cycle_local_port[FP_TCP_PROBE_MAX];
     uint16_t local_ports[FP_TCP_PROBE_MAX];
@@ -110,6 +112,7 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
                           fp_tcp_port_model *out);
 fp_tcp_family *fp_tcp_blade_sample_start(const fp_tcp_family *catalog, unsigned max_blades);
 fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const op_addr *gateway);
+void fp_tcp_sample_set_slot_cap(fp_tcp_family *sample, unsigned slot_cap);
 int fp_tcp_blade_sample_step(fp_tcp_family *sample, uint64_t now);
 void fp_tcp_blade_sample_finish(fp_tcp_family *sample, uint64_t now);
 int fp_tcp_stun_response(const uint8_t *data, size_t length, const uint8_t transaction[12],
