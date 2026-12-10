@@ -1296,7 +1296,7 @@ fp_tcp_family *fp_tcp_blade_sample_start(const fp_tcp_family *catalog, unsigned 
         sample->slots[i].target = -1;
     }
     sample->fresh_source = 1;
-    sample->slot_timeout_ns = 900 * UINT64_C(1000000);
+    sample->slot_timeout_ns = 1550 * UINT64_C(1000000);
     memcpy(sample->targets, targets, count * sizeof(targets[0]));
     sample->target_count = count;
     sample->prepared = sample->phase = 1;
