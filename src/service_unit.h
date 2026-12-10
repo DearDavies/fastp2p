@@ -9,6 +9,7 @@ enum {
     FP_SERVICE_PROCD,
     FP_SERVICE_OPENRC,
     FP_SERVICE_LAUNCHD,
+    FP_SERVICE_DAEMON,
 };
 
 int fp_service_kind(const char *name);

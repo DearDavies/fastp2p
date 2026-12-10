@@ -16,6 +16,8 @@ int fp_service_kind(const char *name) {
         return FP_SERVICE_OPENRC;
     if (!strcmp(name, "launchd"))
         return FP_SERVICE_LAUNCHD;
+    if (!strcmp(name, "daemon"))
+        return FP_SERVICE_DAEMON;
     return FP_SERVICE_NONE;
 }
 
@@ -25,6 +27,7 @@ const char *fp_service_name(int kind) {
     case FP_SERVICE_PROCD: return "procd";
     case FP_SERVICE_OPENRC: return "openrc";
     case FP_SERVICE_LAUNCHD: return "launchd";
+    case FP_SERVICE_DAEMON: return "daemon";
     default: return "none";
     }
 }
@@ -33,7 +36,8 @@ const char *fp_service_unit_path(int kind) {
     switch (kind) {
     case FP_SERVICE_SYSTEMD: return "/etc/systemd/system/fastp2p-client.service";
     case FP_SERVICE_PROCD:
-    case FP_SERVICE_OPENRC: return "/etc/init.d/fastp2p";
+    case FP_SERVICE_OPENRC:
+    case FP_SERVICE_DAEMON: return "/etc/init.d/fastp2p";
     case FP_SERVICE_LAUNCHD: return "/Library/LaunchDaemons/top.fastp2p.plist";
     default: return NULL;
     }
@@ -118,6 +122,93 @@ static int render(int kind, const char *binary, const char *profile, char *out, 
                         "    <key>KeepAlive</key><true/>\n"
                         "</dict>\n"
                         "</plist>\n",
+                        binary, profile) < (int)length;
+    case FP_SERVICE_DAEMON:
+        if (strchr(binary, '\'') || strchr(profile, '\''))
+            return 0;
+        return snprintf(out, length,
+                        "#!/bin/sh\n"
+                        "set -eu\n"
+                        "binary='%s'\n"
+                        "profile='%s'\n"
+                        "sup_pid='/var/run/fastp2p-supervisor.pid'\n"
+                        "app_pid='/var/run/fastp2p.pid'\n"
+                        "pid_alive() {\n"
+                        "    [ -f \"$1\" ] || return 1\n"
+                        "    pid=$(cat \"$1\" 2>/dev/null || true)\n"
+                        "    case \"$pid\" in ''|*[!0-9]*) return 1 ;; esac\n"
+                        "    kill -0 \"$pid\" 2>/dev/null\n"
+                        "}\n"
+                        "app_alive() {\n"
+                        "    [ -f \"$app_pid\" ] || return 1\n"
+                        "    pid=$(cat \"$app_pid\" 2>/dev/null || true)\n"
+                        "    case \"$pid\" in ''|*[!0-9]*) return 1 ;; esac\n"
+                        "    kill -0 \"$pid\" 2>/dev/null || return 1\n"
+                        "    if [ -r \"/proc/$pid/cmdline\" ]; then\n"
+                        "        awk -v b=\"$binary\" 'index($0, b) {ok=1} END {exit !ok}' \"/proc/$pid/cmdline\" 2>/dev/null || return 1\n"
+                        "    fi\n"
+                        "    return 0\n"
+                        "}\n"
+                        "stop_daemon() {\n"
+                        "    if pid_alive \"$sup_pid\"; then\n"
+                        "        spid=$(cat \"$sup_pid\" 2>/dev/null || true)\n"
+                        "        kill -TERM \"$spid\" 2>/dev/null || true\n"
+                        "    fi\n"
+                        "    if app_alive; then\n"
+                        "        apid=$(cat \"$app_pid\" 2>/dev/null || true)\n"
+                        "        kill -TERM \"$apid\" 2>/dev/null || true\n"
+                        "        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n"
+                        "            app_alive || break\n"
+                        "            sleep 0.1 2>/dev/null || sleep 1\n"
+                        "        done\n"
+                        "        if app_alive; then kill -KILL \"$apid\" 2>/dev/null || true; fi\n"
+                        "    fi\n"
+                        "    rm -f \"$app_pid\" \"$sup_pid\"\n"
+                        "    return 0\n"
+                        "}\n"
+                        "start_daemon() {\n"
+                        "    if app_alive; then return 0; fi\n"
+                        "    stop_daemon >/dev/null 2>&1 || true\n"
+                        "    mkdir -p /var/run\n"
+                        "    (\n"
+                        "        cd /\n"
+                        "        child=\n"
+                        "        sp=\n"
+                        "        stopping=false\n"
+                        "        terminate() {\n"
+                        "            stopping=true\n"
+                        "            if [ -n \"$child\" ]; then kill -TERM \"$child\" 2>/dev/null || true; fi\n"
+                        "            if [ -n \"$sp\" ]; then kill -TERM \"$sp\" 2>/dev/null || true; fi\n"
+                        "        }\n"
+                        "        trap terminate TERM INT HUP\n"
+                        "        while ! $stopping; do\n"
+                        "            \"$binary\" run --config \"$profile\" --background </dev/null >/dev/null 2>&1 &\n"
+                        "            child=$!\n"
+                        "            printf '%%s\\n' \"$child\" > \"$app_pid\"\n"
+                        "            if wait \"$child\"; then break; fi\n"
+                        "            $stopping && break\n"
+                        "            sleep 3 &\n"
+                        "            sp=$!\n"
+                        "            wait \"$sp\" 2>/dev/null || true\n"
+                        "            sp=\n"
+                        "        done\n"
+                        "        rm -f \"$app_pid\" \"$sup_pid\"\n"
+                        "    ) </dev/null >/dev/null 2>&1 &\n"
+                        "    printf '%%s\\n' \"$!\" > \"$sup_pid\"\n"
+                        "    for _ in 1 2 3 4 5 6 7 8 9 10; do\n"
+                        "        if app_alive; then return 0; fi\n"
+                        "        sleep 0.1 2>/dev/null || sleep 1\n"
+                        "    done\n"
+                        "    app_alive\n"
+                        "}\n"
+                        "case \"${1:-}\" in\n"
+                        "    start) start_daemon ;;\n"
+                        "    stop) stop_daemon ;;\n"
+                        "    restart) stop_daemon; start_daemon ;;\n"
+                        "    status) app_alive || exit 3 ;;\n"
+                        "    enable|disable) exit 0 ;;\n"
+                        "    *) printf '%%s\\n' \"Usage: $0 {start|stop|restart|status|enable|disable}\" >&2; exit 2 ;;\n"
+                        "esac\n",
                         binary, profile) < (int)length;
     default:
         return 0;

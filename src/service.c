@@ -619,7 +619,11 @@ static int manager_detect(void) {
         return FP_SERVICE_SYSTEMD;
     if (tool_in_path("rc-service") && tool_in_path("rc-update") && !access("/sbin/openrc-run", X_OK))
         return FP_SERVICE_OPENRC;
+#ifdef __linux__
+    return FP_SERVICE_DAEMON;
+#else
     return FP_SERVICE_NONE;
+#endif
 #endif
 }
 
@@ -722,7 +726,8 @@ static int launchd_command(const char *action) {
 static int manager_command(int kind, const char *action) {
     switch (kind) {
     case FP_SERVICE_SYSTEMD: return systemd_command(action);
-    case FP_SERVICE_PROCD: return procd_command(action);
+    case FP_SERVICE_PROCD:
+    case FP_SERVICE_DAEMON: return procd_command(action);
     case FP_SERVICE_OPENRC: return openrc_command(action);
     case FP_SERVICE_LAUNCHD: return launchd_command(action);
     default: return -1;
@@ -737,8 +742,11 @@ static int directory_trusted(const char *path) {
 }
 
 static int ensure_directory(const char *path) {
-    if (mkdir(path, 0755) && errno != EEXIST)
+    int created = !mkdir(path, 0755);
+    if (!created && errno != EEXIST)
         return -1;
+    if (created)
+        (void)chmod(path, 0755);
     return directory_trusted(path) ? 0 : -1;
 }
 
@@ -813,15 +821,19 @@ static int install_self(void) {
     }
 #ifndef __APPLE__
     const char *link = "/usr/local/bin/fastp2p";
-    char current[4096];
-    ssize_t used = readlink(link, current, sizeof(current) - 1);
-    if (used >= 0) {
-        current[used] = 0;
-        if (strcmp(current, FASTP2P_SYSTEM_BINARY))
-            (void)unlink(link);
-    }
-    if (symlink(FASTP2P_SYSTEM_BINARY, link) && errno != EEXIST)
+    if (!ensure_directory("/usr/local/bin")) {
+        char current[4096];
+        ssize_t used = readlink(link, current, sizeof(current) - 1);
+        if (used >= 0) {
+            current[used] = 0;
+            if (strcmp(current, FASTP2P_SYSTEM_BINARY))
+                (void)unlink(link);
+        }
+        if (symlink(FASTP2P_SYSTEM_BINARY, link) && errno != EEXIST)
+            fprintf(stderr, "fastp2p: could not create %s; use the full path.\n", link);
+    } else {
         fprintf(stderr, "fastp2p: could not create %s; use the full path.\n", link);
+    }
 #endif
     return 0;
 }
@@ -848,7 +860,7 @@ static int write_unit(int kind, const char *profile) {
         free(text);
         return -1;
     }
-    mode_t mode = kind == FP_SERVICE_PROCD || kind == FP_SERVICE_OPENRC ? 0755 : 0644;
+    mode_t mode = kind == FP_SERVICE_PROCD || kind == FP_SERVICE_OPENRC || kind == FP_SERVICE_DAEMON ? 0755 : 0644;
     int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) {
         free(text);
