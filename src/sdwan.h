@@ -4,22 +4,43 @@
 #include <json-c/json.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "platform.h"
 
 #define FP_SDWAN_MTU 1280
 #define FP_SDWAN_LOCAL (-1)
 #define FP_SDWAN_NO_ROUTE (-2)
 #define FP_SDWAN_MAX_PEERS 32
 #define FP_SDWAN_MAX_ROUTES 128
+#define FP_SDWAN_SHARED_METRIC_WIN 500u
+#define FP_SDWAN_SHARED_METRIC_LINUX 2048u
+#define FP_SDWAN_PEER_LAN_MAX 8
+
+enum {
+    FP_SDWAN_ROUTE_TUNNEL = 0,
+    FP_SDWAN_ROUTE_PROBING = 1,
+    FP_SDWAN_ROUTE_LAN_DIRECT = 2,
+    FP_SDWAN_ROUTE_ISOLATED = 3
+};
 
 typedef struct {
     uint32_t network;
     unsigned bits;
     int owner;
+    unsigned char shared;
 } fp_sdwan_route;
 
 typedef struct {
     char node[32];
     int app_index;
+    uint32_t observed_pub_v4;
+    uint32_t lan_ips[FP_SDWAN_PEER_LAN_MAX];
+    unsigned lan_ip_count;
+    uint16_t peer_port;
+    unsigned char online_known;
+    unsigned char is_online;
+    unsigned char lookup_inflight;
+    unsigned char reprobe_requested;
+    uint64_t lookup_at;
 } fp_sdwan_peer;
 
 typedef struct {
@@ -55,6 +76,18 @@ typedef struct {
     uint64_t dns_retry_at;
     uint64_t route_heal_at;
     unsigned char route_skipped[FP_SDWAN_MAX_ROUTES];
+    unsigned char route_lan_bypass[FP_SDWAN_MAX_ROUTES];
+    unsigned char route_installed[FP_SDWAN_MAX_ROUTES];
+    unsigned char route_lan_state[FP_SDWAN_MAX_ROUTES];
+    unsigned char route_probe_attempts[FP_SDWAN_MAX_ROUTES];
+    unsigned char route_reverify_fails[FP_SDWAN_MAX_ROUTES];
+    uint64_t route_probe_next_at[FP_SDWAN_MAX_ROUTES];
+    uint64_t route_probe_deadline[FP_SDWAN_MAX_ROUTES];
+    uint64_t route_reprobe_at[FP_SDWAN_MAX_ROUTES];
+    uint32_t route_tested_local_pub[FP_SDWAN_MAX_ROUTES];
+    uint32_t route_tested_peer_pub[FP_SDWAN_MAX_ROUTES];
+    uint32_t route_tested_target_ip[FP_SDWAN_MAX_ROUTES];
+    uint16_t route_tested_port[FP_SDWAN_MAX_ROUTES];
     fp_sdwan_peer peers[FP_SDWAN_MAX_PEERS];
     unsigned peer_count;
     fp_sdwan_route routes[FP_SDWAN_MAX_ROUTES];
@@ -89,6 +122,9 @@ int fp_sdwan_attach(fp_sdwan *state, int fd);
 int fp_sdwan_replace(fp_sdwan *state, int fd);
 int fp_sdwan_set_dns(fp_sdwan *state, int enable);
 int fp_sdwan_heal(fp_sdwan *state);
+int fp_sdwan_sync_routes(fp_sdwan *state);
+int fp_sdwan_pin_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t local_ipv4);
+int fp_sdwan_bind_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t local_ipv4);
 int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const char **error_out);
 void fp_sdwan_stop(fp_sdwan *state);
 int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]);

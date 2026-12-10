@@ -73,7 +73,7 @@ static const char *get_string(json_object *object, const char *field) {
     return json_object_object_get_ex(object, field, &value) ? string_value(value) : NULL;
 }
 
-static int add_route(fp_sdwan *state, uint32_t network, unsigned bits, int owner) {
+static int add_route(fp_sdwan *state, uint32_t network, unsigned bits, int owner, int shared) {
     for (unsigned i = 0; i < state->route_count; ++i)
         if (state->routes[i].network == network && state->routes[i].bits == bits)
             return -1;
@@ -84,7 +84,7 @@ static int add_route(fp_sdwan *state, uint32_t network, unsigned bits, int owner
         state->routes[pos] = state->routes[pos - 1];
         --pos;
     }
-    state->routes[pos] = (fp_sdwan_route){network, bits, owner};
+    state->routes[pos] = (fp_sdwan_route){network, bits, owner, (unsigned char)(shared != 0)};
     ++state->route_count;
     state->routes_sorted = 1;
     memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
@@ -106,7 +106,7 @@ static int add_routes(fp_sdwan *state, json_object *object, const char *field, i
         if (!text || parse_route_prefix(text, &network, &bits))
             return -1;
         uint32_t common = prefix_mask(bits < subnet_bits ? bits : subnet_bits);
-        if ((network & common) == (subnet & common) || add_route(state, network, bits, owner))
+        if ((network & common) == (subnet & common) || add_route(state, network, bits, owner, 1))
             return -1;
     }
     return 0;
@@ -217,7 +217,7 @@ int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_l
         if (why && why_len) snprintf(why, why_len, "sdwan has more than %d peers", FP_SDWAN_MAX_PEERS);
         return -1;
     }
-    if (add_route(state, state->address, 32, FP_SDWAN_LOCAL) ||
+    if (add_route(state, state->address, 32, FP_SDWAN_LOCAL, 0) ||
         add_routes(state, config, "LocalRoutes", FP_SDWAN_LOCAL, subnet, bits))
         return sdwan_reject(why, why_len, "sdwan LocalRoutes do not fit the routing table");
     for (size_t i = 0; i < json_object_array_length(peers); ++i) {
@@ -233,7 +233,7 @@ int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_l
                 snprintf(why, why_len, "sdwan peer %s address is outside the Subnet", name);
             return -1;
         }
-        if (add_route(state, address, 32, (int)i)) {
+        if (add_route(state, address, 32, (int)i, 0)) {
             if (why && why_len)
                 snprintf(why, why_len, "sdwan peer %s routes conflict with an earlier entry", name);
             return -1;
@@ -1127,6 +1127,8 @@ const char *fp_sdwan_start(fp_sdwan *state) {
                  "SD-WAN could not configure %s (%s)", TUN_NAME, detail[0] ? detail : "ip failed");
         return state->error;
     }
+    char metric_txt[16];
+    snprintf(metric_txt, sizeof(metric_txt), "%u", FP_SDWAN_SHARED_METRIC_LINUX);
     int dns_lpm = sdwan_dns_lpm_route(state);
     for (unsigned i = 0; i < state->route_count; ++i) {
         const fp_sdwan_route *route = &state->routes[i];
@@ -1142,8 +1144,18 @@ const char *fp_sdwan_start(fp_sdwan *state) {
                      "SD-WAN skipped peer route %s (already on local LAN)", address);
             continue;
         }
-        char *add[] = {"ip", "-4", "route", "add", address, "dev", TUN_NAME, "proto", "static", NULL};
-        if (run_cmd_capture(ip, add, detail, sizeof(detail))) {
+        if (i < FP_SDWAN_MAX_ROUTES && state->route_lan_bypass[i])
+            continue;
+        int rc = 0;
+        if (route->shared) {
+            char *rep[] = {"ip", "-4", "route", "replace", address, "dev", TUN_NAME,
+                           "proto", "static", "metric", metric_txt, NULL};
+            rc = run_cmd_capture(ip, rep, detail, sizeof(detail));
+        } else {
+            char *add[] = {"ip", "-4", "route", "add", address, "dev", TUN_NAME, "proto", "static", NULL};
+            rc = run_cmd_capture(ip, add, detail, sizeof(detail));
+        }
+        if (rc) {
             fp_sdwan_stop(state);
             if (fp_sdwan_is_permanent_route_error(detail))
                 state->permanent_error = 1;
@@ -1221,17 +1233,24 @@ static int linux_tun_has_address(const char *ifname, uint32_t expected_ip) {
     return found;
 }
 
-int fp_sdwan_heal(fp_sdwan *state) {
+static int linux_sync_routes(fp_sdwan *state, int check_addr) {
     if (!state || state->fd < 0 || !state->ifname[0])
         return 0;
-    int addr_ok = linux_tun_has_address(state->ifname, state->address);
+    int addr_ok = check_addr ? linux_tun_has_address(state->ifname, state->address) : 1;
     unsigned char present[FP_SDWAN_MAX_ROUTES] = {0};
+    unsigned del_idx[FP_SDWAN_MAX_ROUTES];
+    int del_metric[FP_SDWAN_MAX_ROUTES];
+    unsigned del_count = 0;
     unsigned needed = 0, found = 0;
+    unsigned peer_routes = 0;
     for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
-        if (state->routes[i].owner >= 0 && !state->route_skipped[i])
+        if (state->routes[i].owner < 0)
+            continue;
+        ++peer_routes;
+        if (!state->route_skipped[i] && !state->route_lan_bypass[i])
             ++needed;
     }
-    if (needed > 0) {
+    if (peer_routes > 0) {
         FILE *fp = fopen("/proc/net/route", "re");
         if (!fp)
             return 0;
@@ -1252,36 +1271,61 @@ int fp_sdwan_heal(fp_sdwan *state) {
                 if (!mbits && mask != 0)
                     continue;
                 for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
-                    if (state->routes[i].owner < 0 || state->route_skipped[i] || present[i])
+                    const fp_sdwan_route *route = &state->routes[i];
+                    if (route->owner < 0 || route->bits != mbits || route->network != net)
                         continue;
-                    if (state->routes[i].bits == mbits && state->routes[i].network == net) {
-                        present[i] = 1;
-                        ++found;
+                    int want = !state->route_skipped[i] && !state->route_lan_bypass[i];
+                    int metric_ok = !route->shared || metric == (int)FP_SDWAN_SHARED_METRIC_LINUX;
+                    if (want && metric_ok) {
+                        if (!present[i]) {
+                            present[i] = 1;
+                            ++found;
+                        }
+                    } else if (del_count < FP_SDWAN_MAX_ROUTES) {
+                        del_idx[del_count] = i;
+                        del_metric[del_count] = metric;
+                        ++del_count;
                     }
                 }
             }
         }
         fclose(fp);
     }
-    if (addr_ok && found == needed)
+    if (addr_ok && found == needed && !del_count)
         return 0;
     const char *ip = ip_command();
     if (!ip)
         return 0;
-    char address[19], mtu[8];
-    unsigned restored = 0;
+    char address[19], mtu[8], metric_txt[16];
+    snprintf(metric_txt, sizeof(metric_txt), "%u", FP_SDWAN_SHARED_METRIC_LINUX);
+    unsigned changed = 0;
     if (!addr_ok) {
         cidr(address, state->address, 32);
         snprintf(mtu, sizeof(mtu), "%u", FP_SDWAN_MTU);
         char *link[] = {"ip", "link", "set", "dev", state->ifname, "mtu", mtu, "up", NULL};
         char *assign[] = {"ip", "-4", "address", "replace", address, "dev", state->ifname, NULL};
         if (!run_cmd_capture(ip, link, NULL, 0) && !run_cmd_capture(ip, assign, NULL, 0))
-            ++restored;
+            ++changed;
+    }
+    for (unsigned d = 0; d < del_count; ++d) {
+        const fp_sdwan_route *route = &state->routes[del_idx[d]];
+        cidr(address, route->network, route->bits);
+        if (del_metric[d] > 0) {
+            char dm[16];
+            snprintf(dm, sizeof(dm), "%d", del_metric[d]);
+            char *del[] = {"ip", "-4", "route", "del", address, "dev", state->ifname, "metric", dm, NULL};
+            if (!run_cmd_capture(ip, del, NULL, 0))
+                ++changed;
+        } else {
+            char *del[] = {"ip", "-4", "route", "del", address, "dev", state->ifname, NULL};
+            if (!run_cmd_capture(ip, del, NULL, 0))
+                ++changed;
+        }
     }
     int dns_lpm = sdwan_dns_lpm_route(state);
     for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
         const fp_sdwan_route *route = &state->routes[i];
-        if (route->owner < 0 || state->route_skipped[i] || present[i])
+        if (route->owner < 0 || state->route_skipped[i] || state->route_lan_bypass[i] || present[i])
             continue;
         if (posix_route_on_local_lan(route->network, route->bits, state->ifname)) {
             state->route_skipped[i] = 1;
@@ -1290,11 +1334,69 @@ int fp_sdwan_heal(fp_sdwan *state) {
             continue;
         }
         cidr(address, route->network, route->bits);
-        char *rep[] = {"ip", "-4", "route", "replace", address, "dev", state->ifname, "proto", "static", NULL};
-        if (!run_cmd_capture(ip, rep, NULL, 0))
-            ++restored;
+        if (route->shared) {
+            char *rep[] = {"ip", "-4", "route", "replace", address, "dev", state->ifname,
+                           "proto", "static", "metric", metric_txt, NULL};
+            if (!run_cmd_capture(ip, rep, NULL, 0))
+                ++changed;
+        } else {
+            char *rep[] = {"ip", "-4", "route", "replace", address, "dev", state->ifname,
+                           "proto", "static", NULL};
+            if (!run_cmd_capture(ip, rep, NULL, 0))
+                ++changed;
+        }
     }
-    return restored > 0 ? 1 : 0;
+    return changed > 0 ? 1 : 0;
+}
+
+int fp_sdwan_heal(fp_sdwan *state) {
+    return linux_sync_routes(state, 1);
+}
+
+int fp_sdwan_sync_routes(fp_sdwan *state) {
+    return linux_sync_routes(state, 0);
+}
+
+int fp_sdwan_pin_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t local_ipv4) {
+    if (fd == OP_INVALID_SOCKET || !local_ipv4 || (local_ipv4 >> 24) == 127u)
+        return -1;
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || !ifap)
+        return -1;
+    char chosen[IFNAMSIZ] = "";
+    const char *skip_if = (state && state->ifname[0]) ? state->ifname : TUN_NAME;
+    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+            continue;
+        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
+            continue;
+        if (!strcmp(ifa->ifa_name, skip_if) || !strcmp(ifa->ifa_name, TUN_NAME))
+            continue;
+        uint32_t addr = ntohl(((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+        if (addr == local_ipv4) {
+            snprintf(chosen, sizeof(chosen), "%s", ifa->ifa_name);
+            break;
+        }
+    }
+    freeifaddrs(ifap);
+    if (!chosen[0])
+        return -1;
+    if (op_setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, chosen,
+                      (op_socklen)(strlen(chosen) + 1)) != 0) {
+        if (fp_sdwan_active(state) || errno != EPERM)
+            return -1;
+    }
+    return 0;
+}
+
+int fp_sdwan_bind_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t local_ipv4) {
+    if (fp_sdwan_pin_physical_ipv4(state, fd, local_ipv4) != 0)
+        return -1;
+    struct sockaddr_in src = {0};
+    src.sin_family = AF_INET;
+    src.sin_addr.s_addr = htonl(local_ipv4);
+    src.sin_port = 0;
+    return op_bind(fd, (const struct sockaddr *)&src, (op_socklen)sizeof(src)) == 0 ? 0 : -1;
 }
 
 void fp_sdwan_stop(fp_sdwan *state) {
@@ -1750,6 +1852,7 @@ const char *fp_sdwan_start(fp_sdwan *state) {
         return state->error;
     }
     memset(state->route_skipped, 0, sizeof(state->route_skipped));
+    memset(state->route_installed, 0, sizeof(state->route_installed));
     memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
     int dns_lpm = sdwan_dns_lpm_route(state);
     for (unsigned i = 0; i < state->route_count; ++i) {
@@ -1767,6 +1870,8 @@ const char *fp_sdwan_start(fp_sdwan *state) {
                      "SD-WAN skipped peer route %s (already on local LAN)", target);
             continue;
         }
+        if (i < FP_SDWAN_MAX_ROUTES && state->route_lan_bypass[i])
+            continue;
         if (route->bits == 32) {
             ipv4_text(target, route->network);
             char *add[] = {"route", "-n", "add", "-host", target, "-interface", ifname, NULL};
@@ -1778,6 +1883,8 @@ const char *fp_sdwan_start(fp_sdwan *state) {
                          "SD-WAN route add %s failed (%s)", target, detail[0] ? detail : "conflict");
                 return state->error;
             }
+            if (i < FP_SDWAN_MAX_ROUTES)
+                state->route_installed[i] = 1;
         } else {
             cidr(target, route->network, route->bits);
             char *add[] = {"route", "-n", "add", "-net", target, "-interface", ifname, NULL};
@@ -1789,6 +1896,8 @@ const char *fp_sdwan_start(fp_sdwan *state) {
                          "SD-WAN route add %s failed (%s)", target, detail[0] ? detail : "conflict");
                 return state->error;
             }
+            if (i < FP_SDWAN_MAX_ROUTES)
+                state->route_installed[i] = 1;
         }
     }
     if (sdwan_has_local_routes(state)) {
@@ -1876,6 +1985,91 @@ void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
     };
     (void)writev(state->fd, iov, 2);
 }
+
+int fp_sdwan_sync_routes(fp_sdwan *state) {
+    if (!state || state->fd < 0 || !state->ifname[0])
+        return 0;
+    int changed = 0;
+    for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        const fp_sdwan_route *route = &state->routes[i];
+        if (route->owner < 0)
+            continue;
+        int want = !state->route_skipped[i] && !state->route_lan_bypass[i];
+        char target[19];
+        if (!want && state->route_installed[i]) {
+            if (route->bits == 32) {
+                ipv4_text(target, route->network);
+                char *del[] = {"route", "-n", "delete", "-host", target, "-interface", state->ifname, NULL};
+                (void)run_cmd("/sbin/route", del, NULL, 0);
+            } else {
+                cidr(target, route->network, route->bits);
+                char *del[] = {"route", "-n", "delete", "-net", target, "-interface", state->ifname, NULL};
+                (void)run_cmd("/sbin/route", del, NULL, 0);
+            }
+            state->route_installed[i] = 0;
+            ++changed;
+        } else if (want && !state->route_installed[i]) {
+            if (posix_route_on_local_lan(route->network, route->bits, state->ifname)) {
+                state->route_skipped[i] = 1;
+                continue;
+            }
+            int rc;
+            if (route->bits == 32) {
+                ipv4_text(target, route->network);
+                char *add[] = {"route", "-n", "add", "-host", target, "-interface", state->ifname, NULL};
+                rc = run_cmd("/sbin/route", add, NULL, 0);
+            } else {
+                cidr(target, route->network, route->bits);
+                char *add[] = {"route", "-n", "add", "-net", target, "-interface", state->ifname, NULL};
+                rc = run_cmd("/sbin/route", add, NULL, 0);
+            }
+            if (!rc) {
+                state->route_installed[i] = 1;
+                ++changed;
+            }
+        }
+    }
+    return changed > 0 ? 1 : 0;
+}
+
+int fp_sdwan_pin_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t local_ipv4) {
+    if (fd == OP_INVALID_SOCKET || !local_ipv4 || (local_ipv4 >> 24) == 127u)
+        return -1;
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || !ifap)
+        return -1;
+    unsigned ifidx = 0;
+    const char *skip_if = (state && state->ifname[0]) ? state->ifname : "";
+    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+            continue;
+        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
+            continue;
+        if (skip_if[0] && !strcmp(ifa->ifa_name, skip_if))
+            continue;
+        uint32_t addr = ntohl(((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+        if (addr == local_ipv4) {
+            ifidx = if_nametoindex(ifa->ifa_name);
+            break;
+        }
+    }
+    freeifaddrs(ifap);
+    if (!ifidx)
+        return -1;
+    if (op_setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifidx, (op_socklen)sizeof(ifidx)) != 0)
+        return -1;
+    return 0;
+}
+
+int fp_sdwan_bind_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t local_ipv4) {
+    if (fp_sdwan_pin_physical_ipv4(state, fd, local_ipv4) != 0)
+        return -1;
+    struct sockaddr_in src = {0};
+    src.sin_family = AF_INET;
+    src.sin_addr.s_addr = htonl(local_ipv4);
+    src.sin_port = 0;
+    return op_bind(fd, (const struct sockaddr *)&src, (op_socklen)sizeof(src)) == 0 ? 0 : -1;
+}
 #elif !defined(_WIN32)
 const char *fp_sdwan_check(void) {
     return "SD-WAN TUN is unavailable on this platform";
@@ -1947,6 +2141,25 @@ int fp_sdwan_replace(fp_sdwan *state, int fd) {
 int fp_sdwan_heal(fp_sdwan *state) {
     (void)state;
     return 0;
+}
+#endif
+
+#if !(defined(__linux__) && !defined(__ANDROID__)) && !defined(__APPLE__) && !defined(_WIN32)
+int fp_sdwan_sync_routes(fp_sdwan *state) {
+    (void)state;
+    return 0;
+}
+int fp_sdwan_pin_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t local_ipv4) {
+    (void)state;
+    (void)fd;
+    (void)local_ipv4;
+    return -1;
+}
+int fp_sdwan_bind_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t local_ipv4) {
+    (void)state;
+    (void)fd;
+    (void)local_ipv4;
+    return -1;
 }
 #endif
 

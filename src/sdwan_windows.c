@@ -223,7 +223,7 @@ static MIB_IPFORWARD_ROW2 route_row(const fp_sdwan *state, const fp_sdwan_route 
     row.DestinationPrefix.PrefixLength = (UINT8)route->bits;
     row.NextHop.Ipv4.sin_family = AF_INET;
     row.NextHop.Ipv4.sin_addr.s_addr = INADDR_ANY;
-    row.Metric = 0;
+    row.Metric = route->shared ? FP_SDWAN_SHARED_METRIC_WIN : 0;
     row.Protocol = MIB_IPPROTO_NETMGMT;
     return row;
 }
@@ -398,7 +398,7 @@ static DWORD add_routes(fp_sdwan *state) {
                     existing->InterfaceLuid.Value != row.InterfaceLuid.Value) {
                     if (existing->Protocol == MIB_IPPROTO_LOCAL || existing->Loopback) {
                         skip_local = 1;
-                    } else {
+                    } else if (!route->shared) {
                         error = ERROR_OBJECT_ALREADY_EXISTS;
                         break;
                     }
@@ -414,6 +414,8 @@ static DWORD add_routes(fp_sdwan *state) {
                          (unsigned)(route->network >> 24), (unsigned)((route->network >> 16) & 255),
                          (unsigned)((route->network >> 8) & 255), (unsigned)(route->network & 255),
                          route->bits);
+            } else if (!error && i < FP_SDWAN_MAX_ROUTES && state->route_lan_bypass[i]) {
+                state->windows->route_installed[i] = 0;
             } else if (!error) {
                 error = CreateIpForwardEntry2(&row);
                 if (error == ERROR_OBJECT_ALREADY_EXISTS)
@@ -628,6 +630,8 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
             continue;
         for (unsigned k = 0; k < old_state->route_count && k < FP_SDWAN_MAX_ROUTES; ++k) {
             if (win->route_installed[k] && old_state->routes[k].owner >= 0 &&
+                !new_state->route_lan_bypass[i] &&
+                old_state->routes[k].shared == nr->shared &&
                 old_state->routes[k].network == nr->network &&
                 old_state->routes[k].bits == nr->bits) {
                 already_on_win[i] = 1;
@@ -644,7 +648,7 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
                 existing->InterfaceLuid.Value != win->luid.Value) {
                 if (existing->Protocol == MIB_IPPROTO_LOCAL || existing->Loopback) {
                     skip_local[i] = 1;
-                } else {
+                } else if (!nr->shared) {
                     FreeMibTable(table);
                     new_state->permanent_error = 1;
                     snprintf(new_state->error, sizeof(new_state->error),
@@ -665,6 +669,8 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
         int keep = 0;
         for (unsigned i = 0; i < new_state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
             if (new_state->routes[i].owner >= 0 &&
+                !new_state->route_lan_bypass[i] &&
+                new_state->routes[i].shared == old_state->routes[k].shared &&
                 new_state->routes[i].network == old_state->routes[k].network &&
                 new_state->routes[i].bits == old_state->routes[k].bits) {
                 keep = 1;
@@ -722,6 +728,8 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
                      nr->bits);
             continue;
         }
+        if (new_state->route_lan_bypass[i])
+            continue;
         MIB_IPFORWARD_ROW2 add_row = route_row(new_state, nr);
         DWORD rc = CreateIpForwardEntry2(&add_row);
         if (rc == NO_ERROR || rc == ERROR_OBJECT_ALREADY_EXISTS) {
@@ -870,4 +878,100 @@ void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
         memcpy(data, packet, length);
         win->send_packet(win->session, data);
     }
+}
+
+int fp_sdwan_sync_routes(fp_sdwan *state) {
+    if (!state || !state->windows)
+        return 0;
+    fp_sdwan_windows *win = state->windows;
+    PMIB_IPFORWARD_TABLE2 table = NULL;
+    int table_loaded = 0;
+    int changed = 0;
+    for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        const fp_sdwan_route *route = &state->routes[i];
+        if (route->owner < 0)
+            continue;
+        int want = !state->route_skipped[i] && !state->route_lan_bypass[i];
+        if (!want && win->route_installed[i]) {
+            MIB_IPFORWARD_ROW2 row = route_row(state, route);
+            DWORD rc = DeleteIpForwardEntry2(&row);
+            if (rc == NO_ERROR || rc == ERROR_NOT_FOUND) {
+                win->route_installed[i] = 0;
+                ++changed;
+            }
+        } else if (want && !win->route_installed[i]) {
+            if (!table_loaded) {
+                table_loaded = 1;
+                if (GetIpForwardTable2(AF_INET, &table) != NO_ERROR)
+                    table = NULL;
+            }
+            MIB_IPFORWARD_ROW2 row = route_row(state, route);
+            int local_conflict = 0;
+            if (table) {
+                for (ULONG j = 0; j < table->NumEntries; ++j) {
+                    const MIB_IPFORWARD_ROW2 *existing = &table->Table[j];
+                    if (existing->DestinationPrefix.PrefixLength == route->bits &&
+                        existing->DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr ==
+                            row.DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr &&
+                        existing->InterfaceLuid.Value != win->luid.Value &&
+                        (existing->Protocol == MIB_IPPROTO_LOCAL || existing->Loopback)) {
+                        local_conflict = 1;
+                        break;
+                    }
+                }
+            }
+            if (local_conflict) {
+                state->route_skipped[i] = 1;
+                continue;
+            }
+            DWORD rc = CreateIpForwardEntry2(&row);
+            if (rc == NO_ERROR || rc == ERROR_OBJECT_ALREADY_EXISTS) {
+                win->route_installed[i] = 1;
+                ++changed;
+            }
+        }
+    }
+    if (table)
+        FreeMibTable(table);
+    return changed > 0 ? 1 : 0;
+}
+
+int fp_sdwan_pin_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t local_ipv4) {
+    if (fd == OP_INVALID_SOCKET || !local_ipv4 || (local_ipv4 >> 24) == 127u)
+        return -1;
+    PMIB_UNICASTIPADDRESS_TABLE table = NULL;
+    if (GetUnicastIpAddressTable(AF_INET, &table) != NO_ERROR || !table)
+        return -1;
+    NET_IFINDEX if_index = 0;
+    uint32_t want_be = htonl(local_ipv4);
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const MIB_UNICASTIPADDRESS_ROW *row = &table->Table[i];
+        if (state && state->windows && row->InterfaceLuid.Value == state->windows->luid.Value)
+            continue;
+        if (row->InterfaceIndex == 1u)
+            continue;
+        if (row->Address.Ipv4.sin_addr.s_addr == want_be) {
+            if_index = row->InterfaceIndex;
+            if (!if_index)
+                (void)ConvertInterfaceLuidToIndex(&row->InterfaceLuid, &if_index);
+            break;
+        }
+    }
+    FreeMibTable(table);
+    if (!if_index)
+        return -1;
+    DWORD net_if = htonl((DWORD)if_index);
+    if (op_setsockopt(fd, IPPROTO_IP, IP_UNICAST_IF, &net_if, (op_socklen)sizeof(net_if)) != 0)
+        return -1;
+    return 0;
+}
+
+int fp_sdwan_bind_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t local_ipv4) {
+    if (fp_sdwan_pin_physical_ipv4(state, fd, local_ipv4) != 0)
+        return -1;
+    struct sockaddr_in src = {0};
+    src.sin_family = AF_INET;
+    src.sin_addr.s_addr = htonl(local_ipv4);
+    src.sin_port = 0;
+    return op_bind(fd, (const struct sockaddr *)&src, (op_socklen)sizeof(src)) == 0 ? 0 : -1;
 }
