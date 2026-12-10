@@ -560,7 +560,7 @@ static void slot_launch(fp_tcp_family *k, int family, uint64_t now) {
     s->sent = s->received = 0;
     uint64_t timeout = k->slot_timeout_ns
                            ? k->slot_timeout_ns
-                           : (k->source.len ? PUNCH_SAMPLE_TIMEOUT : 2 * SECOND);
+                           : (k->source.len ? PUNCH_SAMPLE_TIMEOUT : 2800 * UINT64_C(1000000));
     s->deadline = now + timeout;
     s->target = (int)index;
     s->phase = 2;
