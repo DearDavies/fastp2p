@@ -2110,6 +2110,30 @@ static int read_socket(op_socket fd, op_buffer *b, size_t limit) {
     }
     return 0;
 }
+static int read_socket_bounded(op_socket fd, op_buffer *b, size_t limit) {
+    uint8_t data[16384];
+    for (int i = 0; i < 16; ++i) {
+        size_t used = op_buffer_size(b);
+        if (used >= limit)
+            return 0;
+        size_t want = limit - used;
+        if (want > sizeof(data))
+            want = sizeof(data);
+        op_ssize n = op_recv(fd, data, want, MSG_DONTWAIT);
+        if (n > 0) {
+            if (op_buffer_add(b, data, (size_t)n, limit))
+                return -1;
+        } else if (n == 0)
+            return -1;
+        else if (errno == EINTR)
+            continue;
+        else if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return 0;
+        else
+            return -1;
+    }
+    return 0;
+}
 static int ws_frame(fastp2p_client *c, uint16_t main, uint16_t sub, const void *data, size_t len) {
     if (!c->ws || !c->running)
         return -1;
@@ -22223,6 +22247,21 @@ static void drain_quic_oversized_datagrams(fastp2p_client *c, tunnel *t) {
             c->tunnel_dirty_tx = 1;
     }
 }
+static size_t tunnel_quic_feed_tx(tunnel *t) {
+    if (!t || !t->quic)
+        return 0;
+    size_t queued = op_buffer_size(&t->tx);
+    if (!queued)
+        return 0;
+    size_t avail = opq_tx_avail(t->quic);
+    if (!avail)
+        return 0;
+    size_t n = queued < avail ? queued : avail;
+    if (opq_write(t->quic, t->tx.data + t->tx.offset, n))
+        return 0;
+    op_buffer_consume(&t->tx, n);
+    return n;
+}
 
 static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
     tunnel *t = &c->tunnels[ti];
@@ -23401,19 +23440,17 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
     }
     accept_punch(c, ti);
     if (t->quic) {
-        if (op_buffer_size(&t->tx) && opq_pending(t->quic) < OP_QUEUE_LIMIT / 2) {
-            size_t tx_n = op_buffer_size(&t->tx);
-            if (opq_write(t->quic, t->tx.data + t->tx.offset, tx_n)) {
-                close_tunnel(c, ti, "QUIC write queue full");
-                return;
-            }
-            op_buffer_consume(&t->tx, tx_n);
-        }
+        (void)tunnel_quic_feed_tx(t);
         if (opq_step(t->quic)) {
             close_tunnel(c, ti, opq_error(t->quic));
             return;
         }
         drain_quic_oversized_datagrams(c, t);
+        if (t->state == T_ACTIVE && t->quic) {
+            uint64_t qrx = opq_last_rx_ns(t->quic);
+            if (qrx > t->last_rx)
+                t->last_rx = qrx;
+        }
         if ((opq_ready(t->quic) && fastp2p_env_enabled("FASTP2P_QUIC_MIGRATE", 1)) ||
             (!opq_ready(t->quic) && t->server)) {
             struct sockaddr_storage cur_peer;
@@ -23443,7 +23480,23 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
             size_t dlen;
             while (t->state && t->quic &&
                    (dlen = opq_read_datagram(t->quic, dgram, sizeof(dgram))) > 0) {
-                if (dlen < 4u || op_u16(dgram) != 4u || op_u16(dgram + 2) != TUN_SDWAN_IPV4)
+                if (dlen < 4u || op_u16(dgram) != 4u)
+                    continue;
+                uint16_t dsub = op_u16(dgram + 2);
+                if (dlen == 4u && (dsub == TUN_KEEPALIVE || dsub == TUN_KEEPALIVE_ACK)) {
+                    if (t->state == T_ACTIVE) {
+                        t->last_rx = mono();
+                        if (dsub == TUN_KEEPALIVE && opq_max_datagram(t->quic) >= 4u) {
+                            uint8_t ack[4];
+                            op_put16(ack, 4);
+                            op_put16(ack + 2, TUN_KEEPALIVE_ACK);
+                            if (!opq_write_datagram(t->quic, ack, sizeof(ack)))
+                                c->tunnel_dirty_tx = 1;
+                        }
+                    }
+                    continue;
+                }
+                if (dsub != TUN_SDWAN_IPV4)
                     continue;
                 if (t->relay_link >= 0 || t->relay_wait || !fp_sdwan_active(c->sdwan) ||
                     !tunnel_ready(t))
@@ -23458,13 +23511,33 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
         if (!t->state || !t->quic)
             return;
         uint8_t bytes[16384];
-        size_t n;
-        while ((n = opq_read(t->quic, bytes, sizeof(bytes))))
-            if (op_buffer_add(&t->rx, bytes, n, OP_QUEUE_LIMIT)) {
-                close_tunnel(c, ti, "peer receive queue full");
-                return;
+        for (int rround = 0; rround < 16 && t->state && t->quic; ++rround) {
+            size_t read_total = 0;
+            while (read_total < 262144u) {
+                size_t rx_used = op_buffer_size(&t->rx);
+                if (rx_used >= OP_QUEUE_LIMIT)
+                    break;
+                size_t want = OP_QUEUE_LIMIT - rx_used;
+                if (want > sizeof(bytes))
+                    want = sizeof(bytes);
+                size_t n = opq_read(t->quic, bytes, want);
+                if (!n)
+                    break;
+                if (op_buffer_add(&t->rx, bytes, n, OP_QUEUE_LIMIT)) {
+                    close_tunnel(c, ti, "peer receive queue full");
+                    return;
+                }
+                read_total += n;
             }
-        read_tunnel_frames(c, ti);
+            size_t rx_before = op_buffer_size(&t->rx);
+            read_tunnel_frames(c, ti);
+            if (!t->state || !t->quic)
+                return;
+            if (!read_total && op_buffer_size(&t->rx) == rx_before)
+                break;
+            if (read_total < 262144u && !op_buffer_size(&t->rx))
+                break;
+        }
         if (!t->state || !t->quic)
             return;
         if (t->state == T_ACTIVE && !t->cert_sent && t->keyed &&
@@ -23474,36 +23547,21 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
             if (!opq_peer_digest(t->quic, digest) && !tseal(c, t, TUN_CERT_BIND, digest, 32))
                 t->cert_sent = 1;
         }
-        if ((op_buffer_size(&t->tx) && opq_pending(t->quic) < OP_QUEUE_LIMIT / 2) ||
-            opq_dgram_queued(t->quic) > 0) {
-            if (op_buffer_size(&t->tx) && opq_pending(t->quic) < OP_QUEUE_LIMIT / 2) {
-                size_t tx_n = op_buffer_size(&t->tx);
-                if (opq_write(t->quic, t->tx.data + t->tx.offset, tx_n)) {
-                    close_tunnel(c, ti, "QUIC write queue full");
-                    return;
-                }
-                op_buffer_consume(&t->tx, tx_n);
-            }
+        size_t fed = tunnel_quic_feed_tx(t);
+        if (fed > 0 || opq_dgram_queued(t->quic) > 0) {
             if (opq_flush_tx(t->quic)) {
                 close_tunnel(c, ti, opq_error(t->quic));
                 return;
             }
             drain_quic_oversized_datagrams(c, t);
-            if (op_buffer_size(&t->tx) && opq_pending(t->quic) < OP_QUEUE_LIMIT / 2) {
-                size_t tx_n = op_buffer_size(&t->tx);
-                if (opq_write(t->quic, t->tx.data + t->tx.offset, tx_n)) {
-                    close_tunnel(c, ti, "QUIC write queue full");
-                    return;
-                }
-                op_buffer_consume(&t->tx, tx_n);
-                if (opq_flush_tx(t->quic)) {
-                    close_tunnel(c, ti, opq_error(t->quic));
-                    return;
-                }
+            if (tunnel_quic_feed_tx(t) > 0 && opq_flush_tx(t->quic)) {
+                close_tunnel(c, ti, opq_error(t->quic));
+                return;
             }
         }
     } else if ((t->state == T_HANDSHAKE || t->state == T_ACTIVE) && t->fd >= 0) {
-        if (flush(t->fd, &t->tx) || read_socket(t->fd, &t->rx, OP_QUEUE_LIMIT)) {
+        size_t rx_before = op_buffer_size(&t->rx);
+        if (flush(t->fd, &t->tx) || read_socket_bounded(t->fd, &t->rx, OP_QUEUE_LIMIT)) {
             if (tcp_spray_handshake_recover(c, ti, now))
                 return;
             if (t->listen_fd < 0 || t->tcp_v2) {
@@ -23514,6 +23572,8 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
             t->fd = -1;
             tcp_reset_tunnel_stream(t);
         } else {
+            if (t->state == T_ACTIVE && op_buffer_size(&t->rx) > rx_before)
+                t->last_rx = mono();
             read_tunnel_frames(c, ti);
             if (t->state && t->fd >= 0 && op_buffer_size(&t->tx) && flush(t->fd, &t->tx)) {
                 if (tcp_spray_handshake_recover(c, ti, now))
@@ -23554,9 +23614,20 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
         }
         uint64_t ka_ms = tunnel_keepalive_ms(c, t, now);
         if (now >= t->last_hb && now - t->last_hb >= ka_ms * MS) {
+            int ka_sent = 0;
+            if (t->quic && opq_max_datagram(t->quic) >= 4u) {
+                uint8_t dg[4];
+                op_put16(dg, 4);
+                op_put16(dg + 2, TUN_KEEPALIVE);
+                if (!opq_write_datagram(t->quic, dg, sizeof(dg)))
+                    ka_sent = 1;
+            }
             if (!tframe(t, TUN_KEEPALIVE, NULL, 0))
+                ka_sent = 1;
+            if (ka_sent) {
                 c->tunnel_dirty_tx = 1;
-            t->last_hb = now;
+                t->last_hb = now;
+            }
             if (now >= t->last_rx && now - t->last_rx >= 15 * NS &&
                 (!t->silent_logged || now - t->silent_logged >= 15 * NS)) {
                 char note[96];
@@ -23607,32 +23678,15 @@ static void flush_dirty_tunnels(fastp2p_client *c) {
         if (!t->state)
             continue;
         if (t->quic) {
-            int moved = 0;
-            if (op_buffer_size(&t->tx) && opq_pending(t->quic) < OP_QUEUE_LIMIT / 2) {
-                size_t n = op_buffer_size(&t->tx);
-                if (opq_write(t->quic, t->tx.data + t->tx.offset, n)) {
-                    close_tunnel(c, i, "QUIC write queue full");
-                    continue;
-                }
-                op_buffer_consume(&t->tx, n);
-                moved = 1;
-            }
+            int moved = tunnel_quic_feed_tx(t) > 0;
             if (moved || opq_dgram_queued(t->quic) > 0) {
                 if (opq_flush_tx(t->quic)) {
                     close_tunnel(c, i, opq_error(t->quic));
                     continue;
                 }
                 drain_quic_oversized_datagrams(c, t);
-                if (op_buffer_size(&t->tx) && opq_pending(t->quic) < OP_QUEUE_LIMIT / 2) {
-                    size_t n = op_buffer_size(&t->tx);
-                    if (opq_write(t->quic, t->tx.data + t->tx.offset, n)) {
-                        close_tunnel(c, i, "QUIC write queue full");
-                        continue;
-                    }
-                    op_buffer_consume(&t->tx, n);
-                    if (opq_flush_tx(t->quic))
-                        close_tunnel(c, i, opq_error(t->quic));
-                }
+                if (tunnel_quic_feed_tx(t) > 0 && opq_flush_tx(t->quic))
+                    close_tunnel(c, i, opq_error(t->quic));
             }
         } else if ((t->state == T_HANDSHAKE || t->state == T_ACTIVE) && t->fd >= 0 &&
                    op_buffer_size(&t->tx)) {

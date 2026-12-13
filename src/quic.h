@@ -29,6 +29,8 @@ size_t opq_read_datagram(opq *q, void *data, size_t capacity);
 size_t opq_pop_oversized_datagram(opq *q, void *data, size_t capacity);
 size_t opq_dgram_queued(const opq *q);
 size_t opq_pending(const opq *q);
+size_t opq_tx_avail(const opq *q);
+uint64_t opq_last_rx_ns(const opq *q);
 int opq_write_blocked(const opq *q);
 int opq_has_more_tx(const opq *q);
 uint64_t opq_expiry(const opq *q);
