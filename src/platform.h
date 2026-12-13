@@ -121,6 +121,10 @@ int op_setsockopt(op_socket fd, int level, int option, const void *value, op_soc
 int op_getsockopt(op_socket fd, int level, int option, void *value, op_socklen *length);
 int op_reuse_socket(op_socket fd);
 int op_set_ip_ttl(op_socket fd, int ttl);
+void op_tcp_set_quickack(op_socket fd);
+void op_tcp_set_notsent_lowat(op_socket fd, unsigned bytes);
+int op_tcp_unsent_bytes(op_socket fd, size_t *out_unsent, size_t *out_cwnd);
+int op_tcp_tune_sdwan_sndbuf(op_socket fd, unsigned *cur_sndbuf);
 int op_address_equal(const struct sockaddr *a, op_socklen alen, const struct sockaddr *b,
                      op_socklen blen);
 int op_poll(op_pollfd *fds, unsigned count, int timeout);

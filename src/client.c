@@ -622,6 +622,15 @@ typedef struct {
     uint64_t udp_next_subburst_ns;
     uint16_t udp_birthday_seed, udp_birthday_step;
     uint64_t active_at;
+    uint64_t tcp_unsent_at;
+    uint64_t tcp_sndbuf_tuned_at;
+    size_t tcp_unsent_bytes;
+    size_t tcp_cwnd_bytes;
+    unsigned tcp_sndbuf_cur;
+    uint8_t tcp_unsent_dirty;
+    uint8_t tcp_have_unsent;
+    uint8_t tcp_rx_more;
+    uint8_t sdwan_used;
     char peer[32], ip[OP_ADDR_TEXT], mapped_ip[OP_ADDR_TEXT], mode[16], probe[96];
     size_t probe_len;
     char peer_text[OP_FAM_COUNT][OP_ADDR_TEXT], mapped_text[OP_FAM_COUNT][OP_ADDR_TEXT];
@@ -2092,6 +2101,16 @@ static int flush(op_socket fd, op_buffer *b) {
     }
     return 0;
 }
+static int tcp_low_latency_enabled(void) {
+    return fastp2p_env_enabled("FASTP2P_TCP_LOW_LATENCY", 1);
+}
+static int flush_tunnel_tx(tunnel *t) {
+    size_t before = op_buffer_size(&t->tx);
+    int rv = flush(t->fd, &t->tx);
+    if (op_buffer_size(&t->tx) < before)
+        t->tcp_unsent_dirty = 1;
+    return rv;
+}
 static int read_socket(op_socket fd, op_buffer *b, size_t limit) {
     uint8_t data[16384];
     for (int i = 0; i < 16; ++i) {
@@ -2210,6 +2229,14 @@ static void tcp_reset_tunnel_stream(tunnel *t) {
     op_buffer_clear(&t->tx);
     memset(&t->tcp_rx_mask, 0, sizeof(t->tcp_rx_mask));
     memset(&t->tcp_tx_mask, 0, sizeof(t->tcp_tx_mask));
+    t->tcp_unsent_at = 0;
+    t->tcp_sndbuf_tuned_at = 0;
+    t->tcp_unsent_bytes = 0;
+    t->tcp_cwnd_bytes = 0;
+    t->tcp_sndbuf_cur = 0;
+    t->tcp_unsent_dirty = 0;
+    t->tcp_have_unsent = 0;
+    t->tcp_rx_more = 0;
 }
 static int tcp_start_tunnel_stream(tunnel *t) {
     tcp_reset_tunnel_stream(t);
@@ -15728,6 +15755,10 @@ static void tunnel_active(fastp2p_client *c, int index) {
         if (pfam >= 0 && pfam < OP_FAM_COUNT)
             t->family = pfam;
     }
+    if (t->transport == FASTP2P_TRANSPORT_TCP && t->fd >= 0 && tcp_low_latency_enabled()) {
+        op_tcp_set_notsent_lowat(t->fd, 32768u);
+        op_tcp_set_quickack(t->fd);
+    }
     t->detached_at = t->release_sent = 0;
     t->released = 0;
     t->active_since = mono();
@@ -17466,6 +17497,69 @@ static void sdwan_note_drop(fastp2p_client *c, const char *why) {
     fprintf(stderr, "sdwan data path: %s\n", why);
 }
 
+#define FP_SDWAN_TCP_BULK_MIN 32768u
+#define FP_SDWAN_TCP_BULK_MAX 131072u
+#define FP_SDWAN_TCP_PRIO_PKT_MAX 160u
+static size_t sdwan_tcp_limit(int have_kernel, size_t cwnd, int is_prio) {
+    if (have_kernel) {
+        size_t bulk = FP_SDWAN_TCP_BULK_MIN;
+        if (cwnd / 4u > bulk)
+            bulk = cwnd / 4u;
+        if (bulk > FP_SDWAN_TCP_BULK_MAX)
+            bulk = FP_SDWAN_TCP_BULK_MAX;
+        return is_prio ? (bulk + 65536u) : bulk;
+    }
+    return is_prio ? 98304u : 24576u;
+}
+static int sdwan_tcp_allow(tunnel *t, size_t pkt_len) {
+    if (!t || t->fd < 0 || !tcp_low_latency_enabled())
+        return 1;
+    uint64_t now = mono();
+    t->sdwan_used = 1;
+    if (!t->tcp_sndbuf_cur || now >= t->tcp_sndbuf_tuned_at + 200 * MS) {
+        op_tcp_tune_sdwan_sndbuf(t->fd, &t->tcp_sndbuf_cur);
+        t->tcp_sndbuf_tuned_at = now;
+    }
+    int is_prio = pkt_len <= FP_SDWAN_TCP_PRIO_PKT_MAX;
+    size_t tx_used = op_buffer_size(&t->tx);
+    if (tx_used >= 16384u) {
+        if (flush_tunnel_tx(t) < 0)
+            return 0;
+        tx_used = op_buffer_size(&t->tx);
+    }
+    int queried = 0;
+    if (t->tcp_unsent_dirty || !t->tcp_unsent_at || now >= t->tcp_unsent_at + 2 * MS ||
+        tx_used >= 16384u) {
+        size_t ku = 0, cwnd = 0;
+        if (!op_tcp_unsent_bytes(t->fd, &ku, &cwnd)) {
+            t->tcp_unsent_bytes = ku;
+            t->tcp_cwnd_bytes = cwnd;
+            t->tcp_have_unsent = 1;
+        } else {
+            t->tcp_unsent_bytes = 0;
+            t->tcp_cwnd_bytes = 0;
+            t->tcp_have_unsent = 0;
+        }
+        t->tcp_unsent_at = now;
+        t->tcp_unsent_dirty = 0;
+        queried = 1;
+    }
+    size_t limit = sdwan_tcp_limit(t->tcp_have_unsent, t->tcp_cwnd_bytes, is_prio);
+    if (tx_used + t->tcp_unsent_bytes >= limit) {
+        if (!queried && t->tcp_have_unsent && now >= t->tcp_unsent_at + 250000ull) {
+            size_t ku = 0, cwnd = 0;
+            if (!op_tcp_unsent_bytes(t->fd, &ku, &cwnd)) {
+                t->tcp_unsent_bytes = ku;
+                t->tcp_cwnd_bytes = cwnd;
+                t->tcp_unsent_at = now;
+                limit = sdwan_tcp_limit(1, cwnd, is_prio);
+            }
+        }
+        if (tx_used + t->tcp_unsent_bytes >= limit)
+            return 0;
+    }
+    return 1;
+}
 static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, uint8_t *packet,
                        size_t length) {
     fp_sdwan *state = c->sdwan;
@@ -17503,6 +17597,10 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
                     return;
                 }
             }
+        }
+        if (!t->quic && t->fd >= 0 && !sdwan_tcp_allow(t, length)) {
+            ++state->drop_link;
+            return;
         }
         if (!tseal(c, t, TUN_SDWAN_IPV4, packet, length)) {
             c->tunnel_dirty_tx = 1;
@@ -23561,7 +23659,8 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
         }
     } else if ((t->state == T_HANDSHAKE || t->state == T_ACTIVE) && t->fd >= 0) {
         size_t rx_before = op_buffer_size(&t->rx);
-        if (flush(t->fd, &t->tx) || read_socket_bounded(t->fd, &t->rx, OP_QUEUE_LIMIT)) {
+        t->tcp_rx_more = 0;
+        if (flush_tunnel_tx(t) || read_socket_bounded(t->fd, &t->rx, OP_QUEUE_LIMIT)) {
             if (tcp_spray_handshake_recover(c, ti, now))
                 return;
             if (t->listen_fd < 0 || t->tcp_v2) {
@@ -23572,10 +23671,23 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
             t->fd = -1;
             tcp_reset_tunnel_stream(t);
         } else {
-            if (t->state == T_ACTIVE && op_buffer_size(&t->rx) > rx_before)
+            if (t->state == T_ACTIVE && op_buffer_size(&t->rx) > rx_before) {
                 t->last_rx = mono();
-            read_tunnel_frames(c, ti);
-            if (t->state && t->fd >= 0 && op_buffer_size(&t->tx) && flush(t->fd, &t->tx)) {
+                if (tcp_low_latency_enabled())
+                    op_tcp_set_quickack(t->fd);
+            }
+            for (int rround = 0; rround < 16 && t->state && t->fd >= 0; ++rround) {
+                size_t before_frames = op_buffer_size(&t->rx);
+                read_tunnel_frames(c, ti);
+                if (!t->state || t->fd < 0)
+                    return;
+                size_t after_frames = op_buffer_size(&t->rx);
+                if (after_frames == before_frames)
+                    break;
+                if (rround == 15 && after_frames >= 8u)
+                    t->tcp_rx_more = 1;
+            }
+            if (t->state && t->fd >= 0 && op_buffer_size(&t->tx) && flush_tunnel_tx(t)) {
                 if (tcp_spray_handshake_recover(c, ti, now))
                     return;
                 if (t->listen_fd < 0 || t->tcp_v2) {
@@ -23690,7 +23802,7 @@ static void flush_dirty_tunnels(fastp2p_client *c) {
             }
         } else if ((t->state == T_HANDSHAKE || t->state == T_ACTIVE) && t->fd >= 0 &&
                    op_buffer_size(&t->tx)) {
-            if (flush(t->fd, &t->tx)) {
+            if (flush_tunnel_tx(t)) {
                 if (tcp_spray_handshake_recover(c, i, mono()))
                     continue;
                 if (t->listen_fd < 0 || t->tcp_v2)
@@ -29608,6 +29720,10 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
             const tunnel *t = &c->tunnels[i];
             if (!t->state)
                 continue;
+            if (!t->quic && t->tcp_rx_more) {
+                wait_ms = 0;
+                break;
+            }
             const opq *qs[2] = {t->quic, t->cgn_quic};
             for (int qi = 0; qi < 2; ++qi) {
                 const opq *q = qs[qi];

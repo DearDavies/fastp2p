@@ -57,11 +57,13 @@ struct opq {
     uint64_t last_rx_ns;
     uint64_t last_same_peer_rx_ns;
     uint64_t rx_progress_seq;
+    uint64_t small_ack_recent_ns;
     uint8_t seen_nonces[32][12];
     uint8_t seen_nonce_pos;
     uint8_t seen_nonce_count;
     uint8_t big_tx_active;
     uint8_t big_tx_pto_streak;
+    uint8_t big_dg_lost_streak;
     uint8_t server_rebound;
     size_t tx_mtu;
     int64_t stream;
@@ -244,6 +246,7 @@ static int acknowledged(ngtcp2_conn *conn, int64_t sid, uint64_t offset, uint64_
     if (end > q->total_acked) {
         q->total_acked = end;
         ++q->rx_progress_seq;
+        q->small_ack_recent_ns = now_ns();
         if (q->big_tx_active && q->total_acked > q->big_tx_acked_snap) {
             q->big_tx_active = 0;
             q->big_tx_pto_streak = 0;
@@ -283,9 +286,29 @@ static int receive_datagram(ngtcp2_conn *conn, uint32_t flags, const uint8_t *da
     return 0;
 }
 static int ack_datagram_cb(ngtcp2_conn *conn, uint64_t dgram_id, void *user) {
+    opq *q = user;
     (void)conn;
-    (void)dgram_id;
-    ++((opq *)user)->rx_progress_seq;
+    ++q->rx_progress_seq;
+    if (dgram_id == 1u)
+        q->big_dg_lost_streak = 0;
+    else
+        q->small_ack_recent_ns = now_ns();
+    return 0;
+}
+static int lost_datagram_cb(ngtcp2_conn *conn, uint64_t dgram_id, void *user) {
+    opq *q = user;
+    (void)conn;
+    if (dgram_id == 1u && q->ready && q->tx_mtu > OPQ_MTU_FALLBACK) {
+        uint64_t now = now_ns();
+        if (q->big_dg_lost_streak < 255u)
+            ++q->big_dg_lost_streak;
+        if (q->big_dg_lost_streak >= 12u && q->small_ack_recent_ns &&
+            now >= q->small_ack_recent_ns &&
+            now - q->small_ack_recent_ns <= UINT64_C(1000000000)) {
+            q->tx_mtu = OPQ_MTU_FALLBACK;
+            q->big_dg_lost_streak = 0;
+        }
+    }
     return 0;
 }
 typedef struct {
@@ -395,6 +418,7 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
         .acked_stream_data_offset = acknowledged,
         .recv_datagram = receive_datagram,
         .ack_datagram = ack_datagram_cb,
+        .lost_datagram = lost_datagram_cb,
         .encrypt = ngtcp2_crypto_encrypt_cb,
         .decrypt = opq_decrypt_cb,
         .hp_mask = ngtcp2_crypto_hp_mask_cb,
@@ -597,6 +621,8 @@ static int reset_server_handshake(opq *q) {
     q->seen_nonce_count = 0;
     q->big_tx_active = 0;
     q->big_tx_pto_streak = 0;
+    q->big_dg_lost_streak = 0;
+    q->small_ack_recent_ns = 0;
     q->server_rebound = 0;
     q->tls = SSL_new(q->tls_context);
     if (!q->tls || ngtcp2_crypto_ossl_ctx_new(&q->native_tls, q->tls))
@@ -1007,9 +1033,10 @@ static int flush_packets(opq *q) {
                 continue;
             }
             int dg_accepted = 0;
+            uint64_t dg_id = dg->len > OPQ_MTU_FALLBACK - 44u ? 1u : 0u;
             ngtcp2_vec dvec = {dg->data, dg->len};
             n = ngtcp2_conn_writev_datagram(q->conn, &path.path, &pi, q->blocked_packet, pkt_cap,
-                                            &dg_accepted, 0, 0, &dvec, 1, now_ns());
+                                            &dg_accepted, 0, dg_id, &dvec, 1, now_ns());
             if (n < 0)
                 return fail(q, "QUIC datagram", (int)n);
             if (dg_accepted != 0) {
