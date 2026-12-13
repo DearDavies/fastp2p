@@ -476,8 +476,8 @@ int op_tcp_tune_sdwan_sndbuf(op_socket fd, unsigned *cur_sndbuf) {
         uint64_t calc = (uint64_t)info.Cwnd * 2u + 32768u;
         if (calc < 49152u)
             calc = 49152u;
-        if (calc > 524288u)
-            calc = 524288u;
+        if (calc > 1048576u)
+            calc = 1048576u;
         target = (unsigned)((calc + 16383u) & ~UINT64_C(16383));
     }
 #endif

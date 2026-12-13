@@ -630,6 +630,7 @@ typedef struct {
     uint8_t tcp_unsent_dirty;
     uint8_t tcp_have_unsent;
     uint8_t tcp_rx_more;
+    uint8_t tcp_overlay_paused;
     uint8_t sdwan_used;
     char peer[32], ip[OP_ADDR_TEXT], mapped_ip[OP_ADDR_TEXT], mode[16], probe[96];
     size_t probe_len;
@@ -850,6 +851,7 @@ struct fastp2p_client {
     unsigned udp_prev_self_pkts;
     uint64_t udp_prev_self_bloom[4096];
     unsigned tcp_prev_self_syns;
+    unsigned overlay_rr;
     int tcp_prev_self_multi_ip;
     int tcp_prev_self_edm;
     uint64_t tcp_prev_self_peer_id;
@@ -2111,6 +2113,90 @@ static int flush_tunnel_tx(tunnel *t) {
         t->tcp_unsent_dirty = 1;
     return rv;
 }
+#define FP_SDWAN_TCP_BULK_MIN 32768u
+#define FP_SDWAN_TCP_BULK_MAX 131072u
+#define FP_SDWAN_TCP_PRIO_PKT_MAX 160u
+#define FP_OVERLAY_TCP_LIMIT_MIN 65536u
+#define FP_OVERLAY_TCP_LIMIT_MAX 262144u
+static size_t sdwan_tcp_limit(int have_kernel, size_t cwnd, int is_prio) {
+    if (have_kernel) {
+        size_t bulk = FP_SDWAN_TCP_BULK_MIN;
+        if (cwnd / 4u > bulk)
+            bulk = cwnd / 4u;
+        if (bulk > FP_SDWAN_TCP_BULK_MAX)
+            bulk = FP_SDWAN_TCP_BULK_MAX;
+        return is_prio ? (bulk + 65536u) : bulk;
+    }
+    return is_prio ? 98304u : 24576u;
+}
+static size_t tcp_overlay_tx_limit(int have_kernel, size_t cwnd) {
+    if (have_kernel) {
+        size_t lim = FP_OVERLAY_TCP_LIMIT_MIN;
+        if (cwnd / 2u > lim)
+            lim = cwnd / 2u;
+        if (lim > FP_OVERLAY_TCP_LIMIT_MAX)
+            lim = FP_OVERLAY_TCP_LIMIT_MAX;
+        return lim;
+    }
+    return 49152u;
+}
+static int tunnel_tcp_backlog_ok(tunnel *t, int unreliable, size_t pkt_len) {
+    if (!t || t->fd < 0 || !tcp_low_latency_enabled())
+        return 1;
+    uint64_t now = mono();
+    t->sdwan_used = 1;
+    if (!t->tcp_sndbuf_cur || now >= t->tcp_sndbuf_tuned_at + 200 * MS) {
+        op_tcp_tune_sdwan_sndbuf(t->fd, &t->tcp_sndbuf_cur);
+        t->tcp_sndbuf_tuned_at = now;
+    }
+    int is_prio = unreliable && pkt_len <= FP_SDWAN_TCP_PRIO_PKT_MAX;
+    size_t tx_used = op_buffer_size(&t->tx);
+    if (tx_used >= 16384u) {
+        if (flush_tunnel_tx(t) < 0)
+            return 0;
+        tx_used = op_buffer_size(&t->tx);
+    }
+    int queried = 0;
+    if (t->tcp_unsent_dirty || !t->tcp_unsent_at || now >= t->tcp_unsent_at + 2 * MS ||
+        tx_used >= 16384u) {
+        size_t ku = 0, cwnd = 0;
+        if (!op_tcp_unsent_bytes(t->fd, &ku, &cwnd)) {
+            t->tcp_unsent_bytes = ku;
+            t->tcp_cwnd_bytes = cwnd;
+            t->tcp_have_unsent = 1;
+        } else {
+            t->tcp_unsent_bytes = 0;
+            t->tcp_cwnd_bytes = 0;
+            t->tcp_have_unsent = 0;
+        }
+        t->tcp_unsent_at = now;
+        t->tcp_unsent_dirty = 0;
+        queried = 1;
+    }
+    size_t limit = unreliable ? sdwan_tcp_limit(t->tcp_have_unsent, t->tcp_cwnd_bytes, is_prio)
+                              : tcp_overlay_tx_limit(t->tcp_have_unsent, t->tcp_cwnd_bytes);
+    if (tx_used + t->tcp_unsent_bytes >= limit) {
+        if (!queried && t->tcp_have_unsent && now >= t->tcp_unsent_at + 250000ull) {
+            size_t ku = 0, cwnd = 0;
+            if (!op_tcp_unsent_bytes(t->fd, &ku, &cwnd)) {
+                t->tcp_unsent_bytes = ku;
+                t->tcp_cwnd_bytes = cwnd;
+                t->tcp_unsent_at = now;
+                limit = unreliable ? sdwan_tcp_limit(1, cwnd, is_prio)
+                                   : tcp_overlay_tx_limit(1, cwnd);
+            }
+        }
+        if (tx_used + t->tcp_unsent_bytes >= limit)
+            return 0;
+    }
+    return 1;
+}
+static int sdwan_tcp_allow(tunnel *t, size_t pkt_len) {
+    return tunnel_tcp_backlog_ok(t, 1, pkt_len);
+}
+static int tunnel_tcp_stream_congested(tunnel *t) {
+    return !tunnel_tcp_backlog_ok(t, 0, 0);
+}
 static int read_socket(op_socket fd, op_buffer *b, size_t limit) {
     uint8_t data[16384];
     for (int i = 0; i < 16; ++i) {
@@ -2237,6 +2323,7 @@ static void tcp_reset_tunnel_stream(tunnel *t) {
     t->tcp_unsent_dirty = 0;
     t->tcp_have_unsent = 0;
     t->tcp_rx_more = 0;
+    t->tcp_overlay_paused = 0;
 }
 static int tcp_start_tunnel_stream(tunnel *t) {
     tcp_reset_tunnel_stream(t);
@@ -16039,8 +16126,12 @@ static void tick_socks_udp(fastp2p_client *c, int index) {
             memcpy(early + 2, data, length);
             if (op_buffer_add(&o->early, early, length + 2, 65536))
                 close_overlay(c, oi, 1);
-        } else if (overlay_data(c, oi, data, length))
-            close_overlay(c, oi, 1);
+        } else {
+            tunnel *t = o->tunnel_index >= 0 ? &c->tunnels[o->tunnel_index] : NULL;
+            if (t && !t->quic && t->fd >= 0 && !sdwan_tcp_allow(t, length))
+                continue;
+            (void)overlay_data(c, oi, data, length);
+        }
     }
 }
 static void tick_socks(fastp2p_client *c, uint64_t now) {
@@ -17497,69 +17588,6 @@ static void sdwan_note_drop(fastp2p_client *c, const char *why) {
     fprintf(stderr, "sdwan data path: %s\n", why);
 }
 
-#define FP_SDWAN_TCP_BULK_MIN 32768u
-#define FP_SDWAN_TCP_BULK_MAX 131072u
-#define FP_SDWAN_TCP_PRIO_PKT_MAX 160u
-static size_t sdwan_tcp_limit(int have_kernel, size_t cwnd, int is_prio) {
-    if (have_kernel) {
-        size_t bulk = FP_SDWAN_TCP_BULK_MIN;
-        if (cwnd / 4u > bulk)
-            bulk = cwnd / 4u;
-        if (bulk > FP_SDWAN_TCP_BULK_MAX)
-            bulk = FP_SDWAN_TCP_BULK_MAX;
-        return is_prio ? (bulk + 65536u) : bulk;
-    }
-    return is_prio ? 98304u : 24576u;
-}
-static int sdwan_tcp_allow(tunnel *t, size_t pkt_len) {
-    if (!t || t->fd < 0 || !tcp_low_latency_enabled())
-        return 1;
-    uint64_t now = mono();
-    t->sdwan_used = 1;
-    if (!t->tcp_sndbuf_cur || now >= t->tcp_sndbuf_tuned_at + 200 * MS) {
-        op_tcp_tune_sdwan_sndbuf(t->fd, &t->tcp_sndbuf_cur);
-        t->tcp_sndbuf_tuned_at = now;
-    }
-    int is_prio = pkt_len <= FP_SDWAN_TCP_PRIO_PKT_MAX;
-    size_t tx_used = op_buffer_size(&t->tx);
-    if (tx_used >= 16384u) {
-        if (flush_tunnel_tx(t) < 0)
-            return 0;
-        tx_used = op_buffer_size(&t->tx);
-    }
-    int queried = 0;
-    if (t->tcp_unsent_dirty || !t->tcp_unsent_at || now >= t->tcp_unsent_at + 2 * MS ||
-        tx_used >= 16384u) {
-        size_t ku = 0, cwnd = 0;
-        if (!op_tcp_unsent_bytes(t->fd, &ku, &cwnd)) {
-            t->tcp_unsent_bytes = ku;
-            t->tcp_cwnd_bytes = cwnd;
-            t->tcp_have_unsent = 1;
-        } else {
-            t->tcp_unsent_bytes = 0;
-            t->tcp_cwnd_bytes = 0;
-            t->tcp_have_unsent = 0;
-        }
-        t->tcp_unsent_at = now;
-        t->tcp_unsent_dirty = 0;
-        queried = 1;
-    }
-    size_t limit = sdwan_tcp_limit(t->tcp_have_unsent, t->tcp_cwnd_bytes, is_prio);
-    if (tx_used + t->tcp_unsent_bytes >= limit) {
-        if (!queried && t->tcp_have_unsent && now >= t->tcp_unsent_at + 250000ull) {
-            size_t ku = 0, cwnd = 0;
-            if (!op_tcp_unsent_bytes(t->fd, &ku, &cwnd)) {
-                t->tcp_unsent_bytes = ku;
-                t->tcp_cwnd_bytes = cwnd;
-                t->tcp_unsent_at = now;
-                limit = sdwan_tcp_limit(1, cwnd, is_prio);
-            }
-        }
-        if (tx_used + t->tcp_unsent_bytes >= limit)
-            return 0;
-    }
-    return 1;
-}
 static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, uint8_t *packet,
                        size_t length) {
     fp_sdwan *state = c->sdwan;
@@ -24136,7 +24164,12 @@ static void tick_udp_listeners(fastp2p_client *c, uint64_t now) {
     }
 }
 static void tick_overlays(fastp2p_client *c, uint64_t now) {
-    for (int i = 0; i < NO; ++i) {
+    for (int ti = 0; ti < NT; ++ti)
+        c->tunnels[ti].tcp_overlay_paused = 0;
+    unsigned start = c->overlay_rr % (unsigned)NO;
+    c->overlay_rr = (start + 1u) % (unsigned)NO;
+    for (int step = 0; step < NO; ++step) {
+        int i = (int)((start + (unsigned)step) % (unsigned)NO);
         overlay *o = &c->overlays[i];
         if (!o->used)
             continue;
@@ -24163,7 +24196,16 @@ static void tick_overlays(fastp2p_client *c, uint64_t now) {
         }
         if (o->waiting)
             continue;
+        tunnel *t = &c->tunnels[o->tunnel_index];
+        if (!o->local_udp && !o->udp && flush(o->fd, &o->tx)) {
+            close_overlay(c, i, 1);
+            continue;
+        }
         if (o->socks_state == S_STREAM && op_buffer_size(&o->socks_rx)) {
+            if (!t->quic && t->fd >= 0 && tunnel_tcp_stream_congested(t)) {
+                t->tcp_overlay_paused = 1;
+                continue;
+            }
             size_t length = op_buffer_size(&o->socks_rx);
             if (length > 4096)
                 length = 4096;
@@ -24178,8 +24220,15 @@ static void tick_overlays(fastp2p_client *c, uint64_t now) {
         }
         while (op_buffer_size(&o->early) >= 2) {
             size_t len = op_u16(o->early.data + o->early.offset);
-            if (op_buffer_size(&o->early) < len + 2 ||
-                overlay_data(c, i, o->early.data + o->early.offset + 2, len)) {
+            if (op_buffer_size(&o->early) < len + 2) {
+                close_overlay(c, i, 1);
+                break;
+            }
+            if (o->udp && !t->quic && t->fd >= 0 && !sdwan_tcp_allow(t, len)) {
+                op_buffer_consume(&o->early, len + 2);
+                continue;
+            }
+            if (overlay_data(c, i, o->early.data + o->early.offset + 2, len) && !o->udp) {
                 close_overlay(c, i, 1);
                 break;
             }
@@ -24206,10 +24255,20 @@ static void tick_overlays(fastp2p_client *c, uint64_t now) {
             if (o->write_shutdown) close_overlay(c, i, 0);
             continue;
         }
-        tunnel *t = &c->tunnels[o->tunnel_index];
-        if (op_buffer_size(&t->tx) > OP_QUEUE_LIMIT / 2 ||
-            (t->quic && opq_pending(t->quic) > OP_QUEUE_LIMIT / 2))
+        if (!o->udp) {
+            if (!t->quic && t->fd >= 0) {
+                if (tunnel_tcp_stream_congested(t)) {
+                    t->tcp_overlay_paused = 1;
+                    continue;
+                }
+            } else if (op_buffer_size(&t->tx) > OP_QUEUE_LIMIT / 2 ||
+                       (t->quic && opq_pending(t->quic) > OP_QUEUE_LIMIT / 2)) {
+                continue;
+            }
+        } else if (t->quic && (op_buffer_size(&t->tx) > OP_QUEUE_LIMIT / 2 ||
+                               opq_pending(t->quic) > OP_QUEUE_LIMIT / 2)) {
             continue;
+        }
         for (int k = 0; k < 8; ++k) {
             uint8_t data[4096];
             op_ssize n = op_recv(o->fd, data, sizeof(data),
@@ -24218,9 +24277,19 @@ static void tick_overlays(fastp2p_client *c, uint64_t now) {
                 continue;
             }
             if (n > 0 || (n == 0 && o->udp)) {
-                if (overlay_data(c, i, data, (size_t)n)) {
-                    close_overlay(c, i, 1);
-                    break;
+                if (o->udp) {
+                    if (!t->quic && t->fd >= 0 && !sdwan_tcp_allow(t, (size_t)n))
+                        continue;
+                    (void)overlay_data(c, i, data, (size_t)n);
+                } else {
+                    if (overlay_data(c, i, data, (size_t)n)) {
+                        close_overlay(c, i, 1);
+                        break;
+                    }
+                    if (!t->quic && t->fd >= 0 && tunnel_tcp_stream_congested(t)) {
+                        t->tcp_overlay_paused = 1;
+                        break;
+                    }
                 }
             } else if (!n) {
                 o->read_eof = 1;
@@ -24597,6 +24666,8 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                     o->app_index = i;
                     o->tunnel_index = a->tunnel_index;
                     request_overlay(c, oi);
+                    if (!c->overlays[oi].used)
+                        continue;
                 }
                 overlay *o = &c->overlays[oi];
                 if (o->waiting) {
@@ -24605,8 +24676,12 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                     memcpy(packet + 2, data, (size_t)n);
                     if (op_buffer_add(&o->early, packet, (size_t)n + 2, 65536))
                         close_overlay(c, oi, 1);
-                } else if (overlay_data(c, oi, data, (size_t)n))
-                    close_overlay(c, oi, 1);
+                } else {
+                    tunnel *t = o->tunnel_index >= 0 ? &c->tunnels[o->tunnel_index] : NULL;
+                    if (t && !t->quic && t->fd >= 0 && !sdwan_tcp_allow(t, (size_t)n))
+                        continue;
+                    (void)overlay_data(c, oi, data, (size_t)n);
+                }
             }
         }
     }
@@ -29724,6 +29799,9 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
                 wait_ms = 0;
                 break;
             }
+            if (!t->quic && t->tcp_overlay_paused && t->tcp_have_unsent &&
+                t->tcp_cwnd_bytes > 131072u && wait_ms > 2)
+                wait_ms = 2;
             const opq *qs[2] = {t->quic, t->cgn_quic};
             for (int qi = 0; qi < 2; ++qi) {
                 const opq *q = qs[qi];
@@ -29885,7 +29963,8 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
                 if (t->fd >= 0 &&
                     (t->state == T_ACTIVE || t->state == T_QUIC || t->state == T_HANDSHAKE)) {
                     short ev = CURL_WAIT_POLLIN;
-                    if (t->quic ? opq_write_blocked(t->quic) : (op_buffer_size(&t->tx) > 0))
+                    if (t->quic ? opq_write_blocked(t->quic)
+                                : (op_buffer_size(&t->tx) > 0 || t->tcp_overlay_paused))
                         ev |= CURL_WAIT_POLLOUT;
                     extra[count++] = (struct curl_waitfd){.fd = (curl_socket_t)t->fd, .events = ev};
                 }
@@ -29899,9 +29978,12 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
             for (int i = 0; i < NO && count < POLL_EXTRA_CAP; ++i) {
                 const overlay *o = &c->overlays[i];
                 if (o->used && !o->local_udp && o->connected && o->fd >= 0) {
-                    short ev = (short)(CURL_WAIT_POLLIN |
+                    int paused = (!o->udp && o->tunnel_index >= 0 && o->tunnel_index < NT &&
+                                  c->tunnels[o->tunnel_index].tcp_overlay_paused);
+                    short ev = (short)((paused ? 0 : CURL_WAIT_POLLIN) |
                                        ((!o->udp && op_buffer_size(&o->tx)) ? CURL_WAIT_POLLOUT : 0));
-                    extra[count++] = (struct curl_waitfd){.fd = (curl_socket_t)o->fd, .events = ev};
+                    if (ev)
+                        extra[count++] = (struct curl_waitfd){.fd = (curl_socket_t)o->fd, .events = ev};
                 }
             }
         }
