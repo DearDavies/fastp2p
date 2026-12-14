@@ -375,11 +375,16 @@ void op_tcp_set_notsent_lowat(op_socket fd, unsigned bytes) {
     (void)op_setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &value, (op_socklen)sizeof(value));
 #endif
 }
-int op_tcp_unsent_bytes(op_socket fd, size_t *out_unsent, size_t *out_cwnd) {
+int op_tcp_tx_metrics(op_socket fd, size_t *out_unsent, size_t *out_cwnd,
+                      uint64_t *out_pacing_bps, uint32_t *out_rtt_us) {
     if (out_unsent)
         *out_unsent = 0;
     if (out_cwnd)
         *out_cwnd = 0;
+    if (out_pacing_bps)
+        *out_pacing_bps = 0;
+    if (out_rtt_us)
+        *out_rtt_us = 0;
     if (fd < 0 || !out_unsent)
         return -1;
 #if defined(__linux__) && defined(TCP_INFO)
@@ -431,6 +436,15 @@ int op_tcp_unsent_bytes(op_socket fd, size_t *out_unsent, size_t *out_cwnd) {
     size_t mss = info.tcpi_snd_mss ? (size_t)info.tcpi_snd_mss : 1448u;
     if (out_cwnd && (size_t)len >= offsetof(struct op_linux_tcp_info, tcpi_snd_cwnd) + sizeof(uint32_t))
         *out_cwnd = (size_t)info.tcpi_snd_cwnd * mss;
+    if (out_rtt_us && (size_t)len >= offsetof(struct op_linux_tcp_info, tcpi_rtt) + sizeof(uint32_t))
+        *out_rtt_us = info.tcpi_rtt;
+    if (out_pacing_bps &&
+        (size_t)len >= offsetof(struct op_linux_tcp_info, tcpi_pacing_rate) + sizeof(uint64_t)) {
+        uint64_t rate = info.tcpi_pacing_rate;
+        if (rate > 0u && rate != UINT64_MAX && rate != UINT64_C(0xffffffff) &&
+            rate <= UINT64_C(12500000000))
+            *out_pacing_bps = rate;
+    }
     if ((size_t)len >= offsetof(struct op_linux_tcp_info, tcpi_notsent_bytes) + sizeof(uint32_t)) {
         *out_unsent = (size_t)info.tcpi_notsent_bytes;
         return 0;
@@ -459,6 +473,9 @@ int op_tcp_unsent_bytes(op_socket fd, size_t *out_unsent, size_t *out_cwnd) {
 #else
     return -1;
 #endif
+}
+int op_tcp_unsent_bytes(op_socket fd, size_t *out_unsent, size_t *out_cwnd) {
+    return op_tcp_tx_metrics(fd, out_unsent, out_cwnd, NULL, NULL);
 }
 int op_tcp_tune_sdwan_sndbuf(op_socket fd, unsigned *cur_sndbuf) {
     if (fd < 0 || !cur_sndbuf)

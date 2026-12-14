@@ -616,8 +616,14 @@ typedef struct {
     uint64_t active_at;
     uint64_t tcp_unsent_at;
     uint64_t tcp_sndbuf_tuned_at;
+    uint64_t tcp_pacing_bps;
+    uint64_t tcp_aqm_above_at;
+    uint64_t tcp_aqm_seen_at;
+    uint64_t tcp_aqm_next_drop;
     size_t tcp_unsent_bytes;
     size_t tcp_cwnd_bytes;
+    uint32_t tcp_rtt_us;
+    uint32_t tcp_aqm_drop_count;
     unsigned tcp_sndbuf_cur;
     uint8_t tcp_unsent_dirty;
     uint8_t tcp_have_unsent;
@@ -2101,21 +2107,121 @@ static int flush_tunnel_tx(tunnel *t) {
         t->tcp_unsent_dirty = 1;
     return rv;
 }
-#define FP_SDWAN_TCP_BULK_MIN 32768u
-#define FP_SDWAN_TCP_BULK_MAX 131072u
+#define FP_SDWAN_TCP_SOFT_MIN 32768u
+#define FP_SDWAN_TCP_SOFT_MAX 262144u
+#define FP_SDWAN_TCP_HARD_MIN 65536u
+#define FP_SDWAN_TCP_HARD_MAX 524288u
+#define FP_SDWAN_TCP_PRIO_HEADROOM 65536u
 #define FP_SDWAN_TCP_PRIO_PKT_MAX 160u
+#define FP_SDWAN_TCP_CODEL_TARGET_MS 25ull
+#define FP_SDWAN_TCP_CODEL_HARD_MS 90ull
+#define FP_SDWAN_TCP_CODEL_SOJOURN (40 * MS)
+#define FP_SDWAN_TCP_CODEL_INTERVAL (80 * MS)
+#define FP_SDWAN_TCP_CODEL_MIN_STEP (15 * MS)
 #define FP_OVERLAY_TCP_LIMIT_MIN 65536u
 #define FP_OVERLAY_TCP_LIMIT_MAX 262144u
-static size_t sdwan_tcp_limit(int have_kernel, size_t cwnd, int is_prio) {
-    if (have_kernel) {
-        size_t bulk = FP_SDWAN_TCP_BULK_MIN;
-        if (cwnd / 4u > bulk)
-            bulk = cwnd / 4u;
-        if (bulk > FP_SDWAN_TCP_BULK_MAX)
-            bulk = FP_SDWAN_TCP_BULK_MAX;
-        return is_prio ? (bulk + 65536u) : bulk;
+static uint64_t sdwan_tcp_effective_rate(size_t cwnd, uint64_t pacing_bps, uint32_t rtt_us) {
+    uint64_t rate = pacing_bps;
+    if (cwnd > 0u && rtt_us >= 2000u) {
+        uint64_t cwnd_rate = ((uint64_t)cwnd * 1000000ull) / (uint64_t)rtt_us;
+        if (!rate)
+            rate = cwnd_rate;
+        else if (cwnd_rate > 0u && rate > cwnd_rate * 2u)
+            rate = cwnd_rate * 2u;
     }
-    return is_prio ? 98304u : 24576u;
+    return rate;
+}
+static size_t sdwan_tcp_soft_limit(int have_kernel, size_t cwnd, uint64_t pacing_bps,
+                                   uint32_t rtt_us) {
+    if (!have_kernel)
+        return 49152u;
+    uint64_t rate = sdwan_tcp_effective_rate(cwnd, pacing_bps, rtt_us);
+    size_t soft = FP_SDWAN_TCP_SOFT_MIN;
+    if (rate > 0u) {
+        uint64_t by_rate = (rate * FP_SDWAN_TCP_CODEL_TARGET_MS) / 1000ull;
+        if (by_rate > (uint64_t)FP_SDWAN_TCP_SOFT_MAX)
+            by_rate = (uint64_t)FP_SDWAN_TCP_SOFT_MAX;
+        if ((size_t)by_rate > soft)
+            soft = (size_t)by_rate;
+    } else if (cwnd / 2u > soft) {
+        soft = cwnd / 2u;
+    }
+    if (cwnd / 4u > soft)
+        soft = cwnd / 4u;
+    if (soft > FP_SDWAN_TCP_SOFT_MAX)
+        soft = FP_SDWAN_TCP_SOFT_MAX;
+    return soft;
+}
+static size_t sdwan_tcp_hard_limit(int have_kernel, size_t cwnd, uint64_t pacing_bps,
+                                   uint32_t rtt_us, int is_prio) {
+    if (!have_kernel)
+        return is_prio ? 163840u : 98304u;
+    uint64_t rate = sdwan_tcp_effective_rate(cwnd, pacing_bps, rtt_us);
+    size_t hard = FP_SDWAN_TCP_HARD_MIN;
+    if (rate > 0u) {
+        uint64_t by_rate = (rate * FP_SDWAN_TCP_CODEL_HARD_MS) / 1000ull;
+        if (by_rate > (uint64_t)FP_SDWAN_TCP_HARD_MAX)
+            by_rate = (uint64_t)FP_SDWAN_TCP_HARD_MAX;
+        if ((size_t)by_rate > hard)
+            hard = (size_t)by_rate;
+    } else if (cwnd > hard) {
+        hard = cwnd;
+    }
+    if (cwnd / 2u > hard)
+        hard = cwnd / 2u;
+    size_t soft = sdwan_tcp_soft_limit(have_kernel, cwnd, pacing_bps, rtt_us);
+    if (hard < soft + 32768u)
+        hard = soft + 32768u;
+    if (hard > FP_SDWAN_TCP_HARD_MAX)
+        hard = FP_SDWAN_TCP_HARD_MAX;
+    return is_prio ? (hard + FP_SDWAN_TCP_PRIO_HEADROOM) : hard;
+}
+static uint32_t sdwan_isqrt32(uint32_t n) {
+    uint32_t x = n, y = (x + 1u) >> 1;
+    while (y < x) {
+        x = y;
+        y = (x + n / x) >> 1;
+    }
+    return x ? x : 1u;
+}
+static uint64_t sdwan_codel_step_ns(uint32_t count) {
+    uint32_t c = count ? count : 1u;
+    if (c > 64u)
+        c = 64u;
+    uint32_t s = sdwan_isqrt32(c * 10000u);
+    uint64_t step = (FP_SDWAN_TCP_CODEL_INTERVAL * 100ull) / (uint64_t)(s ? s : 100u);
+    if (step < FP_SDWAN_TCP_CODEL_MIN_STEP)
+        step = FP_SDWAN_TCP_CODEL_MIN_STEP;
+    return step;
+}
+static int sdwan_tcp_aqm_step(tunnel *t, uint64_t now, size_t backlog, size_t soft, size_t hard,
+                              int is_prio) {
+    if (is_prio)
+        return backlog < hard;
+    if (backlog < soft) {
+        t->tcp_aqm_above_at = 0;
+        t->tcp_aqm_seen_at = 0;
+        t->tcp_aqm_next_drop = 0;
+        t->tcp_aqm_drop_count = 0;
+        return 1;
+    }
+    if (!t->tcp_aqm_above_at || (t->tcp_aqm_seen_at && now > t->tcp_aqm_seen_at + FP_SDWAN_TCP_CODEL_SOJOURN)) {
+        t->tcp_aqm_above_at = now;
+        t->tcp_aqm_next_drop = 0;
+        t->tcp_aqm_drop_count = 0;
+    }
+    t->tcp_aqm_seen_at = now;
+    if (backlog >= hard)
+        return 0;
+    if (now < t->tcp_aqm_above_at + FP_SDWAN_TCP_CODEL_SOJOURN)
+        return 1;
+    if (!t->tcp_aqm_next_drop || now >= t->tcp_aqm_next_drop) {
+        if (t->tcp_aqm_drop_count < 64u)
+            ++t->tcp_aqm_drop_count;
+        t->tcp_aqm_next_drop = now + sdwan_codel_step_ns(t->tcp_aqm_drop_count);
+        return 0;
+    }
+    return 1;
 }
 static size_t tcp_overlay_tx_limit(int have_kernel, size_t cwnd) {
     if (have_kernel) {
@@ -2147,36 +2253,69 @@ static int tunnel_tcp_backlog_ok(tunnel *t, int unreliable, size_t pkt_len) {
     if (t->tcp_unsent_dirty || !t->tcp_unsent_at || now >= t->tcp_unsent_at + 2 * MS ||
         tx_used >= 16384u) {
         size_t ku = 0, cwnd = 0;
-        if (!op_tcp_unsent_bytes(t->fd, &ku, &cwnd)) {
+        uint64_t pacing = 0;
+        uint32_t rtt = 0;
+        if (!op_tcp_tx_metrics(t->fd, &ku, &cwnd, &pacing, &rtt)) {
             t->tcp_unsent_bytes = ku;
             t->tcp_cwnd_bytes = cwnd;
+            t->tcp_pacing_bps = pacing;
+            t->tcp_rtt_us = rtt;
             t->tcp_have_unsent = 1;
         } else {
             t->tcp_unsent_bytes = 0;
             t->tcp_cwnd_bytes = 0;
+            t->tcp_pacing_bps = 0;
+            t->tcp_rtt_us = 0;
             t->tcp_have_unsent = 0;
         }
         t->tcp_unsent_at = now;
         t->tcp_unsent_dirty = 0;
         queried = 1;
     }
-    size_t limit = unreliable ? sdwan_tcp_limit(t->tcp_have_unsent, t->tcp_cwnd_bytes, is_prio)
-                              : tcp_overlay_tx_limit(t->tcp_have_unsent, t->tcp_cwnd_bytes);
-    if (tx_used + t->tcp_unsent_bytes >= limit) {
-        if (!queried && t->tcp_have_unsent && now >= t->tcp_unsent_at + 250000ull) {
-            size_t ku = 0, cwnd = 0;
-            if (!op_tcp_unsent_bytes(t->fd, &ku, &cwnd)) {
-                t->tcp_unsent_bytes = ku;
-                t->tcp_cwnd_bytes = cwnd;
-                t->tcp_unsent_at = now;
-                limit = unreliable ? sdwan_tcp_limit(1, cwnd, is_prio)
-                                   : tcp_overlay_tx_limit(1, cwnd);
+    if (!unreliable) {
+        size_t limit = tcp_overlay_tx_limit(t->tcp_have_unsent, t->tcp_cwnd_bytes);
+        if (tx_used + t->tcp_unsent_bytes >= limit) {
+            if (!queried && t->tcp_have_unsent && now >= t->tcp_unsent_at + 250000ull) {
+                size_t ku = 0, cwnd = 0;
+                uint64_t pacing = 0;
+                uint32_t rtt = 0;
+                if (!op_tcp_tx_metrics(t->fd, &ku, &cwnd, &pacing, &rtt)) {
+                    t->tcp_unsent_bytes = ku;
+                    t->tcp_cwnd_bytes = cwnd;
+                    t->tcp_pacing_bps = pacing;
+                    t->tcp_rtt_us = rtt;
+                    t->tcp_unsent_at = now;
+                    limit = tcp_overlay_tx_limit(1, cwnd);
+                }
             }
+            if (tx_used + t->tcp_unsent_bytes >= limit)
+                return 0;
         }
-        if (tx_used + t->tcp_unsent_bytes >= limit)
-            return 0;
+        return 1;
     }
-    return 1;
+    size_t soft = sdwan_tcp_soft_limit(t->tcp_have_unsent, t->tcp_cwnd_bytes, t->tcp_pacing_bps,
+                                       t->tcp_rtt_us);
+    size_t hard = sdwan_tcp_hard_limit(t->tcp_have_unsent, t->tcp_cwnd_bytes, t->tcp_pacing_bps,
+                                       t->tcp_rtt_us, is_prio);
+    size_t backlog = tx_used + t->tcp_unsent_bytes;
+    size_t refresh_at = is_prio ? hard : soft;
+    if (backlog >= refresh_at && !queried && t->tcp_have_unsent &&
+        now >= t->tcp_unsent_at + 250000ull) {
+        size_t ku = 0, cwnd = 0;
+        uint64_t pacing = 0;
+        uint32_t rtt = 0;
+        if (!op_tcp_tx_metrics(t->fd, &ku, &cwnd, &pacing, &rtt)) {
+            t->tcp_unsent_bytes = ku;
+            t->tcp_cwnd_bytes = cwnd;
+            t->tcp_pacing_bps = pacing;
+            t->tcp_rtt_us = rtt;
+            t->tcp_unsent_at = now;
+            soft = sdwan_tcp_soft_limit(1, cwnd, pacing, rtt);
+            hard = sdwan_tcp_hard_limit(1, cwnd, pacing, rtt, is_prio);
+            backlog = tx_used + ku;
+        }
+    }
+    return sdwan_tcp_aqm_step(t, now, backlog, soft, hard, is_prio);
 }
 static int sdwan_tcp_allow(tunnel *t, size_t pkt_len) {
     return tunnel_tcp_backlog_ok(t, 1, pkt_len);
@@ -2304,8 +2443,14 @@ static void tcp_reset_tunnel_stream(tunnel *t) {
     memset(&t->tcp_tx_mask, 0, sizeof(t->tcp_tx_mask));
     t->tcp_unsent_at = 0;
     t->tcp_sndbuf_tuned_at = 0;
+    t->tcp_pacing_bps = 0;
+    t->tcp_aqm_above_at = 0;
+    t->tcp_aqm_seen_at = 0;
+    t->tcp_aqm_next_drop = 0;
     t->tcp_unsent_bytes = 0;
     t->tcp_cwnd_bytes = 0;
+    t->tcp_rtt_us = 0;
+    t->tcp_aqm_drop_count = 0;
     t->tcp_sndbuf_cur = 0;
     t->tcp_unsent_dirty = 0;
     t->tcp_have_unsent = 0;
