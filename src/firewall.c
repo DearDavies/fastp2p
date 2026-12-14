@@ -18,8 +18,6 @@
 #include <unistd.h>
 #endif
 
-#define FP_FIREWALL_RULE_PREFIX "FastP2P"
-
 static int append(char *out, size_t length, const char *text) {
     size_t used = strlen(out);
     if (!length || used >= length - 1)
@@ -69,12 +67,6 @@ static int current_executable(char *out, size_t length) {
 #elif defined(__APPLE__)
     uint32_t size = (uint32_t)length;
     return _NSGetExecutablePath(out, &size) == 0 ? 0 : -1;
-#else
-    ssize_t used = readlink("/proc/self/exe", out, length - 1);
-    if (used <= 0)
-        return -1;
-    out[used] = 0;
-    return 0;
 #endif
 }
 #endif
@@ -162,6 +154,7 @@ int fp_firewall_commands(const char *backend, unsigned port, int udp, const char
         if (n < 0 || (size_t)n >= sizeof(script) || append(out, length, script))
             return -1;
     }
+    return 0;
 #elif defined(__APPLE__)
     (void)port;
     (void)udp;
@@ -193,6 +186,7 @@ int fp_firewall_commands(const char *backend, unsigned port, int udp, const char
                   "/usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp \"%s\"", quoted);
     if (lw < 0 || (size_t)lw >= sizeof(line) || append(out, length, line))
         return -1;
+    return 0;
 #elif defined(__ANDROID__)
     const char *su = android_su();
     if (!su)
@@ -216,6 +210,7 @@ int fp_firewall_commands(const char *backend, unsigned port, int udp, const char
         if (append(out, length, line))
             return -1;
     }
+    return 0;
 #else
     if (backend && !strcmp(backend, "nft")) {
         if (append(out, length, "nft list table inet fastp2p >/dev/null 2>&1 || "
@@ -272,7 +267,6 @@ int fp_firewall_commands(const char *backend, unsigned port, int udp, const char
     }
     return -1;
 #endif
-    return 0;
 }
 
 #if !defined(_WIN32)

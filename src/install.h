@@ -12,7 +12,6 @@ int fastp2p_paths_equal(const char *a, const char *b);
 #define FASTP2P_SYSTEM_BINARY FASTP2P_SYSTEM_DIR "/fastp2p"
 #define FASTP2P_SYSTEM_PROFILE "/etc/fastp2p/config.conf"
 #define FASTP2P_LOG_DIR "/tmp/fastp2p"
-#define FASTP2P_LOG_FILE FASTP2P_LOG_DIR "/fastp2p.log"
 int fastp2p_posix_uninstall(int keep_config);
 #endif
 int fastp2p_service_stop(void);

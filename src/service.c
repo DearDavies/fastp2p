@@ -19,7 +19,6 @@ static DWORD status_checkpoint;
 static int (*service_loop)(int, char **);
 static int service_argc;
 static char **service_argv;
-static char service_profile[4096];
 
 static int wide(const char *text, WCHAR out[4096]) {
     return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, out, 4096) ? 0 : -1;
@@ -91,7 +90,6 @@ int fastp2p_service_dispatch(const char *profile, int argc, char **argv,
                              int (*loop)(int, char **)) {
     if (!loop || !profile)
         return -1;
-    snprintf(service_profile, sizeof(service_profile), "%s", profile);
     service_loop = loop;
     service_argc = argc;
     service_argv = argv;
