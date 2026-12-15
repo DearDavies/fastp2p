@@ -1,5 +1,6 @@
 #include "platform.h"
 #include "sdwan.h"
+#include "sdwan_win_proxy.h"
 
 #include <iphlpapi.h>
 #include <netioapi.h>
@@ -12,7 +13,7 @@
 #include <wintun.h>
 
 #define WINTUN_RESOURCE 101
-#define WINTUN_RING_CAPACITY (256 * 1024)
+#define WINTUN_RING_CAPACITY (2 * 1024 * 1024)
 
 typedef struct fp_sdwan_windows {
     HMODULE library;
@@ -32,6 +33,7 @@ typedef struct fp_sdwan_windows {
     unsigned char route_installed[FP_SDWAN_MAX_ROUTES];
     int address_installed;
     int forwarding_enabled;
+    struct fp_sdwan_win_proxy *proxy;
     WINTUN_CREATE_ADAPTER_FUNC *create_adapter;
     WINTUN_OPEN_ADAPTER_FUNC *open_adapter;
     WINTUN_CLOSE_ADAPTER_FUNC *close_adapter;
@@ -204,6 +206,54 @@ static DWORD load_driver(fp_sdwan_windows *win) {
     return ERROR_SUCCESS;
 }
 
+static int win_has_local_shared_routes(const fp_sdwan *state) {
+    if (!state)
+        return 0;
+    for (unsigned i = 0; i < state->route_count; ++i)
+        if (state->routes[i].owner == FP_SDWAN_LOCAL && state->routes[i].network != state->address)
+            return 1;
+    return 0;
+}
+
+static int win_proxy_enabled(void) {
+    const char *env = getenv("FASTP2P_SDWAN_WIN_PROXY");
+    if (env && (!strcmp(env, "0") || !strcmp(env, "false") || !strcmp(env, "FALSE")))
+        return 0;
+    return 1;
+}
+
+static void win_sync_proxy_state(fp_sdwan *state) {
+    if (!state || !state->windows)
+        return;
+    fp_sdwan_windows *win = state->windows;
+    int has_local = win_has_local_shared_routes(state);
+    int want_proxy = has_local && win_proxy_enabled();
+    if (want_proxy) {
+        if (!win->proxy) {
+            char err[128] = "";
+            win->proxy = fp_sdwan_win_proxy_start(state->address, state->subnet, state->subnet_bits,
+                                                  state->wakeup, state->wakeup_user,
+                                                  err, sizeof(err));
+            if (!win->proxy && !state->nat_warning[0])
+                snprintf(state->nat_warning, sizeof(state->nat_warning),
+                         "SD-WAN Windows subnet proxy unavailable: %s",
+                         err[0] ? err : "init failed");
+        } else {
+            fp_sdwan_win_proxy_set_wakeup(win->proxy, state->wakeup, state->wakeup_user);
+        }
+        state->nat_backend = win->proxy ? 1 : 0;
+    } else {
+        if (win->proxy) {
+            fp_sdwan_win_proxy_stop(win->proxy);
+            win->proxy = NULL;
+        }
+        state->nat_backend = 0;
+        if (has_local && win->forwarding_enabled && !state->nat_warning[0])
+            snprintf(state->nat_warning, sizeof(state->nat_warning),
+                     "SD-WAN LocalRoutes on Windows requires host LAN forwarding or NAT to reach LAN hosts");
+    }
+}
+
 static MIB_UNICASTIPADDRESS_ROW address_row(const fp_sdwan *state) {
     MIB_UNICASTIPADDRESS_ROW row;
     InitializeUnicastIpAddressEntry(&row);
@@ -211,6 +261,7 @@ static MIB_UNICASTIPADDRESS_ROW address_row(const fp_sdwan *state) {
     row.Address.Ipv4.sin_family = AF_INET;
     row.Address.Ipv4.sin_addr.s_addr = htonl(state->address);
     row.OnLinkPrefixLength = 32;
+    row.DadState = IpDadStatePreferred;
     return row;
 }
 
@@ -241,12 +292,8 @@ static DWORD configure_link(fp_sdwan *state) {
     if (error)
         return error;
     row.NlMtu = FP_SDWAN_MTU;
-    int want_fwd = 0;
-    for (unsigned i = 0; i < state->route_count; ++i)
-        if (state->routes[i].owner == FP_SDWAN_LOCAL && state->routes[i].network != state->address) {
-            row.ForwardingEnabled = TRUE;
-            want_fwd = 1;
-        }
+    int want_fwd = !win_proxy_enabled() && win_has_local_shared_routes(state);
+    row.ForwardingEnabled = want_fwd ? TRUE : FALSE;
     state->windows->forwarding_enabled = want_fwd;
     row.SitePrefixLength = 0;
     row.UseAutomaticMetric = TRUE;
@@ -547,6 +594,13 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     win->get_luid(win->adapter, &win->luid);
     if (ConvertInterfaceLuidToGuid(&win->luid, &win->guid) != NO_ERROR)
         win->guid = adapter_id;
+    {
+        WCHAR alias[IF_MAX_STRING_SIZE + 1];
+        if (ConvertInterfaceLuidToAlias(&win->luid, alias, ARRAYSIZE(alias)) != NO_ERROR ||
+            WideCharToMultiByte(CP_UTF8, 0, alias, -1, state->ifname,
+                                (int)sizeof(state->ifname), NULL, NULL) <= 0)
+            snprintf(state->ifname, sizeof(state->ifname), "%s", "fastp2p0");
+    }
     if (reused)
         purge_reused_adapter_ip_state(win->luid, state->address);
     if (!win->session) {
@@ -573,11 +627,9 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     }
     if (error)
         return failure(state, "cannot install the Windows routes", error);
-    if (win->forwarding_enabled && !state->nat_warning[0])
-        snprintf(state->nat_warning, sizeof(state->nat_warning),
-                 "SD-WAN LocalRoutes on Windows requires host LAN forwarding or NAT to reach LAN hosts");
     win->wakeup = state->wakeup;
     win->wakeup_user = state->wakeup_user;
+    win_sync_proxy_state(state);
     win->read_event = win->get_read_wait_event ? win->get_read_wait_event(win->session) : NULL;
     if (win->read_event && state->wakeup) {
         win->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -744,16 +796,10 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
     }
     memcpy(win->route_installed, next_installed, sizeof(win->route_installed));
 
-    int want_fwd = 0;
-    for (unsigned i = 0; i < new_state->route_count; ++i)
-        if (new_state->routes[i].owner == FP_SDWAN_LOCAL &&
-            new_state->routes[i].network != new_state->address)
-            want_fwd = 1;
+    int want_fwd = !win_proxy_enabled() && win_has_local_shared_routes(new_state);
     if (want_fwd != win->forwarding_enabled)
         (void)configure_link(new_state);
-    if (want_fwd && !new_state->nat_warning[0])
-        snprintf(new_state->nat_warning, sizeof(new_state->nat_warning),
-                 "SD-WAN LocalRoutes on Windows requires host LAN forwarding or NAT to reach LAN hosts");
+    win_sync_proxy_state(new_state);
     return 1;
 }
 
@@ -801,6 +847,10 @@ void fp_sdwan_stop(fp_sdwan *state) {
     if (!win)
         return;
     (void)fp_sdwan_set_dns(state, 0);
+    if (win->proxy) {
+        fp_sdwan_win_proxy_stop(win->proxy);
+        win->proxy = NULL;
+    }
     if (win->stop_event)
         SetEvent(win->stop_event);
     if (win->wait_thread) {
@@ -845,6 +895,11 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
     fp_sdwan_windows *win = state->windows;
     if (!win || !win->session)
         return -1;
+    if (win->proxy) {
+        int plen = fp_sdwan_win_proxy_pop_rx(win->proxy, packet);
+        if (plen > 0)
+            return plen;
+    }
     for (;;) {
         DWORD size = 0;
         BYTE *data = win->receive_packet(win->session, &size);
@@ -853,6 +908,11 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
             if (err == ERROR_NO_MORE_ITEMS) {
                 if (win->armed_event)
                     SetEvent(win->armed_event);
+                if (win->proxy) {
+                    int plen = fp_sdwan_win_proxy_pop_rx(win->proxy, packet);
+                    if (plen > 0)
+                        return plen;
+                }
                 errno = EAGAIN;
             } else {
                 errno = EIO;
@@ -862,6 +922,11 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
         if (size >= 20 && size <= FP_SDWAN_MTU) {
             memcpy(packet, data, size);
             win->release_packet(win->session, data);
+            if (win->proxy) {
+                int ob = fp_sdwan_win_proxy_outbound_tcp(win->proxy, packet, (size_t)size);
+                if (ob == 0)
+                    continue;
+            }
             return (int)size;
         }
         ++state->drop_parse;
@@ -873,9 +938,21 @@ void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
     fp_sdwan_windows *win = state->windows;
     if (!win || !win->session || length < 20 || length > FP_SDWAN_MTU)
         return;
+    const uint8_t *send_ptr = packet;
+    uint8_t mut_pkt[FP_SDWAN_MTU];
+    if (win->proxy) {
+        uint32_t dst_ip = ((uint32_t)packet[16] << 24) | ((uint32_t)packet[17] << 16) |
+                          ((uint32_t)packet[18] << 8) | (uint32_t)packet[19];
+        if (dst_ip != state->address) {
+            memcpy(mut_pkt, packet, length);
+            if (fp_sdwan_win_proxy_inbound(win->proxy, mut_pkt, length) != 1)
+                return;
+            send_ptr = mut_pkt;
+        }
+    }
     BYTE *data = win->allocate_packet(win->session, (DWORD)length);
     if (data) {
-        memcpy(data, packet, length);
+        memcpy(data, send_ptr, length);
         win->send_packet(win->session, data);
     }
 }
