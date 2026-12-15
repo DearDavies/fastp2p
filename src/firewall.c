@@ -793,8 +793,10 @@ int fp_firewall_open(unsigned port, int udp, const char *tun, char *detail,
         "iptables";
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
-    int have_iptables = !access("/usr/sbin/iptables", X_OK) || !access("/sbin/iptables", X_OK);
-    int have_nft = !access("/usr/sbin/nft", X_OK) || !access("/sbin/nft", X_OK);
+    int have_iptables = !access("/usr/sbin/iptables", X_OK) || !access("/sbin/iptables", X_OK) ||
+                        !access("/usr/bin/iptables", X_OK) || !access("/bin/iptables", X_OK);
+    int have_nft = !access("/usr/sbin/nft", X_OK) || !access("/sbin/nft", X_OK) ||
+                   !access("/usr/bin/nft", X_OK) || !access("/bin/nft", X_OK);
     if (!have_iptables && !have_nft)
         return FP_FIREWALL_ABSENT;
     if (!have_iptables) {
@@ -863,37 +865,56 @@ int fp_firewall_open(unsigned port, int udp, const char *tun, char *detail,
                 first_failure = retry_first;
         }
     }
-    if (done && !strcmp(how, "nft")) {
-        int tun_ok = tun && *tun;
-        for (const char *q = tun; tun_ok && *q; ++q) {
-            unsigned char ch = (unsigned char)*q;
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.'))
-                tun_ok = 0;
+    if (have_nft) {
+        int tun_ok = tun && *tun && valid_tun_name(tun);
+        if (done && !strcmp(how, "nft")) {
+            static const char *const fams[2] = {"inet", "ip"};
+            for (int f = 0; f < 2; ++f) {
+                char script[1024];
+                char udp_part[160] = "";
+                char tun_part[192] = "";
+                if (udp)
+                    snprintf(udp_part, sizeof(udp_part),
+                             "nft insert rule %s filter input udp dport %u accept comment '\"fastp2p_fw\"' 2>/dev/null; ",
+                             fams[f], port);
+                if (tun_ok)
+                    snprintf(tun_part, sizeof(tun_part),
+                             "nft insert rule %s filter input iifname '\"%s\"' accept comment '\"fastp2p_fw\"' 2>/dev/null; ",
+                             fams[f], tun);
+                int n = snprintf(script, sizeof(script),
+                                 "if nft list chain %s filter input 2>/dev/null | grep -q 'policy drop'; then "
+                                 "for h in $(nft -a list chain %s filter input 2>/dev/null | "
+                                 "awk '/fastp2p_fw/ && /# handle /{print $NF}'); do "
+                                 "nft delete rule %s filter input handle \"$h\" 2>/dev/null; done; "
+                                 "nft insert rule %s filter input tcp dport %u accept comment '\"fastp2p_fw\"' 2>/dev/null; "
+                                 "%s%sfi",
+                                 fams[f], fams[f], fams[f], fams[f], port, udp_part, tun_part);
+                if (n > 0 && (size_t)n < sizeof(script))
+                    (void)run_shell(script);
+            }
         }
-        static const char *const fams[2] = {"inet", "ip"};
-        for (int f = 0; f < 2; ++f) {
-            char script[1024];
+        {
+            char fw4_script[1280];
             char udp_part[160] = "";
             char tun_part[192] = "";
             if (udp)
                 snprintf(udp_part, sizeof(udp_part),
-                         "nft insert rule %s filter input udp dport %u accept comment '\"fastp2p_fw\"' 2>/dev/null; ",
-                         fams[f], port);
+                         "nft insert rule inet fw4 input udp dport %u accept comment '\"fastp2p_fw\"' 2>/dev/null; ",
+                         port);
             if (tun_ok)
                 snprintf(tun_part, sizeof(tun_part),
-                         "nft insert rule %s filter input iifname '\"%s\"' accept comment '\"fastp2p_fw\"' 2>/dev/null; ",
-                         fams[f], tun);
-            int n = snprintf(script, sizeof(script),
-                             "if nft list chain %s filter input 2>/dev/null | grep -q 'policy drop'; then "
-                             "for h in $(nft -a list chain %s filter input 2>/dev/null | "
+                         "nft insert rule inet fw4 input iifname '\"%s\"' accept comment '\"fastp2p_fw\"' 2>/dev/null; ",
+                         tun);
+            int n = snprintf(fw4_script, sizeof(fw4_script),
+                             "if nft list chain inet fw4 input >/dev/null 2>&1; then "
+                             "for h in $(nft -a list chain inet fw4 input 2>/dev/null | "
                              "awk '/fastp2p_fw/ && /# handle /{print $NF}'); do "
-                             "nft delete rule %s filter input handle \"$h\" 2>/dev/null; done; "
-                             "nft insert rule %s filter input tcp dport %u accept comment '\"fastp2p_fw\"' 2>/dev/null; "
+                             "nft delete rule inet fw4 input handle \"$h\" 2>/dev/null; done; "
+                             "nft insert rule inet fw4 input tcp dport %u accept comment '\"fastp2p_fw\"' 2>/dev/null; "
                              "%s%sfi",
-                             fams[f], fams[f], fams[f], fams[f], port, udp_part, tun_part);
-            if (n > 0 && (size_t)n < sizeof(script))
-                (void)run_shell(script);
+                             port, udp_part, tun_part);
+            if (n > 0 && (size_t)n < sizeof(fw4_script))
+                (void)run_shell(fw4_script);
         }
     }
 #endif

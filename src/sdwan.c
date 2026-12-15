@@ -876,11 +876,17 @@ static int run_cmd_stdout(const char *path, char *const *arguments, char *out, s
 
 static void linux_nft_clean_tagged(const char *nft, const char *family, const char *table,
                                    const char *chain, const char *tag) {
-    char cmd[128], buf[8192];
+    char cmd[128];
+    size_t cap = 32768;
+    char *buf = malloc(cap);
+    if (!buf)
+        return;
     snprintf(cmd, sizeof(cmd), "list chain %s %s %s", family, table, chain);
     char *argv[] = {"nft", "-a", cmd, NULL};
-    if (run_cmd_stdout(nft, argv, buf, sizeof(buf)))
+    if (run_cmd_stdout(nft, argv, buf, cap)) {
+        free(buf);
         return;
+    }
     const char *p = buf;
     while (*p) {
         const char *nl = strchr(p, '\n');
@@ -906,6 +912,100 @@ static void linux_nft_clean_tagged(const char *nft, const char *family, const ch
         }
         p += nl ? len + 1 : len;
     }
+    free(buf);
+}
+
+static int linux_fw4_host(void) {
+    return !access("/sbin/fw4", X_OK) || !access("/usr/sbin/fw4", X_OK) ||
+           !access("/usr/bin/fw4", X_OK);
+}
+
+static int linux_nft_chain_has_tag(const char *nft, const char *family, const char *table,
+                                   const char *chain, const char *tag, int *exists_out) {
+    if (exists_out)
+        *exists_out = 0;
+    char cmd[128];
+    size_t cap = 32768;
+    char *buf = malloc(cap);
+    if (!buf)
+        return 0;
+    snprintf(cmd, sizeof(cmd), "list chain %s %s %s", family, table, chain);
+    char *argv[] = {"nft", cmd, NULL};
+    int rc = run_cmd_stdout(nft, argv, buf, cap);
+    if (rc) {
+        free(buf);
+        return 0;
+    }
+    if (exists_out)
+        *exists_out = 1;
+    int found = strstr(buf, tag) != NULL;
+    free(buf);
+    return found;
+}
+
+static int linux_fw4_ensure(fp_sdwan *state, int check_existing) {
+    const char *nft = nft_command();
+    if (!nft)
+        return 0;
+    int in_exists = 0, fwd_exists = 0;
+    int in_ok = linux_nft_chain_has_tag(nft, "inet", "fw4", "input", "fastp2p_sdwan", &in_exists);
+    if (!in_exists && !linux_fw4_host())
+        return 0;
+    int fwd_ok = linux_nft_chain_has_tag(nft, "inet", "fw4", "forward", "fastp2p_sdwan", &fwd_exists);
+    if (!in_exists && !fwd_exists)
+        return 0;
+    if (check_existing && (!in_exists || in_ok) && (!fwd_exists || fwd_ok))
+        return 0;
+    int changed = 0;
+    if (in_exists && (!check_existing || !in_ok)) {
+        linux_nft_clean_tagged(nft, "inet", "fw4", "input", "fastp2p_sdwan");
+        char *r_in[] = {"nft", "insert rule inet fw4 input iifname \"" TUN_NAME "\" accept comment \"fastp2p_sdwan\"", NULL};
+        if (!run_cmd_capture(nft, r_in, NULL, 0)) {
+            state->fw4_applied = 1;
+            changed = 1;
+        }
+    }
+    if (fwd_exists && (!check_existing || !fwd_ok)) {
+        linux_nft_clean_tagged(nft, "inet", "fw4", "forward", "fastp2p_sdwan");
+        char *r_fi[] = {"nft", "insert rule inet fw4 forward iifname \"" TUN_NAME "\" accept comment \"fastp2p_sdwan\"", NULL};
+        char *r_fo[] = {"nft", "insert rule inet fw4 forward oifname \"" TUN_NAME "\" accept comment \"fastp2p_sdwan\"", NULL};
+        if (!run_cmd_capture(nft, r_fi, NULL, 0) && !run_cmd_capture(nft, r_fo, NULL, 0)) {
+            state->fw4_applied = 1;
+            changed = 1;
+        }
+    }
+    {
+        char cmd[128];
+        size_t cap = 32768;
+        char *buf = malloc(cap);
+        if (buf) {
+            snprintf(cmd, sizeof(cmd), "list chain inet fw4 output");
+            char *argv[] = {"nft", cmd, NULL};
+            if (!run_cmd_stdout(nft, argv, buf, cap) &&
+                (strstr(buf, "policy drop") || strstr(buf, "handle_reject")) &&
+                !strstr(buf, "fastp2p_sdwan")) {
+                char *r_out[] = {"nft", "insert rule inet fw4 output oifname \"" TUN_NAME "\" accept comment \"fastp2p_sdwan\"", NULL};
+                if (!run_cmd_capture(nft, r_out, NULL, 0)) {
+                    state->fw4_applied = 1;
+                    changed = 1;
+                }
+            }
+            free(buf);
+        }
+    }
+    return changed;
+}
+
+static void linux_fw4_clean(fp_sdwan *state) {
+    if (!state || !state->fw4_applied)
+        return;
+    const char *nft = nft_command();
+    if (nft) {
+        linux_nft_clean_tagged(nft, "inet", "fw4", "input", "fastp2p_sdwan");
+        linux_nft_clean_tagged(nft, "inet", "fw4", "forward", "fastp2p_sdwan");
+        linux_nft_clean_tagged(nft, "inet", "fw4", "output", "fastp2p_sdwan");
+    }
+    state->fw4_applied = 0;
 }
 
 static void linux_nft_ensure_forward_drop_accept(fp_sdwan *state, const char *nft) {
@@ -1166,6 +1266,7 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     }
     if (sdwan_has_local_routes(state))
         linux_enable_forwarding_and_nat(state);
+    (void)linux_fw4_ensure(state, 0);
     return NULL;
 }
 
@@ -1350,7 +1451,15 @@ static int linux_sync_routes(fp_sdwan *state, int check_addr) {
 }
 
 int fp_sdwan_heal(fp_sdwan *state) {
-    return linux_sync_routes(state, 1);
+    int changed = linux_sync_routes(state, 1);
+    if (state && state->fd >= 0 && (state->fw4_applied || linux_fw4_host())) {
+        if (++state->fw4_heal_tick >= 3u) {
+            state->fw4_heal_tick = 0;
+            if (linux_fw4_ensure(state, 1))
+                changed = 1;
+        }
+    }
+    return changed;
 }
 
 int fp_sdwan_sync_routes(fp_sdwan *state) {
@@ -1404,6 +1513,7 @@ void fp_sdwan_stop(fp_sdwan *state) {
         return;
     (void)fp_sdwan_set_dns(state, 0);
     linux_resolv_conf_clean();
+    linux_fw4_clean(state);
     linux_cleanup_nat(state);
     if (state->fd >= 0)
         close(state->fd);

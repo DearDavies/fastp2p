@@ -37,6 +37,8 @@ typedef struct fp_sdwan_windows {
     WINTUN_CREATE_ADAPTER_FUNC *create_adapter;
     WINTUN_OPEN_ADAPTER_FUNC *open_adapter;
     WINTUN_CLOSE_ADAPTER_FUNC *close_adapter;
+    WINTUN_DELETE_DRIVER_FUNC *delete_driver;
+    WINTUN_SET_LOGGER_FUNC *set_logger;
     WINTUN_GET_ADAPTER_LUID_FUNC *get_luid;
     WINTUN_START_SESSION_FUNC *start_session;
     WINTUN_END_SESSION_FUNC *end_session;
@@ -46,6 +48,41 @@ typedef struct fp_sdwan_windows {
     WINTUN_ALLOCATE_SEND_PACKET_FUNC *allocate_packet;
     WINTUN_SEND_PACKET_FUNC *send_packet;
 } fp_sdwan_windows;
+
+static SRWLOCK wintun_log_lock = SRWLOCK_INIT;
+static char wintun_last_err[128];
+
+static void wintun_clear_log(void) {
+    AcquireSRWLockExclusive(&wintun_log_lock);
+    wintun_last_err[0] = '\0';
+    ReleaseSRWLockExclusive(&wintun_log_lock);
+}
+
+static void wintun_read_log(char *out, size_t cap) {
+    if (!out || !cap)
+        return;
+    AcquireSRWLockShared(&wintun_log_lock);
+    snprintf(out, cap, "%s", wintun_last_err);
+    ReleaseSRWLockShared(&wintun_log_lock);
+}
+
+static void CALLBACK wintun_logger_cb(WINTUN_LOGGER_LEVEL level, DWORD64 timestamp, LPCWSTR message) {
+    (void)timestamp;
+    if (level != WINTUN_LOG_ERR && level != WINTUN_LOG_WARN)
+        return;
+    if (!message || !*message)
+        return;
+    char utf8[128];
+    int n = WideCharToMultiByte(CP_UTF8, 0, message, -1, utf8, (int)sizeof(utf8), NULL, NULL);
+    if (n <= 1)
+        return;
+    for (int i = 0; utf8[i]; ++i)
+        if (utf8[i] == '\r' || utf8[i] == '\n')
+            utf8[i] = ' ';
+    AcquireSRWLockExclusive(&wintun_log_lock);
+    snprintf(wintun_last_err, sizeof(wintun_last_err), "%s", utf8);
+    ReleaseSRWLockExclusive(&wintun_log_lock);
+}
 
 static unsigned __stdcall wintun_wait_worker(void *arg) {
     fp_sdwan_windows *win = arg;
@@ -203,6 +240,14 @@ static DWORD load_driver(fp_sdwan_windows *win) {
     BIND(allocate_packet, AllocateSendPacket);
     BIND(send_packet, SendPacket);
 #undef BIND
+    {
+        FARPROC del_drv = GetProcAddress(win->library, "WintunDeleteDriver");
+        if (del_drv)
+            memcpy(&win->delete_driver, &del_drv, sizeof(del_drv));
+        FARPROC set_log = GetProcAddress(win->library, "WintunSetLogger");
+        if (set_log)
+            memcpy(&win->set_logger, &set_log, sizeof(set_log));
+    }
     return ERROR_SUCCESS;
 }
 
@@ -477,8 +522,15 @@ static DWORD add_routes(fp_sdwan *state) {
 }
 
 static const char *failure(fp_sdwan *state, const char *action, DWORD code) {
+    char detail[128];
+    wintun_read_log(detail, sizeof(detail));
     fp_sdwan_stop(state);
-    snprintf(state->error, sizeof(state->error), "SD-WAN %s (Windows error %lu)", action, (unsigned long)code);
+    if (detail[0])
+        snprintf(state->error, sizeof(state->error), "SD-WAN %s (Windows error %lu: %s)",
+                 action, (unsigned long)code, detail);
+    else
+        snprintf(state->error, sizeof(state->error), "SD-WAN %s (Windows error %lu)",
+                 action, (unsigned long)code);
     return state->error;
 }
 
@@ -510,13 +562,43 @@ static void purge_reused_adapter_ip_state(NET_LUID luid, uint32_t keep_address) 
     }
 }
 
-static DWORD acquire_wintun_adapter(fp_sdwan_windows *win, const GUID *adapter_id, int *reused_out) {
+static DWORD acquire_wintun_adapter(fp_sdwan_windows *win, const GUID *adapter_id,
+                                    int *reused_out, int *fallback_guid_out) {
     if (reused_out)
         *reused_out = 0;
+    ULONGLONG t0 = GetTickCount64();
     win->adapter = win->create_adapter(L"fastp2p0", L"FastP2P", adapter_id);
     if (win->adapter)
         return ERROR_SUCCESS;
     DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND) {
+        if (win->open_adapter) {
+            WINTUN_ADAPTER_HANDLE existing = win->open_adapter(L"fastp2p0");
+            if (existing) {
+                WINTUN_SESSION_HANDLE session = win->start_session(existing, WINTUN_RING_CAPACITY);
+                if (session) {
+                    win->adapter = existing;
+                    win->session = session;
+                    if (reused_out)
+                        *reused_out = 1;
+                    return ERROR_SUCCESS;
+                }
+                win->close_adapter(existing);
+            }
+        }
+        if (win->delete_driver)
+            (void)win->delete_driver();
+        if (fallback_guid_out)
+            *fallback_guid_out = 1;
+        if (GetTickCount64() - t0 < 4000ull) {
+            Sleep(120);
+            win->adapter = win->create_adapter(L"fastp2p0", L"FastP2P", NULL);
+            if (win->adapter)
+                return ERROR_SUCCESS;
+            err = GetLastError();
+        }
+        return err ? err : ERROR_FILE_NOT_FOUND;
+    }
     if (!wintun_exists_error(err))
         return err ? err : ERROR_GEN_FAILURE;
     int last_closed_stale = 0;
@@ -582,10 +664,15 @@ const char *fp_sdwan_start(fp_sdwan *state) {
         state->permanent_error = 1;
         return failure(state, "cannot load the bundled Wintun DLL", error);
     }
+    wintun_clear_log();
+    if (win->set_logger)
+        win->set_logger(wintun_logger_cb);
     static const GUID adapter_id = {0x2e865e8a, 0xe84b, 0x4c4b,
                                     {0x8c, 0xe5, 0x2a, 0x0f, 0x78, 0xe9, 0xbf, 0x31}};
     int reused = 0;
-    error = acquire_wintun_adapter(win, &adapter_id, &reused);
+    int fallback_guid = state->wintun_fallback_guid;
+    error = acquire_wintun_adapter(win, fallback_guid ? NULL : &adapter_id, &reused, &fallback_guid);
+    state->wintun_fallback_guid = fallback_guid;
     if (error) {
         if (error == ERROR_ACCESS_DENIED)
             state->permanent_error = 1;
@@ -638,6 +725,28 @@ const char *fp_sdwan_start(fp_sdwan *state) {
             win->wait_thread = (HANDLE)_beginthreadex(NULL, 0, wintun_wait_worker, win, 0, NULL);
     }
     return NULL;
+}
+
+void fp_sdwan_attach_wakeup(fp_sdwan *state, void (*wakeup)(void *user), void *wakeup_user) {
+    if (!state || !state->windows)
+        return;
+    fp_sdwan_windows *win = state->windows;
+    state->wakeup = wakeup;
+    state->wakeup_user = wakeup_user;
+    AcquireSRWLockExclusive(&win->wakeup_lock);
+    win->wakeup = wakeup;
+    win->wakeup_user = wakeup_user;
+    ReleaseSRWLockExclusive(&win->wakeup_lock);
+    if (win->proxy)
+        fp_sdwan_win_proxy_set_wakeup(win->proxy, wakeup, wakeup_user);
+    if (!win->wait_thread && win->read_event && wakeup) {
+        if (!win->stop_event)
+            win->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!win->armed_event)
+            win->armed_event = CreateEventW(NULL, FALSE, TRUE, NULL);
+        if (win->stop_event && win->armed_event)
+            win->wait_thread = (HANDLE)_beginthreadex(NULL, 0, wintun_wait_worker, win, 0, NULL);
+    }
 }
 
 int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const char **error_out) {
@@ -881,6 +990,8 @@ void fp_sdwan_stop(fp_sdwan *state) {
         win->end_session(win->session);
     if (win->adapter)
         win->close_adapter(win->adapter);
+    if (win->set_logger)
+        win->set_logger(NULL);
     if (win->library)
         FreeLibrary(win->library);
     if (*win->dll)

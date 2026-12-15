@@ -47,10 +47,11 @@ typedef struct {
     int fd;
 #ifdef _WIN32
     struct fp_sdwan_windows *windows;
+    int wintun_fallback_guid;
 #endif
     void (*wakeup)(void *user);
     void *wakeup_user;
-    char error[160];
+    char error[256];
     char nat_warning[160];
     char ifname[32];
     int nat_backend;
@@ -75,6 +76,8 @@ typedef struct {
     uint64_t dns_down_at;
     uint64_t dns_retry_at;
     uint64_t route_heal_at;
+    unsigned char fw4_applied;
+    unsigned char fw4_heal_tick;
     unsigned char route_skipped[FP_SDWAN_MAX_ROUTES];
     unsigned char route_lan_bypass[FP_SDWAN_MAX_ROUTES];
     unsigned char route_installed[FP_SDWAN_MAX_ROUTES];
@@ -118,6 +121,9 @@ static inline int fp_sdwan_active(const fp_sdwan *state) {
 const char *fp_sdwan_check(void);
 const char *fp_sdwan_check_capability(void);
 const char *fp_sdwan_start(fp_sdwan *state);
+#ifdef _WIN32
+void fp_sdwan_attach_wakeup(fp_sdwan *state, void (*wakeup)(void *user), void *wakeup_user);
+#endif
 int fp_sdwan_attach(fp_sdwan *state, int fd);
 int fp_sdwan_replace(fp_sdwan *state, int fd);
 int fp_sdwan_set_dns(fp_sdwan *state, int enable);
