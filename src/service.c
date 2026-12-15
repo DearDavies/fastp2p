@@ -526,6 +526,19 @@ int fastp2p_service_purge(void) {
                 }
             }
         }
+        char installed_wintun[4096];
+        if (snprintf(installed_wintun, sizeof(installed_wintun), "%s/fastp2p/wintun.dll", program_files) <
+            (int)sizeof(installed_wintun)) {
+            WCHAR wide_wintun[4096];
+            if (!wide(installed_wintun, wide_wintun))
+                DeleteFileW(wide_wintun);
+        }
+        if (snprintf(installed_wintun, sizeof(installed_wintun), "%s/fastp2p/wintun.dll.tmp", program_files) <
+            (int)sizeof(installed_wintun)) {
+            WCHAR wide_wintun[4096];
+            if (!wide(installed_wintun, wide_wintun))
+                DeleteFileW(wide_wintun);
+        }
         char installed_directory[4096];
         if (snprintf(installed_directory, sizeof(installed_directory), "%s/fastp2p", program_files) <
             (int)sizeof(installed_directory)) {

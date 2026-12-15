@@ -4,7 +4,6 @@
 
 #include <iphlpapi.h>
 #include <netioapi.h>
-#include <openssl/rand.h>
 #include <process.h>
 #include <sddl.h>
 #include <stdio.h>
@@ -23,8 +22,6 @@ typedef struct fp_sdwan_windows {
     HANDLE stop_event;
     HANDLE armed_event;
     HANDLE wait_thread;
-    WCHAR directory[MAX_PATH];
-    WCHAR dll[MAX_PATH];
     NET_LUID luid;
     GUID guid;
     void (*wakeup)(void *user);
@@ -139,87 +136,114 @@ const char *fp_sdwan_check(void) {
     return NULL;
 }
 
-static void remove_stale_directories(const WCHAR *root) {
-    WCHAR pattern[MAX_PATH];
-    if (swprintf(pattern, MAX_PATH, L"%ls\\Temp\\fastp2p-wintun-*", root) < 0)
-        return;
-    WIN32_FIND_DATAW entry;
-    HANDLE find = FindFirstFileW(pattern, &entry);
-    if (find == INVALID_HANDLE_VALUE)
-        return;
-    FILETIME stamp;
-    GetSystemTimeAsFileTime(&stamp);
-    ULARGE_INTEGER now = {stamp.dwLowDateTime, stamp.dwHighDateTime};
-    do {
-        if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-            continue;
-        ULARGE_INTEGER written = {entry.ftLastWriteTime.dwLowDateTime,
-                                  entry.ftLastWriteTime.dwHighDateTime};
-        if (now.QuadPart > written.QuadPart &&
-            now.QuadPart - written.QuadPart < 864000000000ull)
-            continue;
-        WCHAR victim[MAX_PATH], library[MAX_PATH];
-        if (swprintf(victim, MAX_PATH, L"%ls\\Temp\\%ls", root, entry.cFileName) < 0)
-            continue;
-        if (swprintf(library, MAX_PATH, L"%ls\\wintun.dll", victim) < 0)
-            continue;
-        DeleteFileW(library);
-        RemoveDirectoryW(victim);
-    } while (FindNextFileW(find, &entry));
-    FindClose(find);
+static int file_matches_image(const WCHAR *path, const BYTE *image, DWORD size) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return 0;
+    LARGE_INTEGER fsize;
+    int match = 0;
+    if (GetFileSizeEx(f, &fsize) && fsize.QuadPart == (LONGLONG)size) {
+        BYTE *buf = malloc(size);
+        if (buf) {
+            DWORD off = 0, got = 0;
+            while (off < size && ReadFile(f, buf + off, size - off, &got, NULL) && got > 0)
+                off += got;
+            if (off == size && memcmp(buf, image, size) == 0)
+                match = 1;
+            free(buf);
+        }
+    }
+    CloseHandle(f);
+    return match;
 }
 
-static DWORD create_private_directory(fp_sdwan_windows *win) {
-    WCHAR root[MAX_PATH], path[MAX_PATH];
-    UINT length = GetSystemWindowsDirectoryW(root, MAX_PATH);
-    if (length && length < MAX_PATH)
-        remove_stale_directories(root);
-    uint32_t nonce[3];
-    if (!length || length >= MAX_PATH)
-        return ERROR_PATH_NOT_FOUND;
-    if (RAND_bytes((unsigned char *)nonce, sizeof(nonce)) != 1)
-        return ERROR_GEN_FAILURE;
-    int n = swprintf(path, MAX_PATH, L"%ls\\Temp\\fastp2p-wintun-%08lx%08lx%08lx", root,
-                     (unsigned long)nonce[0], (unsigned long)nonce[1], (unsigned long)nonce[2]);
-    if (n < 0 || (size_t)n + sizeof(L"\\wintun.dll") / sizeof(WCHAR) > MAX_PATH)
+static DWORD resolve_driver_path(WCHAR dir_out[MAX_PATH], WCHAR dll_out[MAX_PATH],
+                                 WCHAR tmp_out[MAX_PATH]) {
+    WCHAR pf[MAX_PATH];
+    DWORD len = GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
+    if (!len || len >= MAX_PATH) {
+        wcscpy(pf, L"C:\\Program Files");
+        len = (DWORD)wcslen(pf);
+    }
+    while (len > 3 && (pf[len - 1] == L'\\' || pf[len - 1] == L'/'))
+        pf[--len] = L'\0';
+    int dn = swprintf(dir_out, MAX_PATH, L"%ls\\fastp2p", pf);
+    if (dn < 0 || dn >= MAX_PATH)
         return ERROR_BUFFER_OVERFLOW;
-    PSECURITY_DESCRIPTOR descriptor;
+    int pn = swprintf(dll_out, MAX_PATH, L"%ls\\wintun.dll", dir_out);
+    if (pn < 0 || pn >= MAX_PATH)
+        return ERROR_BUFFER_OVERFLOW;
+    int tn = swprintf(tmp_out, MAX_PATH, L"%ls\\wintun.dll.tmp", dir_out);
+    if (tn < 0 || tn >= MAX_PATH)
+        return ERROR_BUFFER_OVERFLOW;
+    return ERROR_SUCCESS;
+}
+
+static DWORD ensure_driver_directory(const WCHAR *dir) {
+    DWORD attrs = GetFileAttributesW(dir);
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+            return ERROR_ACCESS_DENIED;
+        return ERROR_SUCCESS;
+    }
+    PSECURITY_DESCRIPTOR descriptor = NULL;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &descriptor, NULL))
+            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)",
+            SDDL_REVISION_1, &descriptor, NULL))
         return GetLastError();
     SECURITY_ATTRIBUTES permissions = {sizeof(permissions), descriptor, FALSE};
-    BOOL created = CreateDirectoryW(path, &permissions);
+    BOOL created = CreateDirectoryW(dir, &permissions);
     DWORD error = created ? ERROR_SUCCESS : GetLastError();
     LocalFree(descriptor);
-    if (created)
-        wcscpy(win->directory, path);
+    if (error == ERROR_ALREADY_EXISTS) {
+        attrs = GetFileAttributesW(dir);
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & FILE_ATTRIBUTE_DIRECTORY) && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+            return ERROR_SUCCESS;
+        return ERROR_ACCESS_DENIED;
+    }
     return error;
 }
 
 static DWORD load_driver(fp_sdwan_windows *win) {
-    DWORD size, written = 0;
+    DWORD size = 0;
     const BYTE *image = driver_image(&size);
     if (!image)
         return ERROR_RESOURCE_DATA_NOT_FOUND;
-    DWORD error = create_private_directory(win);
+    WCHAR dir[MAX_PATH], path[MAX_PATH], tmp[MAX_PATH];
+    DWORD error = resolve_driver_path(dir, path, tmp);
     if (error)
         return error;
-    WCHAR path[MAX_PATH];
-    int n = swprintf(path, MAX_PATH, L"%ls\\wintun.dll", win->directory);
-    if (n < 0 || n >= MAX_PATH)
-        return ERROR_BUFFER_OVERFLOW;
-    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE)
-        return GetLastError();
-    wcscpy(win->dll, path);
-    if (!WriteFile(file, image, size, &written, NULL))
-        error = GetLastError();
-    else if (written != size)
-        error = ERROR_WRITE_FAULT;
-    if (!CloseHandle(file) && !error)
-        error = GetLastError();
+    error = ensure_driver_directory(dir);
     if (error)
         return error;
+    if (!file_matches_image(path, image, size)) {
+        DWORD attrs = GetFileAttributesW(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+            return ERROR_ACCESS_DENIED;
+        HANDLE file = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE)
+            return GetLastError();
+        DWORD written = 0;
+        if (!WriteFile(file, image, size, &written, NULL))
+            error = GetLastError();
+        else if (written != size)
+            error = ERROR_WRITE_FAULT;
+        if (!CloseHandle(file) && !error)
+            error = GetLastError();
+        if (error) {
+            DeleteFileW(tmp);
+            return error;
+        }
+        if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DWORD merr = GetLastError();
+            DeleteFileW(tmp);
+            if (!file_matches_image(path, image, size))
+                return merr ? merr : ERROR_GEN_FAILURE;
+        }
+    }
     win->library = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!win->library)
         return GetLastError();
@@ -994,10 +1018,6 @@ void fp_sdwan_stop(fp_sdwan *state) {
         win->set_logger(NULL);
     if (win->library)
         FreeLibrary(win->library);
-    if (*win->dll)
-        DeleteFileW(win->dll);
-    if (*win->directory)
-        RemoveDirectoryW(win->directory);
     free(win);
     state->windows = NULL;
 }
