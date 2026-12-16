@@ -73,9 +73,10 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("FastP2P")
                     .font(.title2.bold())
-                Text("系统 VPN")
+                Text(viewModel.modeSubtitle)
                     .font(.caption)
                     .foregroundColor(.secondary)
+                    .lineLimit(1)
             }
 
             Spacer()
@@ -109,6 +110,31 @@ struct ContentView: View {
                     .padding(.vertical, 10)
                     .background(Color.red.opacity(0.12))
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            if !viewModel.vpnNotice.isEmpty {
+                Text(viewModel.vpnNotice)
+                    .font(.footnote)
+                    .foregroundColor(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(Color.orange.opacity(0.13))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            if viewModel.vpnPermissionPending && viewModel.isActiveSession {
+                Button {
+                    viewModel.authorizeSystemVPN()
+                } label: {
+                    Text("授权系统 VPN（启用异地组网）")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(Color.orange)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
             }
 
             if viewModel.phase == .connected {
@@ -203,7 +229,7 @@ struct ContentView: View {
                     .keyboardType(.asciiCapableNumberPad)
                     .textInputAutocapitalization(.never)
                     .disableAutocorrection(true)
-                    .font(.system(.body, design: .monospaced))
+                    .font(.system(size: 15, design: .monospaced))
                     .disabled(viewModel.isInputLocked)
                     .focused($tokenFocused)
                     .onChange(of: viewModel.tokenInput) { newValue in

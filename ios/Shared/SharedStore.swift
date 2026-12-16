@@ -189,6 +189,28 @@ final class SharedStore {
         try? fm.removeItem(at: managedURL)
     }
 
+    func hasEffectiveSdwan(for enrollment: EnrollmentRecord) -> Bool {
+        guard let baseData = enrollment.configJSON.data(using: .utf8),
+              let baseObj = (try? JSONSerialization.jsonObject(with: baseData)) as? [String: Any] else {
+            return false
+        }
+        let sourceHash = Self.sha256Hex("\(enrollment.gatewayFingerprint)\n\(enrollment.token)")
+        var effective: [String: Any] = [:]
+        if let mdata = loadManagedJSON().data(using: .utf8),
+           let saved = (try? JSONSerialization.jsonObject(with: mdata)) as? [String: Any],
+           (saved["source"] as? String) == sourceHash,
+           let fields = saved["fields"] as? [String: Any] {
+            let rev = (saved["revision"] as? NSNumber)?.uint64Value ?? 0
+            let rejected = rev != 0 && ((saved["rejected"] as? Bool) ?? false)
+            effective = (rejected ? (saved["fallback"] as? [String: Any]) : nil) ?? fields
+        }
+        let merged = Self.mergeManaged(base: baseObj, managed: effective)
+        if let sdwan = merged["sdwan"] as? [String: Any], !sdwan.isEmpty {
+            return true
+        }
+        return false
+    }
+
     func saveStatus(_ status: TunnelLiveStatus) {
         lock.lock()
         defer { lock.unlock() }

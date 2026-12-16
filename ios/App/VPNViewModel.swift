@@ -11,10 +11,19 @@ enum GatewayConnectionPhase: Equatable {
     case disconnecting
 }
 
+enum ActiveTransportMode: Equatable {
+    case none
+    case direct
+    case systemVPN
+}
+
 @MainActor
 final class VPNViewModel: ObservableObject {
     @Published var tokenInput: String = ""
     @Published var phase: GatewayConnectionPhase = .disconnected
+    @Published var transportMode: ActiveTransportMode = .none
+    @Published var vpnPermissionPending: Bool = false
+    @Published var vpnNotice: String = ""
     @Published var nodeName: String = ""
     @Published var sdwanIP: String = ""
     @Published var publicPort: Int = 0
@@ -24,9 +33,12 @@ final class VPNViewModel: ObservableObject {
     @Published var logs: [String] = []
     @Published var exportNotice: String?
 
+    private let directRunner = DirectClientRunner()
     private var tunnelManager: NETunnelProviderManager?
     private var vpnObserver: NSObjectProtocol?
     private var connectedAt: TimeInterval?
+    private var upgradingToVPN = false
+    private var vpnPromptedInSession = false
 
     var isValidToken: Bool {
         SharedStore.isValidToken(tokenInput)
@@ -38,6 +50,20 @@ final class VPNViewModel: ObservableObject {
 
     var isActiveSession: Bool {
         phase == .connecting || phase == .reconnecting || phase == .connected
+    }
+
+    var modeSubtitle: String {
+        if vpnPermissionPending {
+            return "等待 VPN 授权 · 端口转发 / SOCKS5 运行中"
+        }
+        switch transportMode {
+        case .systemVPN:
+            return "系统 VPN · 异地组网"
+        case .direct:
+            return "直连模式 · 端口转发 / SOCKS5"
+        case .none:
+            return "端口转发 / SOCKS5 · 按需系统 VPN"
+        }
     }
 
     var statusTitle: String {
@@ -63,13 +89,20 @@ final class VPNViewModel: ObservableObject {
             }
             return isValidToken ? "尚未连接网关，点击下方按钮开始连接" : "输入 16 位 Token 后点击连接"
         case .connecting:
-            return "VPN 隧道已启动，正在等待网关鉴权上线…"
+            return transportMode == .systemVPN
+                ? "系统 VPN 隧道已启动，正在等待网关鉴权上线…"
+                : "正在拨号并等待网关鉴权上线…"
         case .reconnecting:
             return "与网关连接中断，正在自动重连…"
         case .connected:
-            return "已与网关建立加密通道并保持心跳"
+            if vpnPermissionPending {
+                return "已连接网关（端口转发 / SOCKS5）· 异地组网待授权 VPN"
+            }
+            return transportMode == .systemVPN
+                ? "已连接网关 · 系统 VPN"
+                : "已连接网关 · 端口转发 / SOCKS5"
         case .disconnecting:
-            return "正在关闭系统 VPN 隧道…"
+            return transportMode == .systemVPN ? "正在关闭系统 VPN 隧道…" : "正在断开网关连接…"
         }
     }
 
@@ -78,6 +111,19 @@ final class VPNViewModel: ObservableObject {
             tokenInput = saved.token
         }
         logs = SharedStore.shared.readLogs()
+
+        directRunner.onStatusChange = { [weak self] live in
+            Task { @MainActor in
+                guard let self, self.transportMode == .direct else { return }
+                self.applyDirectStatus(live)
+            }
+        }
+        directRunner.onSdwanRequested = { [weak self] in
+            Task { @MainActor in
+                self?.handleSdwanRequestedInDirectMode()
+            }
+        }
+
         loadTunnelManager()
         vpnObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
@@ -117,6 +163,7 @@ final class VPNViewModel: ObservableObject {
         guard !isInputLocked else { return }
         tokenInput = ""
         lastError = ""
+        vpnNotice = ""
         SharedStore.shared.saveStatus(.idle)
     }
 
@@ -144,17 +191,22 @@ final class VPNViewModel: ObservableObject {
         }
 
         lastError = ""
+        vpnNotice = ""
+        vpnPermissionPending = false
+        vpnPromptedInSession = false
+        upgradingToVPN = false
+
         let store = SharedStore.shared
         let previousToken = store.loadEnrollment()?.token
 
+        let record: EnrollmentRecord
         do {
-            let record = try store.buildEnrollment(token: token)
+            record = try store.buildEnrollment(token: token)
             try store.saveEnrollment(record)
             if previousToken != token {
                 store.clearManaged()
             }
             store.saveStatus(.idle)
-            store.appendLog("saved enrollment token and starting system VPN")
         } catch {
             lastError = error.localizedDescription
             return
@@ -164,40 +216,57 @@ final class VPNViewModel: ObservableObject {
         connectedAt = nil
         uptimeText = "00:00:00"
 
-        ensureTunnelManager { [weak self] manager, error in
-            guard let self else { return }
-            if let error {
-                self.phase = .disconnected
-                self.lastError = "系统 VPN 配置失败：\(error.localizedDescription)"
-                store.appendLog("saveToPreferences failed: \(error.localizedDescription)")
-                self.logs = store.readLogs()
-                return
-            }
-            guard let manager else {
-                self.phase = .disconnected
-                self.lastError = "无法获取系统 VPN 管理器"
-                return
-            }
-            do {
-                try manager.connection.startVPNTunnel()
-                self.refreshStatus()
-            } catch {
-                self.phase = .disconnected
-                self.lastError = "启动系统 VPN 失败：\(error.localizedDescription)"
-                store.appendLog("startVPNTunnel failed: \(error.localizedDescription)")
-                self.logs = store.readLogs()
-            }
+        // Only request system VPN permission when SD-WAN is actually configured.
+        if store.hasEffectiveSdwan(for: record) {
+            vpnPromptedInSession = true
+            store.appendLog("saved enrollment token with SD-WAN config; requesting system VPN")
+            startSystemVPNOrFallbackToDirect()
+        } else {
+            store.appendLog("saved enrollment token (no SD-WAN); starting direct mode without VPN")
+            startDirectMode()
         }
+    }
+
+    func authorizeSystemVPN() {
+        guard isActiveSession, !upgradingToVPN else { return }
+        vpnNotice = ""
+        SharedStore.shared.appendLog("user tapped authorize System VPN for SD-WAN")
+        tryUpgradeToSystemVPN()
     }
 
     func disconnect() {
         lastError = ""
+        vpnNotice = ""
+        vpnPermissionPending = false
+        vpnPromptedInSession = false
+        upgradingToVPN = false
         phase = .disconnecting
         connectedAt = nil
         uptimeText = "00:00:00"
-        SharedStore.shared.appendLog("user requested VPN disconnect")
-        tunnelManager?.connection.stopVPNTunnel()
-        refreshStatus()
+
+        let currentMode = transportMode
+        SharedStore.shared.appendLog("user requested disconnect (mode=\(currentMode))")
+
+        if currentMode == .systemVPN {
+            tunnelManager?.connection.stopVPNTunnel()
+            refreshStatus()
+        } else {
+            transportMode = .none
+            DispatchQueue.global(qos: .userInitiated).async { [directRunner] in
+                directRunner.stop()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.phase = .disconnected
+                    self.nodeName = ""
+                    self.sdwanIP = ""
+                    self.publicPort = 0
+                    self.dnsMounted = false
+                    self.connectedAt = nil
+                    self.uptimeText = "00:00:00"
+                    self.logs = SharedStore.shared.readLogs()
+                }
+            }
+        }
     }
 
     func clearLogs() {
@@ -224,13 +293,137 @@ final class VPNViewModel: ObservableObject {
         }
     }
 
+    private func startDirectMode() {
+        transportMode = .direct
+        phase = .connecting
+        directRunner.start()
+        logs = SharedStore.shared.readLogs()
+    }
+
+    private func startSystemVPNOrFallbackToDirect() {
+        upgradingToVPN = true
+        transportMode = .systemVPN
+        let store = SharedStore.shared
+        ensureTunnelManager { [weak self] manager, error in
+            guard let self else { return }
+            self.upgradingToVPN = false
+            if let error {
+                store.appendLog("system VPN unavailable (\(error.localizedDescription)); falling back to direct mode")
+                self.vpnPermissionPending = true
+                self.vpnNotice = "异地组网需要系统 VPN 权限（\(error.localizedDescription)）；当前已自动使用直连模式运行端口转发与 SOCKS5。"
+                self.startDirectMode()
+                return
+            }
+            guard let manager else {
+                self.vpnPermissionPending = true
+                self.vpnNotice = "无法获取系统 VPN 管理器，当前已自动使用直连模式运行端口转发与 SOCKS5。"
+                self.startDirectMode()
+                return
+            }
+            do {
+                try manager.connection.startVPNTunnel()
+                self.vpnPermissionPending = false
+                self.vpnNotice = ""
+                self.refreshStatus()
+            } catch {
+                store.appendLog("startVPNTunnel failed (\(error.localizedDescription)); falling back to direct mode")
+                self.vpnPermissionPending = true
+                self.vpnNotice = "启动系统 VPN 失败（\(error.localizedDescription)）；当前已自动使用直连模式运行端口转发与 SOCKS5。"
+                self.startDirectMode()
+            }
+        }
+    }
+
+    private func handleSdwanRequestedInDirectMode() {
+        guard transportMode == .direct, isActiveSession else { return }
+        vpnPermissionPending = true
+        if vpnPromptedInSession || upgradingToVPN {
+            return
+        }
+        vpnPromptedInSession = true
+        tryUpgradeToSystemVPN()
+    }
+
+    private func tryUpgradeToSystemVPN() {
+        guard !upgradingToVPN else { return }
+        upgradingToVPN = true
+        let store = SharedStore.shared
+
+        // Save VPN preferences FIRST while direct mode stays online; if permission is denied,
+        // port forwarding and SOCKS5 experience zero interruption.
+        ensureTunnelManager { [weak self] manager, error in
+            guard let self else { return }
+            if let error {
+                self.upgradingToVPN = false
+                self.vpnPermissionPending = true
+                self.vpnNotice = "异地组网需要系统 VPN 权限（\(error.localizedDescription)）；端口转发与 SOCKS5 仍正常运行。"
+                store.appendLog("system VPN authorization declined/failed: \(error.localizedDescription)")
+                self.logs = store.readLogs()
+                return
+            }
+            guard let manager else {
+                self.upgradingToVPN = false
+                self.vpnPermissionPending = true
+                self.vpnNotice = "无法获取系统 VPN 管理器，端口转发与 SOCKS5 仍正常运行。"
+                return
+            }
+
+            // Permission succeeded: switch mode before stopping direct runner so its stop callback
+            // does not flash disconnected, then hand the gateway session over to PacketTunnel.
+            self.transportMode = .systemVPN
+            self.phase = .connecting
+            self.connectedAt = nil
+            self.uptimeText = "00:00:00"
+            DispatchQueue.global(qos: .userInitiated).async { [directRunner] in
+                directRunner.stop()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.upgradingToVPN = false
+                    do {
+                        try manager.connection.startVPNTunnel()
+                        self.vpnPermissionPending = false
+                        self.vpnNotice = ""
+                        store.appendLog("upgraded from direct mode to System VPN for SD-WAN")
+                        self.refreshStatus()
+                    } catch {
+                        store.appendLog("startVPNTunnel failed after upgrade (\(error.localizedDescription)); resuming direct mode")
+                        self.vpnPermissionPending = true
+                        self.vpnNotice = "启动系统 VPN 失败（\(error.localizedDescription)）；已恢复直连模式运行端口转发与 SOCKS5。"
+                        self.startDirectMode()
+                    }
+                }
+            }
+        }
+    }
+
     func refreshStatus() {
         logs = SharedStore.shared.readLogs()
+
+        if transportMode == .direct {
+            applyDirectStatus(directRunner.snapshot())
+            return
+        }
+
         let vpnStatus = tunnelManager?.connection.status ?? .disconnected
+        if transportMode == .none && (vpnStatus == .connected || vpnStatus == .connecting || vpnStatus == .reasserting) {
+            transportMode = .systemVPN
+        }
+
+        if transportMode != .systemVPN {
+            if phase == .disconnected && !directRunner.isRunning {
+                let saved = SharedStore.shared.loadStatus()
+                if !saved.lastError.isEmpty && lastError.isEmpty {
+                    lastError = saved.lastError
+                }
+            }
+            return
+        }
 
         switch vpnStatus {
         case .disconnected, .invalid:
+            if upgradingToVPN { return }
             let saved = SharedStore.shared.loadStatus()
+            transportMode = .none
             phase = .disconnected
             nodeName = ""
             sdwanIP = ""
@@ -261,7 +454,7 @@ final class VPNViewModel: ObservableObject {
                 do {
                     try session.sendProviderMessage(req) { [weak self] data in
                         Task { @MainActor in
-                            guard let self else { return }
+                            guard let self, self.transportMode == .systemVPN else { return }
                             guard self.tunnelManager?.connection.status == .connected else { return }
                             if let data,
                                let live = try? JSONDecoder().decode(TunnelLiveStatus.self, from: data) {
@@ -279,8 +472,27 @@ final class VPNViewModel: ObservableObject {
             applyGatewayStatus(SharedStore.shared.loadStatus())
 
         @unknown default:
+            transportMode = .none
             phase = .disconnected
         }
+    }
+
+    private func applyDirectStatus(_ live: TunnelLiveStatus) {
+        if !live.running && !directRunner.isRunning {
+            transportMode = .none
+            phase = .disconnected
+            nodeName = ""
+            sdwanIP = ""
+            publicPort = 0
+            dnsMounted = false
+            connectedAt = nil
+            uptimeText = "00:00:00"
+            if !live.lastError.isEmpty {
+                lastError = live.lastError
+            }
+            return
+        }
+        applyGatewayStatus(live)
     }
 
     private func applyGatewayStatus(_ live: TunnelLiveStatus) {
@@ -324,6 +536,10 @@ final class VPNViewModel: ObservableObject {
                     ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
                         == FastP2PConstants.tunnelBundleID
                 })
+                if let st = self.tunnelManager?.connection.status,
+                   st == .connected || st == .connecting || st == .reasserting {
+                    self.transportMode = .systemVPN
+                }
                 self.refreshStatus()
             }
         }

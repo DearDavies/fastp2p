@@ -25,10 +25,6 @@ targets:
           - "*.plist"
           - "*.entitlements"
       - path: Shared
-    info:
-      path: App/Info.plist
-    entitlements:
-      path: App/FastP2P.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: top.fastp2p.ios
@@ -59,10 +55,6 @@ targets:
           - "*.plist"
           - "*.entitlements"
       - path: Shared
-    info:
-      path: PacketTunnel/Info.plist
-    entitlements:
-      path: PacketTunnel/PacketTunnel.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: top.fastp2p.ios.packet-tunnel

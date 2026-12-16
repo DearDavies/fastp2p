@@ -431,7 +431,7 @@ public final class InstallActivity extends Activity {
 
         authorizeVpnBtn = new Button(this);
         authorizeVpnBtn.setAllCaps(false);
-        authorizeVpnBtn.setText("授权系统 VPN");
+        authorizeVpnBtn.setText("授权系统 VPN（启用异地组网）");
         authorizeVpnBtn.setTextColor(Color.WHITE);
         authorizeVpnBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         authorizeVpnBtn.setTypeface(Typeface.DEFAULT_BOLD);
@@ -853,7 +853,14 @@ public final class InstallActivity extends Activity {
             requestVpnAuthorization();
         }
 
-        String headerMode = tunMode.isEmpty() ? "Root / 系统 VPN" : tunMode;
+        String headerMode;
+        if (!tunMode.isEmpty()) {
+            headerMode = tunMode;
+        } else if (gwOnline) {
+            headerMode = "直连模式 · 端口转发 / SOCKS5";
+        } else {
+            headerMode = "端口转发 / SOCKS5 · 按需 Root / VPN";
+        }
         modeSubtitleView.setText(headerMode);
         boolean rootUpdateOn = RootUpdateInstaller.enabled(this);
         rootUpdateBtn.setText(rootUpdateOn ? "Root 更新 · 开" : "Root 更新");
@@ -896,7 +903,7 @@ public final class InstallActivity extends Activity {
         if (gwOnline) {
             statusTitleView.setText("已连接");
             String sub = tunMode.isEmpty()
-                    ? "已与网关建立加密通道并保持心跳"
+                    ? "已连接网关 · 端口转发 / SOCKS5"
                     : "已连接网关 · " + tunMode;
             statusSubtitleView.setText(sub);
             statusBadgeContainer.setBackground(circle(cBrandSoft));

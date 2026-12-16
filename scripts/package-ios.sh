@@ -47,6 +47,22 @@ fi
 
 plutil -lint "$app_path/Info.plist"
 plutil -lint "$appex_path/Info.plist"
+python3 - "$app_path/Info.plist" "$appex_path/Info.plist" "$repo/ios/App/FastP2P.entitlements" "$repo/ios/PacketTunnel/PacketTunnel.entitlements" "$version" <<'PY'
+import plistlib, sys
+app_info = plistlib.loads(open(sys.argv[1], "rb").read())
+ext_info = plistlib.loads(open(sys.argv[2], "rb").read())
+app_ent = plistlib.loads(open(sys.argv[3], "rb").read())
+ext_ent = plistlib.loads(open(sys.argv[4], "rb").read())
+ver = sys.argv[5]
+assert "UILaunchScreen" in app_info, f"Missing UILaunchScreen in app Info.plist: {list(app_info)}"
+assert app_info.get("CFBundleShortVersionString") == ver, f"Unexpected version: {app_info.get('CFBundleShortVersionString')}"
+assert app_info.get("CFBundleDisplayName") == "FastP2P", "Missing CFBundleDisplayName"
+ns_ext = ext_info.get("NSExtension") or {}
+assert ns_ext.get("NSExtensionPointIdentifier") == "com.apple.networkextension.packet-tunnel", f"Missing NSExtension in appex Info.plist: {ext_info}"
+assert "packet-tunnel-provider" in (app_ent.get("com.apple.developer.networking.networkextension") or []), "Missing app NE entitlement"
+assert "packet-tunnel-provider" in (ext_ent.get("com.apple.developer.networking.networkextension") or []), "Missing appex NE entitlement"
+print("Verified app/appex Info.plist and entitlements")
+PY
 file "$app_path/FastP2P"
 file "$appex_path/FastP2PPacketTunnel"
 
