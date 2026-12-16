@@ -39,8 +39,13 @@ static void reset(fp_tcp_level *state) {
 void fp_tcp_level_close(fp_tcp_level *state) {
     if (state->listener >= 0)
         op_close(state->listener);
-    if (state->dialer >= 0)
+    if (state->dialer >= 0) {
+        if (state->fixed_port && state->local_port == state->fixed_port) {
+            struct linger lg = {1, 0};
+            (void)op_setsockopt(state->dialer, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        }
         op_close(state->dialer);
+    }
     state->listener = -1;
     state->dialer = -1;
 }
