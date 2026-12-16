@@ -104,6 +104,68 @@ jobs:
             build/desktop-result.json
             build/socks/result.json
             build/compile_commands.json
+  ios:
+    needs: preflight
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+      - uses: actions/cache/restore@v4
+        id: ios-deps
+        with:
+          path: ~/fastp2p-dev/cross
+          key: c-deps-ios-arm64-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
+          restore-keys: c-deps-ios-arm64-
+      - name: Build pinned iOS dependencies
+        run: python3 scripts/build-deps.py ios-arm64
+      - uses: actions/cache/save@v4
+        if: steps.ios-deps.outputs.cache-hit != 'true'
+        with:
+          path: ~/fastp2p-dev/cross
+          key: c-deps-ios-arm64-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
+      - name: Build iOS Core, App, PacketTunnel, IPA, TIPA, and Rootless DEB
+        run: bash scripts/package-ios.sh
+      - name: Verify iOS artifacts
+        run: |
+          python3 - <<'PY'
+          import pathlib, zipfile
+          out = pathlib.Path('dist/ios')
+          for name in ('fastp2p-ios-unsigned.ipa', 'fastp2p-ios-trollstore.tipa'):
+              p = out / name
+              assert p.is_file() and p.stat().st_size > 100000, f'bad {name}'
+              with zipfile.ZipFile(p) as zf:
+                  names = set(zf.namelist())
+                  assert 'Payload/FastP2P.app/FastP2P' in names, f'missing app bin in {name}'
+                  assert 'Payload/FastP2P.app/PlugIns/FastP2PPacketTunnel.appex/FastP2PPacketTunnel' in names, f'missing appex in {name}'
+          deb = out / 'fastp2p-ios-rootless-arm64.deb'
+          raw = deb.read_bytes()
+          assert raw.startswith(b'!<arch>\n') and b'debian-binary' in raw[:128] and len(raw) > 100000, 'bad deb'
+          print('iOS IPA, TIPA, and Rootless DEB verified successfully')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fastp2p-ios-unsigned
+          path: dist/ios/fastp2p-ios-unsigned.ipa
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fastp2p-ios-trollstore
+          path: dist/ios/fastp2p-ios-trollstore.tipa
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fastp2p-ios-rootless-deb
+          path: dist/ios/fastp2p-ios-rootless-arm64.deb
+          if-no-files-found: error
+
   cross-windows:
     needs: preflight
     runs-on: ubuntu-24.04
@@ -568,7 +630,7 @@ jobs:
     # Every job that produces a client artifact has to finish first: the SDK comes
     # from the linux job and the Windows exe from the windows job, so publishing
     # without them would silently ship an incomplete release.
-    needs: [macos, cross-windows, cross-android, linux, windows, musl]
+    needs: [macos, ios, cross-windows, cross-android, linux, windows, musl]
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/fastp2p-client-v')
     runs-on: ubuntu-24.04
     permissions:

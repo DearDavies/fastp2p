@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>top.fastp2p.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/var/jb/usr/bin/fastp2p-daemon</string>
+        <string>--run</string>
+    </array>
+    <key>UserName</key>
+    <string>root</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>ThrottleInterval</key>
+    <integer>3</integer>
+    <key>StandardOutPath</key>
+    <string>/var/jb/var/log/fastp2p-launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/jb/var/log/fastp2p-launchd.log</string>
+</dict>
+</plist>

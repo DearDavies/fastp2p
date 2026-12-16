@@ -18067,7 +18067,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                 emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
                 failure = "cannot download or verify the update package";
                 fp_update_discard(staged);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(FASTP2P_IOS)
             } else {
                 char ready[4300];
                 snprintf(ready, sizeof(ready), "update-ready:%s", staged);
@@ -25519,6 +25519,15 @@ static void report_client(fastp2p_client *c) {
     int android_sdwan = c->config_handler != NULL && c->config_handler != client_config_apply;
     op_ju(j, "sdwanPush", android_sdwan);
     op_ju(j, "sdwanTopology", android_sdwan);
+#elif defined(FASTP2P_IOS)
+    int ios_sdwan = c->config_handler != NULL && c->config_handler != client_config_apply;
+    if (!ios_sdwan && c->config_handler) {
+        if (!c->sdwan_capable_cache)
+            c->sdwan_capable_cache = !fp_sdwan_check_capability() ? 1 : -1;
+        ios_sdwan = c->sdwan_capable_cache > 0;
+    }
+    op_ju(j, "sdwanPush", ios_sdwan);
+    op_ju(j, "sdwanTopology", ios_sdwan);
 #elif defined(__linux__)
     op_ju(j, "sdwanPush", c->config_handler != NULL);
     op_ju(j, "sdwanTopology", c->config_handler != NULL);
@@ -29336,10 +29345,14 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
             return FASTP2P_OK;
         }
     }
-#ifdef __ANDROID__
-    if (old && old_active) {
+#if defined(__ANDROID__) || defined(FASTP2P_IOS)
+    if (old && old_active
+#if defined(FASTP2P_IOS)
+        && old->external_tun
+#endif
+    ) {
         emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EINVAL,
-             "SD-WAN TUN parameters changed on Android; requires VpnService restart");
+             "SD-WAN TUN parameters changed; requires VPN tunnel restart");
         free(state);
         return FASTP2P_EINVAL;
     }
@@ -29528,6 +29541,10 @@ static void sync_sdwan_dns(fastp2p_client *c, uint64_t now) {
     fp_sdwan *state = c->sdwan;
     if (!state || !state->dns || state->ignore_dns)
         return;
+#if defined(FASTP2P_IOS)
+    if (state->external_tun)
+        return;
+#endif
     if (sdwan_dns_reachable(c)) {
         state->dns_down_at = 0;
         if (!state->dns_applied && !state->dns_skipped_local && now >= state->dns_retry_at) {

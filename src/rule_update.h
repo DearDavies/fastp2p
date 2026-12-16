@@ -2,7 +2,11 @@
 #define FASTP2P_RULE_UPDATE_H
 #include "fastp2p.h"
 
-#if defined(__ANDROID__)
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
 #define FP_RULE_API __attribute__((visibility("default")))
 #else
 #define FP_RULE_API

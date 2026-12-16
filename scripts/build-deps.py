@@ -27,7 +27,7 @@ LINUX_MUSL = {
     'mips64el': ('mips64el-linux-musl', 'linux64-mips64', ''),
 }
 parser.add_argument('target',choices=['linux-x86_64','windows-x86_64','android-arm64-v8a','android-x86_64',
-    'macos-arm64','macos-x86_64']+['linux-'+a+'-musl' for a in LINUX_MUSL])
+    'macos-arm64','macos-x86_64','ios-arm64','ios-sim-x86_64','ios-sim-arm64']+['linux-'+a+'-musl' for a in LINUX_MUSL])
 parser.add_argument('--work',default=str(Path.home()/'fastp2p-dev/cross'))
 parser.add_argument('--ndk',default=os.environ.get('ANDROID_NDK_HOME',''))
 parser.add_argument('--jobs',type=int,default=min(4,os.cpu_count() or 2))
@@ -167,6 +167,29 @@ elif args.target.startswith('macos-'):
     environment['CFLAGS']='-Os -g0 -fPIC -ffunction-sections -fdata-sections -arch '+arch+' -mmacosx-version-min=13.0'
     openssl_target='darwin64-arm64-cc' if arch=='arm64' else 'darwin64-x86_64-cc'
     cmake_common+=['-DCMAKE_OSX_ARCHITECTURES='+arch,'-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0']
+elif args.target.startswith('ios-'):
+    if sys.platform!='darwin': raise SystemExit('iOS dependencies require Xcode / Apple iOS SDK on macOS')
+    is_sim=args.target.startswith('ios-sim-')
+    sdk_name='iphonesimulator' if is_sim else 'iphoneos'
+    arch=args.target.removeprefix('ios-sim-' if is_sim else 'ios-')
+    sdk_path=subprocess.check_output(['xcrun','--sdk',sdk_name,'--show-sdk-path'],text=True).strip()
+    cc_path=subprocess.check_output(['xcrun','--sdk',sdk_name,'--find','clang'],text=True).strip()
+    ar_path=subprocess.check_output(['xcrun','--sdk',sdk_name,'--find','ar'],text=True).strip()
+    ranlib_path=subprocess.check_output(['xcrun','--sdk',sdk_name,'--find','ranlib'],text=True).strip()
+    min_flag=('-mios-simulator-version-min=15.0' if is_sim else '-miphoneos-version-min=15.0')
+    environment['CC']=cc_path
+    environment['AR']=ar_path
+    environment['RANLIB']=ranlib_path
+    environment['SDKROOT']=sdk_path
+    environment['CFLAGS']=f'-Os -g0 -fPIC -ffunction-sections -fdata-sections -arch {arch} -isysroot {sdk_path} {min_flag}'
+    openssl_target=('iossimulator-x86_64-xcrun' if args.target=='ios-sim-x86_64'
+                    else 'iossimulator-arm64-xcrun' if args.target=='ios-sim-arm64'
+                    else 'ios64-xcrun')
+    openssl_extra=[min_flag]
+    cmake_common+=['-DCMAKE_SYSTEM_NAME=iOS','-DCMAKE_OSX_SYSROOT='+sdk_path,
+                   '-DCMAKE_OSX_ARCHITECTURES='+arch,'-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0',
+                   '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY',
+                   '-DCMAKE_MACOSX_BUNDLE=OFF','-DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO']
 cmake_common+=['-DCMAKE_BUILD_TYPE='+build_type,'-DCMAKE_C_FLAGS='+environment['CFLAGS']]
 
 def run(command,directory,label):
@@ -218,7 +241,45 @@ if args.target == 'windows-x86_64':
     igd += ['-DMINIUPNPC_TARGET_WINDOWS_VERSION=0x0A00',
             '-DCMAKE_C_FLAGS='+environment['CFLAGS']+' -DMINIUPNPC_SET_SOCKET_TIMEOUT']
 cmake('miniupnpc', igd)
-cmake('libnatpmp', ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'])
+natpmp_opts = ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5']
+if args.target.startswith('ios-'):
+    shim_dir = build / 'ios-shims'
+    (shim_dir / 'net').mkdir(parents=True, exist_ok=True)
+    (shim_dir / 'net' / 'route.h').write_text(
+        '#ifndef FASTP2P_IOS_SHIM_NET_ROUTE_H\n'
+        '#define FASTP2P_IOS_SHIM_NET_ROUTE_H\n'
+        '#include <stdint.h>\n'
+        '#include <sys/types.h>\n'
+        '#include <sys/socket.h>\n'
+        '#ifndef NET_RT_FLAGS\n#define NET_RT_FLAGS 2\n#endif\n'
+        '#ifndef RTF_UP\n#define RTF_UP 0x1\n#endif\n'
+        '#ifndef RTF_GATEWAY\n#define RTF_GATEWAY 0x2\n#endif\n'
+        '#ifndef RTM_VERSION\n#define RTM_VERSION 5\n#endif\n'
+        '#ifndef RTM_GET\n#define RTM_GET 0x4\n#endif\n'
+        '#ifndef RTA_DST\n#define RTA_DST 0x1\n#endif\n'
+        '#ifndef RTA_GATEWAY\n#define RTA_GATEWAY 0x2\n#endif\n'
+        '#ifndef RTA_NETMASK\n#define RTA_NETMASK 0x4\n#endif\n'
+        '#ifndef RTAX_DST\n#define RTAX_DST 0\n#endif\n'
+        '#ifndef RTAX_GATEWAY\n#define RTAX_GATEWAY 1\n#endif\n'
+        '#ifndef RTAX_MAX\n#define RTAX_MAX 8\n#endif\n'
+        'struct rt_metrics {\n'
+        '    uint32_t rmx_locks, rmx_mtu, rmx_hopcount;\n'
+        '    int32_t rmx_expire;\n'
+        '    uint32_t rmx_recvpipe, rmx_sendpipe, rmx_ssthresh, rmx_rtt, rmx_rttvar, rmx_pksent, rmx_state, rmx_filler[3];\n'
+        '};\n'
+        'struct rt_msghdr {\n'
+        '    uint16_t rtm_msglen;\n'
+        '    uint8_t rtm_version, rtm_type;\n'
+        '    uint16_t rtm_index;\n'
+        '    int32_t rtm_flags, rtm_addrs;\n'
+        '    pid_t rtm_pid;\n'
+        '    int32_t rtm_seq, rtm_errno, rtm_use;\n'
+        '    uint32_t rtm_inits;\n'
+        '    struct rt_metrics rtm_rmx;\n'
+        '};\n'
+        '#endif\n', encoding='utf-8')
+    natpmp_opts.append('-DCMAKE_C_FLAGS=' + environment['CFLAGS'] + ' -I' + str(shim_dir))
+cmake('libnatpmp', natpmp_opts)
 curl=['-DBUILD_CURL_EXE=OFF','-DBUILD_EXAMPLES=OFF','-DBUILD_LIBCURL_DOCS=OFF','-DBUILD_MISC_DOCS=OFF',
       '-DCURL_DISABLE_LDAP=ON','-DCURL_DISABLE_LDAPS=ON',
       '-DUSE_LIBIDN2=OFF','-DCURL_USE_LIBPSL=OFF','-DCURL_BROTLI=OFF','-DCURL_ZSTD=OFF','-DCURL_ZLIB=OFF',
@@ -235,6 +296,7 @@ if args.target=='windows-x86_64':
 else:
     curl+=ssl+['-DCURL_USE_OPENSSL=ON']
     if args.target.startswith('macos-'): curl+=['-DCURL_USE_SECTRUST=ON']
+    if args.target.startswith('ios-'): curl+=['-DCURL_CA_BUNDLE=none','-DCURL_CA_PATH=none']
     if args.target.startswith('android-'): curl+=['-DCURL_CA_PATH=/system/etc/security/cacerts']
 cmake('curl',curl)
 stamp.write_text(json.dumps(fingerprint,indent=2)+'\n')

@@ -492,6 +492,7 @@ static unsigned posix_mask_bits(uint32_t mask) {
     return mask ? 0 : bits;
 }
 
+#if !defined(FASTP2P_IOS)
 static int posix_ip_is_local_self(uint32_t ip, const char *skip_if) {
     struct ifaddrs *ifap = NULL;
     if (!ip || getifaddrs(&ifap) != 0 || !ifap)
@@ -513,6 +514,7 @@ static int posix_ip_is_local_self(uint32_t ip, const char *skip_if) {
     freeifaddrs(ifap);
     return found;
 }
+#endif
 
 static int posix_route_on_local_lan(uint32_t network, unsigned bits, const char *skip_if) {
     struct ifaddrs *ifap = NULL;
@@ -1555,6 +1557,562 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
 void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
     (void)write(state->fd, packet, length);
 }
+#elif defined(FASTP2P_IOS)
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/sysctl.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#if __has_include(<sys/sys_domain.h>)
+#include <sys/sys_domain.h>
+#endif
+#if __has_include(<sys/kern_control.h>)
+#include <sys/kern_control.h>
+#endif
+#if __has_include(<net/if_utun.h>)
+#include <net/if_utun.h>
+#endif
+#if __has_include(<net/if_dl.h>)
+#include <net/if_dl.h>
+#endif
+#if __has_include(<net/route.h>)
+#include <net/route.h>
+#endif
+
+#ifndef AF_SYSTEM
+#define AF_SYSTEM 32
+#endif
+#ifndef PF_SYSTEM
+#define PF_SYSTEM AF_SYSTEM
+#endif
+#ifndef SYSPROTO_CONTROL
+#define SYSPROTO_CONTROL 2
+#endif
+#ifndef AF_SYS_CONTROL
+#define AF_SYS_CONTROL 2
+#endif
+#ifndef MAX_KCTL_NAME
+#define MAX_KCTL_NAME 96
+#endif
+#ifndef UTUN_CONTROL_NAME
+#define UTUN_CONTROL_NAME "com.apple.net.utun_control"
+#endif
+#ifndef UTUN_OPT_IFNAME
+#define UTUN_OPT_IFNAME 2
+#endif
+#if !__has_include(<sys/kern_control.h>)
+struct ctl_info {
+    uint32_t ctl_id;
+    char ctl_name[MAX_KCTL_NAME];
+};
+struct sockaddr_ctl {
+    uint8_t sc_len;
+    uint8_t sc_family;
+    uint16_t ss_sysaddr;
+    uint32_t sc_id;
+    uint32_t sc_unit;
+    uint32_t sc_reserved[5];
+};
+#ifndef CTLIOCGINFO
+#define CTLIOCGINFO _IOWR('N', 3, struct ctl_info)
+#endif
+#endif
+#if !__has_include(<net/if_dl.h>)
+#ifndef AF_LINK
+#define AF_LINK 18
+#endif
+struct sockaddr_dl {
+    uint8_t sdl_len;
+    uint8_t sdl_family;
+    uint16_t sdl_index;
+    uint8_t sdl_type;
+    uint8_t sdl_nlen;
+    uint8_t sdl_alen;
+    uint8_t sdl_slen;
+    char sdl_data[12];
+};
+#endif
+#if !__has_include(<net/route.h>)
+#ifndef PF_ROUTE
+#define PF_ROUTE 17
+#endif
+#ifndef RTM_VERSION
+#define RTM_VERSION 5
+#endif
+#ifndef RTM_ADD
+#define RTM_ADD 0x1
+#endif
+#ifndef RTM_DELETE
+#define RTM_DELETE 0x2
+#endif
+#ifndef RTA_DST
+#define RTA_DST 0x1
+#endif
+#ifndef RTA_GATEWAY
+#define RTA_GATEWAY 0x2
+#endif
+#ifndef RTA_NETMASK
+#define RTA_NETMASK 0x4
+#endif
+#ifndef RTF_UP
+#define RTF_UP 0x1
+#endif
+#ifndef RTF_HOST
+#define RTF_HOST 0x4
+#endif
+#ifndef RTF_STATIC
+#define RTF_STATIC 0x800
+#endif
+struct rt_metrics {
+    uint32_t rmx_locks;
+    uint32_t rmx_mtu;
+    uint32_t rmx_hopcount;
+    int32_t rmx_expire;
+    uint32_t rmx_recvpipe;
+    uint32_t rmx_sendpipe;
+    uint32_t rmx_ssthresh;
+    uint32_t rmx_rtt;
+    uint32_t rmx_rttvar;
+    uint32_t rmx_pksent;
+    uint32_t rmx_state;
+    uint32_t rmx_filler[3];
+};
+struct rt_msghdr {
+    uint16_t rtm_msglen;
+    uint8_t rtm_version;
+    uint8_t rtm_type;
+    uint16_t rtm_index;
+    int32_t rtm_flags;
+    int32_t rtm_addrs;
+    pid_t rtm_pid;
+    int32_t rtm_seq;
+    int32_t rtm_errno;
+    int32_t rtm_use;
+    uint32_t rtm_inits;
+    struct rt_metrics rtm_rmx;
+};
+#endif
+
+struct fp_ios_in_aliasreq {
+    char ifra_name[IFNAMSIZ];
+    struct sockaddr_in ifra_addr;
+    struct sockaddr_in ifra_broadaddr;
+    struct sockaddr_in ifra_mask;
+};
+#define FP_IOS_SIOCAIFADDR _IOW('i', 26, struct fp_ios_in_aliasreq)
+
+static int32_t ios_route_seq = 0;
+
+static size_t ios_sa_roundup(size_t len) {
+    return len ? ((len + 3u) & ~((size_t)3u)) : 4u;
+}
+
+static void ios_cidr(char out[19], uint32_t network, unsigned bits) {
+    char base[16];
+    sdwan_ipv4_text(base, network);
+    snprintf(out, 19, "%s/%u", base, bits);
+}
+
+static int ios_open_utun(char ifname[IFNAMSIZ]) {
+    int fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
+    if (fd < 0)
+        return -1;
+    struct ctl_info info;
+    memset(&info, 0, sizeof(info));
+    snprintf(info.ctl_name, sizeof(info.ctl_name), "%s", UTUN_CONTROL_NAME);
+    if (ioctl(fd, CTLIOCGINFO, &info) < 0) {
+        close(fd);
+        return -1;
+    }
+    struct sockaddr_ctl addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sc_len = (unsigned char)sizeof(addr);
+    addr.sc_family = AF_SYSTEM;
+    addr.ss_sysaddr = AF_SYS_CONTROL;
+    addr.sc_id = info.ctl_id;
+    addr.sc_unit = 0;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (ifname) {
+        socklen_t len = IFNAMSIZ;
+        memset(ifname, 0, IFNAMSIZ);
+        if (getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, ifname, &len) < 0 || !ifname[0]) {
+            close(fd);
+            return -1;
+        }
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+        fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int ios_utun_configure(const char *ifname, uint32_t address, unsigned mtu,
+                              char *err, size_t err_len) {
+    int ctl = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ctl < 0) {
+        if (err && err_len)
+            snprintf(err, err_len, "socket failed (errno=%d: %s)", errno, strerror(errno));
+        return -1;
+    }
+    struct fp_ios_in_aliasreq areq;
+    memset(&areq, 0, sizeof(areq));
+    snprintf(areq.ifra_name, sizeof(areq.ifra_name), "%s", ifname);
+    areq.ifra_addr.sin_len = (uint8_t)sizeof(struct sockaddr_in);
+    areq.ifra_addr.sin_family = AF_INET;
+    areq.ifra_addr.sin_addr.s_addr = htonl(address);
+    areq.ifra_broadaddr.sin_len = (uint8_t)sizeof(struct sockaddr_in);
+    areq.ifra_broadaddr.sin_family = AF_INET;
+    areq.ifra_broadaddr.sin_addr.s_addr = htonl(address);
+    areq.ifra_mask.sin_len = (uint8_t)sizeof(struct sockaddr_in);
+    areq.ifra_mask.sin_family = AF_INET;
+    areq.ifra_mask.sin_addr.s_addr = htonl(0xffffffffu);
+    if (ioctl(ctl, FP_IOS_SIOCAIFADDR, &areq) < 0) {
+        int saved = errno;
+        close(ctl);
+        if (err && err_len)
+            snprintf(err, err_len, "SIOCAIFADDR failed (errno=%d: %s)", saved, strerror(saved));
+        return -1;
+    }
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    ifr.ifr_mtu = (int)mtu;
+    if (ioctl(ctl, SIOCSIFMTU, &ifr) < 0) {
+        int saved = errno;
+        close(ctl);
+        if (err && err_len)
+            snprintf(err, err_len, "SIOCSIFMTU failed (errno=%d: %s)", saved, strerror(saved));
+        return -1;
+    }
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    if (ioctl(ctl, SIOCGIFFLAGS, &ifr) < 0) {
+        int saved = errno;
+        close(ctl);
+        if (err && err_len)
+            snprintf(err, err_len, "SIOCGIFFLAGS failed (errno=%d: %s)", saved, strerror(saved));
+        return -1;
+    }
+    ifr.ifr_flags = (short)(ifr.ifr_flags | IFF_UP | IFF_RUNNING);
+    if (ioctl(ctl, SIOCSIFFLAGS, &ifr) < 0) {
+        int saved = errno;
+        close(ctl);
+        if (err && err_len)
+            snprintf(err, err_len, "SIOCSIFFLAGS failed (errno=%d: %s)", saved, strerror(saved));
+        return -1;
+    }
+    close(ctl);
+    return 0;
+}
+
+static int ios_route_op(int cmd, uint32_t network, unsigned bits, const char *ifname,
+                        int *out_errno) {
+    if (out_errno)
+        *out_errno = 0;
+    unsigned ifidx = if_nametoindex(ifname);
+    if (!ifidx) {
+        if (out_errno)
+            *out_errno = ENXIO;
+        return -1;
+    }
+    int rfd = socket(PF_ROUTE, SOCK_RAW, AF_INET);
+    if (rfd < 0) {
+        if (out_errno)
+            *out_errno = errno;
+        return -1;
+    }
+    uint8_t msg[256];
+    memset(msg, 0, sizeof(msg));
+    struct rt_msghdr *rtm = (struct rt_msghdr *)msg;
+    rtm->rtm_version = RTM_VERSION;
+    rtm->rtm_type = (uint8_t)cmd;
+    rtm->rtm_index = (uint16_t)ifidx;
+    rtm->rtm_flags = RTF_UP | RTF_STATIC | (bits == 32u ? RTF_HOST : 0);
+    rtm->rtm_addrs = RTA_DST | RTA_GATEWAY | (bits < 32u ? RTA_NETMASK : 0);
+    rtm->rtm_pid = getpid();
+    rtm->rtm_seq = ++ios_route_seq;
+    size_t pos = sizeof(*rtm);
+
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_len = (uint8_t)sizeof(dst);
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(network);
+    memcpy(msg + pos, &dst, sizeof(dst));
+    pos += ios_sa_roundup(sizeof(dst));
+
+    size_t nlen = strlen(ifname);
+    if (nlen > IFNAMSIZ)
+        nlen = IFNAMSIZ;
+    uint8_t dlbuf[64];
+    memset(dlbuf, 0, sizeof(dlbuf));
+    struct sockaddr_dl *sdl = (struct sockaddr_dl *)dlbuf;
+    size_t dl_len = offsetof(struct sockaddr_dl, sdl_data) + nlen;
+    if (dl_len < sizeof(struct sockaddr_dl))
+        dl_len = sizeof(struct sockaddr_dl);
+    sdl->sdl_len = (uint8_t)dl_len;
+    sdl->sdl_family = AF_LINK;
+    sdl->sdl_index = (uint16_t)ifidx;
+    sdl->sdl_nlen = (uint8_t)nlen;
+    memcpy(sdl->sdl_data, ifname, nlen);
+    memcpy(msg + pos, dlbuf, dl_len);
+    pos += ios_sa_roundup(dl_len);
+
+    if (bits < 32u) {
+        struct sockaddr_in mask;
+        memset(&mask, 0, sizeof(mask));
+        mask.sin_len = (uint8_t)sizeof(mask);
+        mask.sin_family = AF_INET;
+        mask.sin_addr.s_addr = htonl(prefix_mask(bits));
+        memcpy(msg + pos, &mask, sizeof(mask));
+        pos += ios_sa_roundup(sizeof(mask));
+    }
+
+    rtm->rtm_msglen = (uint16_t)pos;
+    ssize_t written = write(rfd, msg, pos);
+    int saved = errno;
+    close(rfd);
+    if (written == (ssize_t)pos)
+        return 0;
+    if (cmd == RTM_DELETE && saved == ESRCH)
+        return 0;
+    if (out_errno)
+        *out_errno = saved;
+    return -1;
+}
+
+const char *fp_sdwan_check_capability(void) {
+    if (geteuid() != 0)
+        return "SD-WAN requires an app-supplied VPN TUN or jailbreak root privileges on iOS";
+    return NULL;
+}
+
+const char *fp_sdwan_check(void) {
+    const char *cap = fp_sdwan_check_capability();
+    if (cap)
+        return cap;
+    char ifname[IFNAMSIZ];
+    int fd = ios_open_utun(ifname);
+    if (fd < 0)
+        return "SD-WAN cannot create an iOS utun interface; check root entitlements";
+    close(fd);
+    return NULL;
+}
+
+const char *fp_sdwan_start(fp_sdwan *state) {
+    if (state->external_tun)
+        return state->fd >= 0 ? NULL : "iOS VPN TUN is not attached";
+    state->error[0] = '\0';
+    state->nat_warning[0] = '\0';
+    state->permanent_error = 0;
+    state->dns_applied = 0;
+    state->dns_backend = 0;
+    state->dns_down_at = 0;
+    state->dns_retry_at = 0;
+    state->route_heal_at = 0;
+    memset(state->route_skipped, 0, sizeof(state->route_skipped));
+    memset(state->route_installed, 0, sizeof(state->route_installed));
+    memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
+    if (state->dns)
+        state->dns_skipped_local = 0;
+    if (geteuid() != 0) {
+        state->permanent_error = 1;
+        return "SD-WAN native utun requires root privileges on jailbroken iOS";
+    }
+    char ifname[IFNAMSIZ];
+    state->fd = ios_open_utun(ifname);
+    if (state->fd < 0) {
+        int saved = errno;
+        if (saved == EPERM || saved == EACCES)
+            state->permanent_error = 1;
+        snprintf(state->error, sizeof(state->error),
+                 "SD-WAN cannot create an iOS utun interface (errno=%d: %s)", saved, strerror(saved));
+        return state->error;
+    }
+    snprintf(state->ifname, sizeof(state->ifname), "%s", ifname);
+    char detail[128] = "";
+    if (ios_utun_configure(ifname, state->address, FP_SDWAN_MTU, detail, sizeof(detail))) {
+        fp_sdwan_stop(state);
+        snprintf(state->error, sizeof(state->error),
+                 "SD-WAN could not configure %s (%s)", ifname, detail[0] ? detail : "ioctl failed");
+        return state->error;
+    }
+    int dns_lpm = sdwan_dns_lpm_route(state);
+    for (unsigned i = 0; i < state->route_count; ++i) {
+        const fp_sdwan_route *route = &state->routes[i];
+        if (route->owner < 0)
+            continue;
+        char target[19];
+        if (posix_route_on_local_lan(route->network, route->bits, ifname)) {
+            if (i < FP_SDWAN_MAX_ROUTES)
+                state->route_skipped[i] = 1;
+            if ((int)i == dns_lpm)
+                state->dns_skipped_local = 1;
+            ios_cidr(target, route->network, route->bits);
+            snprintf(state->nat_warning, sizeof(state->nat_warning),
+                     "SD-WAN skipped peer route %s (already on local LAN)", target);
+            continue;
+        }
+        if (i < FP_SDWAN_MAX_ROUTES && state->route_lan_bypass[i])
+            continue;
+        int rerr = 0;
+        if (ios_route_op(RTM_ADD, route->network, route->bits, ifname, &rerr)) {
+            ios_cidr(target, route->network, route->bits);
+            fp_sdwan_stop(state);
+            if (rerr == EEXIST || rerr == EPERM || rerr == EACCES)
+                state->permanent_error = 1;
+            snprintf(state->error, sizeof(state->error),
+                     "SD-WAN route add %s failed (errno=%d: %s)", target, rerr, strerror(rerr));
+            return state->error;
+        }
+        if (i < FP_SDWAN_MAX_ROUTES)
+            state->route_installed[i] = 1;
+    }
+    if (sdwan_has_local_routes(state)) {
+        int enable = 1;
+        (void)sysctlbyname("net.inet.ip.forwarding", NULL, NULL, &enable, sizeof(enable));
+    }
+    return NULL;
+}
+
+int fp_sdwan_set_dns(fp_sdwan *state, int enable) {
+    (void)state;
+    (void)enable;
+    return 0;
+}
+
+void fp_sdwan_stop(fp_sdwan *state) {
+    if (!state)
+        return;
+    if (!state->external_tun && state->fd >= 0 && state->ifname[0]) {
+        for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+            if (!state->route_installed[i])
+                continue;
+            const fp_sdwan_route *route = &state->routes[i];
+            if (route->owner >= 0)
+                (void)ios_route_op(RTM_DELETE, route->network, route->bits, state->ifname, NULL);
+            state->route_installed[i] = 0;
+        }
+    }
+    if (state->fd >= 0)
+        close(state->fd);
+    state->fd = -1;
+    state->external_tun = 0;
+    state->ifname[0] = '\0';
+}
+
+int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
+    if (state->external_tun)
+        return (int)read(state->fd, packet, FP_SDWAN_MTU);
+    for (;;) {
+        uint32_t family = 0;
+        struct iovec iov[2] = {
+            {.iov_base = &family, .iov_len = sizeof(family)},
+            {.iov_base = packet, .iov_len = FP_SDWAN_MTU},
+        };
+        ssize_t n = readv(state->fd, iov, 2);
+        if (n <= 0)
+            return (int)n;
+        if (n <= (ssize_t)sizeof(family))
+            continue;
+        if (ntohl(family) != AF_INET)
+            continue;
+        return (int)(n - (ssize_t)sizeof(family));
+    }
+}
+
+void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
+    if (state->external_tun) {
+        (void)write(state->fd, packet, length);
+        return;
+    }
+    uint32_t family = (length > 0 && (packet[0] >> 4) == 6) ? htonl(AF_INET6) : htonl(AF_INET);
+    struct iovec iov[2] = {
+        {.iov_base = &family, .iov_len = sizeof(family)},
+        {.iov_base = (void *)packet, .iov_len = length},
+    };
+    (void)writev(state->fd, iov, 2);
+}
+
+int fp_sdwan_sync_routes(fp_sdwan *state) {
+    if (!state || state->external_tun || state->fd < 0 || !state->ifname[0])
+        return 0;
+    int changed = 0;
+    for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        const fp_sdwan_route *route = &state->routes[i];
+        if (route->owner < 0)
+            continue;
+        int want = !state->route_skipped[i] && !state->route_lan_bypass[i];
+        if (!want && state->route_installed[i]) {
+            (void)ios_route_op(RTM_DELETE, route->network, route->bits, state->ifname, NULL);
+            state->route_installed[i] = 0;
+            ++changed;
+        } else if (want && !state->route_installed[i]) {
+            if (posix_route_on_local_lan(route->network, route->bits, state->ifname)) {
+                state->route_skipped[i] = 1;
+                continue;
+            }
+            if (!ios_route_op(RTM_ADD, route->network, route->bits, state->ifname, NULL)) {
+                state->route_installed[i] = 1;
+                ++changed;
+            }
+        }
+    }
+    return changed > 0 ? 1 : 0;
+}
+
+int fp_sdwan_pin_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t local_ipv4) {
+    if (fd == OP_INVALID_SOCKET || !local_ipv4 || (local_ipv4 >> 24) == 127u)
+        return -1;
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || !ifap)
+        return -1;
+    unsigned ifidx = 0;
+    const char *skip_if = (state && state->ifname[0]) ? state->ifname : "";
+    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+            continue;
+        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
+            continue;
+        if (skip_if[0] && !strcmp(ifa->ifa_name, skip_if))
+            continue;
+        uint32_t addr = ntohl(((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+        if (addr == local_ipv4) {
+            ifidx = if_nametoindex(ifa->ifa_name);
+            break;
+        }
+    }
+    freeifaddrs(ifap);
+    if (!ifidx)
+        return -1;
+    if (op_setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifidx, (op_socklen)sizeof(ifidx)) != 0)
+        return -1;
+    return 0;
+}
+
+int fp_sdwan_bind_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t local_ipv4) {
+    if (fp_sdwan_pin_physical_ipv4(state, fd, local_ipv4) != 0)
+        return -1;
+    struct sockaddr_in src = {0};
+    src.sin_family = AF_INET;
+    src.sin_addr.s_addr = htonl(local_ipv4);
+    src.sin_port = 0;
+    return op_bind(fd, (const struct sockaddr *)&src, (op_socklen)sizeof(src)) == 0 ? 0 : -1;
+}
 #elif defined(__APPLE__)
 #include <arpa/inet.h>
 #include <crt_externs.h>
@@ -2210,13 +2768,15 @@ void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
 #endif
 
 int fp_sdwan_attach(fp_sdwan *state, int fd) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(FASTP2P_IOS)
     if (!state || state->fd >= 0 || fd < 0)
         return -1;
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK))
         return -1;
     state->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (state->fd >= 0)
+        state->external_tun = 1;
     return state->fd >= 0 ? 0 : -1;
 #else
     (void)state;
@@ -2226,7 +2786,7 @@ int fp_sdwan_attach(fp_sdwan *state, int fd) {
 }
 
 int fp_sdwan_replace(fp_sdwan *state, int fd) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(FASTP2P_IOS)
     if (!state || fd < 0)
         return -1;
     int flags = fcntl(fd, F_GETFL);
@@ -2238,6 +2798,7 @@ int fp_sdwan_replace(fp_sdwan *state, int fd) {
     if (state->fd >= 0)
         close(state->fd);
     state->fd = next;
+    state->external_tun = 1;
     state->read_errors = 0;
     return 0;
 #else
@@ -2277,8 +2838,11 @@ int fp_sdwan_bind_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t lo
 int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const char **error_out) {
     if (error_out)
         *error_out = NULL;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(FASTP2P_IOS)
     if (old_state && new_state && old_state->fd >= 0 &&
+#if defined(FASTP2P_IOS)
+        old_state->external_tun &&
+#endif
         old_state->address == new_state->address &&
         old_state->subnet == new_state->subnet &&
         old_state->subnet_bits == new_state->subnet_bits &&
@@ -2296,7 +2860,9 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
         }
         if (same_routes) {
             new_state->fd = old_state->fd;
+            new_state->external_tun = old_state->external_tun;
             old_state->fd = -1;
+            old_state->external_tun = 0;
             if (old_state->ifname[0] && !new_state->ifname[0])
                 snprintf(new_state->ifname, sizeof(new_state->ifname), "%s", old_state->ifname);
             new_state->rx_from_peer = old_state->rx_from_peer;

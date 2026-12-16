@@ -8,16 +8,22 @@
 #include <windows.h>
 #include <netfw.h>
 #elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#define FP_FW_IOS 1
+#else
 #include <mach-o/dyld.h>
 #include <errno.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 #else
 #include <errno.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
 
+#if !defined(FP_FW_IOS)
 static int append(char *out, size_t length, const char *text) {
     size_t used = strlen(out);
     if (!length || used >= length - 1)
@@ -25,6 +31,7 @@ static int append(char *out, size_t length, const char *text) {
     int written = snprintf(out + used, length - used, "%s%s", used ? "\n" : "", text);
     return written < 0 || (size_t)written >= length - used ? -1 : 0;
 }
+#endif
 
 static int valid_tun_name(const char *tun) {
     if (!tun || !*tun)
@@ -52,7 +59,7 @@ static const char *android_su(void) {
 }
 #endif
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || (defined(__APPLE__) && !defined(FP_FW_IOS))
 static int current_executable(char *out, size_t length) {
     if (!out || !length)
         return -1;
@@ -78,13 +85,18 @@ int fp_firewall_commands(const char *backend, unsigned port, int udp, const char
     out[0] = 0;
     if (tun && *tun && !valid_tun_name(tun))
         return -1;
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(FP_FW_IOS)
     char line[1024];
 #endif
 #if !defined(__linux__) || defined(__ANDROID__)
     (void)backend;
 #endif
-#if defined(_WIN32)
+#if defined(FP_FW_IOS)
+    (void)port;
+    (void)udp;
+    (void)tun;
+    return -1;
+#elif defined(_WIN32)
     {
         char udp_want[48] = "";
         if (udp)
@@ -269,7 +281,7 @@ int fp_firewall_commands(const char *backend, unsigned port, int udp, const char
 #endif
 }
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(FP_FW_IOS)
 static int run_shell(const char *command) {
     pid_t child = fork();
     if (child < 0)
@@ -284,7 +296,7 @@ static int run_shell(const char *command) {
             return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
-#else
+#elif defined(_WIN32)
 static int run_command_blob(const char *commands) {
     wchar_t directory[MAX_PATH];
     DWORD used = GetTempPathW(ARRAYSIZE(directory), directory);
@@ -717,6 +729,7 @@ static int win_firewall_open_com(unsigned port, int udp, const char *tun, HRESUL
 }
 #endif
 
+#if !defined(FP_FW_IOS)
 static void run_rules(const char *commands, unsigned *ran, unsigned *done, unsigned *failed,
                       int *first_failure) {
     char scratch[4096];
@@ -748,6 +761,7 @@ static void run_rules(const char *commands, unsigned *ran, unsigned *done, unsig
         }
     }
 }
+#endif
 
 int fp_firewall_try_fast(unsigned port, int udp, const char *tun,
                          char *detail, size_t detail_length) {
@@ -779,6 +793,12 @@ int fp_firewall_open(unsigned port, int udp, const char *tun, char *detail,
                      size_t detail_length) {
     if (detail && detail_length)
         detail[0] = 0;
+#if defined(FP_FW_IOS)
+    (void)port;
+    (void)udp;
+    (void)tun;
+    return FP_FIREWALL_ABSENT;
+#else
     if (!port)
         return FP_FIREWALL_ABSENT;
     const char *backend = NULL;
@@ -932,4 +952,5 @@ int fp_firewall_open(unsigned port, int udp, const char *tun, char *detail,
     if (!done)
         return FP_FIREWALL_DENIED;
     return FP_FIREWALL_OK;
+#endif
 }

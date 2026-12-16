@@ -1,0 +1,5 @@
+module FastP2PCore {
+    header "fastp2p.h"
+    header "FastP2PBridge.h"
+    export *
+}

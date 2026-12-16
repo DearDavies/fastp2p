@@ -23,7 +23,11 @@
 #include <sys/syscall.h>
 #endif
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <mach-o/dyld.h>
+#if TARGET_OS_IPHONE
+#define FP_UPDATE_IOS 1
+#endif
 #endif
 #endif
 
@@ -233,6 +237,7 @@ int fp_update_download(const char *url, const char *ca, const char *ca_pem,
     return 0;
 }
 
+#ifndef FP_UPDATE_IOS
 static int is_fastp2p_version(const char *output) {
     if (strncmp(output, "fastp2p ", 8))
         return 0;
@@ -241,6 +246,7 @@ static int is_fastp2p_version(const char *output) {
     return length > 0 && !strncmp(version + length, " ABI ", 5) &&
            version[length + 5] >= '0' && version[length + 5] <= '9';
 }
+#endif
 
 #ifdef _WIN32
 static int wide(const char *text, wchar_t *out, size_t count) {
@@ -484,10 +490,14 @@ int fp_update_own_path(char *out, size_t length) {
 #endif
 }
 int fp_update_stage_path(char *out, size_t length) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(FP_UPDATE_IOS)
     if (!*update_stage_dir)
         return -1;
+#ifdef __ANDROID__
     int n = snprintf(out, length, "%s/fastp2p-update.apk", update_stage_dir);
+#else
+    int n = snprintf(out, length, "%s/fastp2p-update.pkg", update_stage_dir);
+#endif
     return n >= 0 && (size_t)n < length ? 0 : -1;
 #else
     char directory[128];
@@ -513,6 +523,10 @@ static struct {
     char rollback[4240];
 } pending_update;
 static int probe_executable(const char *path) {
+#ifdef FP_UPDATE_IOS
+    (void)path;
+    return -1;
+#else
     int output[2];
     if (pipe(output))
         return -1;
@@ -562,6 +576,7 @@ static int probe_executable(const char *path) {
     }
     close(output[0]);
     return ok ? 0 : -1;
+#endif
 }
 
 static int sync_image(int fd) {
@@ -744,6 +759,10 @@ int fp_update_apply(const char *staged, char *error, size_t error_length) {
 }
 
 int fp_update_run_pending(char *const argv[]) {
+#ifdef FP_UPDATE_IOS
+    (void)argv;
+    return 0;
+#else
     if (!pending_update.target[0])
         return 0;
     char target[sizeof(pending_update.target)], rollback[sizeof(pending_update.rollback)];
@@ -760,9 +779,10 @@ int fp_update_run_pending(char *const argv[]) {
     execv(target, argv);
     fprintf(stderr, "fastp2p previous executable could not restart: %s\n", strerror(errno));
     return -1;
+#endif
 }
 void fp_update_cleanup(void) {
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(FP_UPDATE_IOS)
     if (pending_update.target[0])
         return;
     char own[4096],previous[4200],directory[4096];

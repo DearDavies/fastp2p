@@ -205,7 +205,7 @@ static int create_json(const char *text, const char *token_text, const char *ca,
     if (!rv) rv = fp_client_stun_config(*out, op_get(network, "UDPSTUNServers"));
     if (!rv) rv = fp_client_tcp_level_config(*out, op_get(network, "TCPNatProbe"));
     if (!rv && validate) fp_client_validation_mode(*out);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(FASTP2P_IOS)
     const char *update_dir = op_string(root, "UpdateDir");
     if (*update_dir && !validate) fp_update_set_dir(update_dir);
 #endif

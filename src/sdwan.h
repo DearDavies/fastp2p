@@ -45,6 +45,7 @@ typedef struct {
 
 typedef struct {
     int fd;
+    unsigned char external_tun;
 #ifdef _WIN32
     struct fp_sdwan_windows *windows;
     int wintun_fallback_guid;

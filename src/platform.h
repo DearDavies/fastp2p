@@ -8,7 +8,15 @@
 #elif defined(_WIN32)
 #define FASTP2P_PLATFORM_OS "windows-c"
 #elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#define FASTP2P_IOS 1
 #if defined(__aarch64__) || defined(__arm64__)
+#define FASTP2P_PLATFORM_OS "ios-arm64-c"
+#else
+#define FASTP2P_PLATFORM_OS "ios-x86_64-c"
+#endif
+#elif defined(__aarch64__) || defined(__arm64__)
 #define FASTP2P_PLATFORM_OS "darwin-arm64-c"
 #else
 #define FASTP2P_PLATFORM_OS "darwin-x86_64-c"
