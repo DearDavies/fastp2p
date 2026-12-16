@@ -11,7 +11,6 @@ build_slice() {
   local target=$1
   local arch=$2
   local toolchain=$3
-  local with_daemon=$4
   local bdir="$repo/build/$target"
   local prefix="$work/prefix/$target"
 
@@ -25,15 +24,10 @@ build_slice() {
     -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
     -DFASTP2P_BUILD_SHARED=OFF \
     -DFASTP2P_BUILD_CLI=OFF \
-    -DFASTP2P_BUILD_IOS_DAEMON="$with_daemon" \
     -DBUILD_TESTING=OFF \
     -DFASTP2P_DEPS_ROOT="$prefix"
 
-  local targets=(fastp2p fastp2p_ios_bridge)
-  if [[ "$with_daemon" == "ON" ]]; then
-    targets+=(fastp2p-ios-daemon)
-  fi
-  cmake --build "$bdir" --target "${targets[@]}" --parallel "$jobs"
+  cmake --build "$bdir" --target fastp2p fastp2p_ios_bridge --parallel "$jobs"
 
   local merged="$bdir/libFastP2PCore.a"
   libtool -static -o "$merged" \
@@ -55,7 +49,7 @@ build_slice() {
 }
 
 mkdir -p "$out"
-build_slice ios-arm64 arm64 ios-arm64.cmake ON
+build_slice ios-arm64 arm64 ios-arm64.cmake
 
 headers="$repo/build/ios-headers"
 rm -rf "$headers"
@@ -68,7 +62,7 @@ xcfw="$out/FastP2PCore.xcframework"
 rm -rf "$xcfw"
 
 if [[ "$build_sim" == "1" ]]; then
-  build_slice ios-sim-x86_64 x86_64 ios-sim-x86_64.cmake OFF
+  build_slice ios-sim-x86_64 x86_64 ios-sim-x86_64.cmake
   xcodebuild -create-xcframework \
     -library "$repo/build/ios-arm64/libFastP2PCore.a" -headers "$headers" \
     -library "$repo/build/ios-sim-x86_64/libFastP2PCore.a" -headers "$headers" \
@@ -79,8 +73,4 @@ else
     -output "$xcfw"
 fi
 
-mkdir -p "$out/bin"
-cp -f "$repo/build/ios-arm64/fastp2p-ios-daemon" "$out/bin/fastp2p-daemon"
-xcrun strip -x "$out/bin/fastp2p-daemon" || true
-file "$out/bin/fastp2p-daemon"
 echo "iOS core artifacts ready under: $out"

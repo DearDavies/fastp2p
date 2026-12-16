@@ -26,7 +26,7 @@ CLIENT_SOURCE_PATHS = (
     'common', 'src', 'include', 'cmake', 'platform', 'deps.lock.json', 'CMakeLists.txt',
     'android/app/src/main', 'android/app/src/androidTest', 'android/jni', 'android/app/build.gradle',
     'android/build.gradle', 'android/settings.gradle', 'android/gradle.properties', 'android/gradle',
-    'ios/App', 'ios/PacketTunnel', 'ios/Shared', 'ios/CoreBridge', 'ios/daemon', 'ios/packaging',
+    'ios/App', 'ios/PacketTunnel', 'ios/Shared', 'ios/CoreBridge',
     'ios/project.yml',
 )
 
@@ -36,7 +36,6 @@ KINDS = {
         'fastp2p-macos-arm64.tar.gz', 'fastp2p-macos-x86_64.tar.gz',
         'fastp2p-android.apk',
         'fastp2p-ios-unsigned.ipa', 'fastp2p-ios-trollstore.tipa',
-        'fastp2p-ios-rootless-arm64.deb',
         *(f'fastp2p-linux-static-{arch}.tar.gz' for arch in CLIENT_MUSL_ARCHES)])
 }
 

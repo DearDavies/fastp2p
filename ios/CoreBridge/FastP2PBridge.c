@@ -1,7 +1,6 @@
 #include "FastP2PBridge.h"
 #include "bootstrap.h"
 #include "rule_update.h"
-#include "sdwan.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -219,16 +218,4 @@ int fp_ios_socketpair_dgram(int fds[2]) {
 #endif
     }
     return 0;
-}
-
-int fp_ios_check_sdwan_native(char *err_buf, size_t err_len) {
-    const char *err = fp_sdwan_check();
-    if (!err) {
-        if (err_buf && err_len)
-            err_buf[0] = '\0';
-        return 0;
-    }
-    if (err_buf && err_len)
-        snprintf(err_buf, err_len, "%s", err);
-    return -1;
 }

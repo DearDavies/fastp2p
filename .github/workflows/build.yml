@@ -145,7 +145,7 @@ jobs:
         with:
           path: ~/fastp2p-dev/cross
           key: c-deps-ios-arm64-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
-      - name: Build iOS Core, App, PacketTunnel, IPA, TIPA, and Rootless DEB
+      - name: Build iOS Core, App, PacketTunnel, IPA, and TIPA
         run: bash scripts/package-ios.sh
       - name: Verify iOS artifacts
         run: |
@@ -159,10 +159,7 @@ jobs:
                   names = set(zf.namelist())
                   assert 'Payload/FastP2P.app/FastP2P' in names, f'missing app bin in {name}'
                   assert 'Payload/FastP2P.app/PlugIns/FastP2PPacketTunnel.appex/FastP2PPacketTunnel' in names, f'missing appex in {name}'
-          deb = out / 'fastp2p-ios-rootless-arm64.deb'
-          raw = deb.read_bytes()
-          assert raw.startswith(b'!<arch>\n') and b'debian-binary' in raw[:128] and len(raw) > 100000, 'bad deb'
-          print('iOS IPA, TIPA, and Rootless DEB verified successfully')
+          print('iOS IPA and TIPA verified successfully')
           PY
       - uses: actions/upload-artifact@v4
         with:
@@ -173,11 +170,6 @@ jobs:
         with:
           name: fastp2p-ios-trollstore
           path: dist/ios/fastp2p-ios-trollstore.tipa
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fastp2p-ios-rootless-deb
-          path: dist/ios/fastp2p-ios-rootless-arm64.deb
           if-no-files-found: error
 
   cross-windows:

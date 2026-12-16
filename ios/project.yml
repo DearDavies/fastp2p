@@ -35,6 +35,7 @@ targets:
         PRODUCT_NAME: FastP2P
         INFOPLIST_FILE: App/Info.plist
         CODE_SIGN_ENTITLEMENTS: App/FastP2P.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lresolv"
@@ -44,7 +45,7 @@ targets:
       - sdk: NetworkExtension.framework
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
-      - sdk: UserNotifications.framework
+      - sdk: UniformTypeIdentifiers.framework
       - target: FastP2PPacketTunnel
         embed: true
         codeSign: false

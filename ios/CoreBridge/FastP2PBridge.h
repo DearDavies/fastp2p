@@ -48,7 +48,6 @@ const char *fp_ios_bridge_last_error(const fp_ios_bridge *bridge);
 int fp_ios_bridge_state(const fp_ios_bridge *bridge);
 
 int fp_ios_socketpair_dgram(int fds[2]);
-int fp_ios_check_sdwan_native(char *err_buf, size_t err_len);
 
 #ifdef __cplusplus
 }

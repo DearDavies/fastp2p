@@ -10,7 +10,7 @@ if [[ -z "$version" ]]; then
 fi
 build_num=$(python3 -c 'import sys; p=[int(x) for x in sys.argv[1].split(".")]; print(p[0]*10000+p[1]*100+p[2])' "$version")
 
-echo "=== 1. Build iOS C Core XCFramework + Jailbreak Daemon ($version) ==="
+echo "=== 1. Build iOS C Core XCFramework ($version) ==="
 FASTP2P_IOS_OUT="$out" bash "$repo/scripts/build-ios.sh"
 
 echo "=== 2. Generate Xcode Project ==="
@@ -73,27 +73,4 @@ rm -f "$out/fastp2p-ios-trollstore.tipa"
 (cd "$stage_ts" && zip -qr "$out/fastp2p-ios-trollstore.tipa" Payload)
 echo "TrollStore TIPA: $out/fastp2p-ios-trollstore.tipa"
 
-echo "=== 6. Package Rootless Jailbreak DEB (Dopamine / palera1n /var/jb) ==="
-stage_jb="$repo/build/ios-stage-jb"
-rm -rf "$stage_jb"
-mkdir -p "$stage_jb"
-cp -R "$app_path" "$stage_jb/FastP2P.app"
-cp -f "$out/bin/fastp2p-daemon" "$stage_jb/fastp2p-daemon"
-chmod 755 "$stage_jb/fastp2p-daemon"
-codesign --force --sign - --entitlements "$repo/ios/packaging/daemon.entitlements" \
-  "$stage_jb/fastp2p-daemon"
-codesign --force --sign - --entitlements "$repo/ios/PacketTunnel/PacketTunnel.entitlements" \
-  "$stage_jb/FastP2P.app/PlugIns/FastP2PPacketTunnel.appex"
-codesign --force --sign - --entitlements "$repo/ios/packaging/jailbreak-app.entitlements" \
-  "$stage_jb/FastP2P.app"
-
-python3 "$repo/scripts/package-ios-deb.py" \
-  --version "$version" \
-  --daemon "$stage_jb/fastp2p-daemon" \
-  --app "$stage_jb/FastP2P.app" \
-  --plist "$repo/ios/packaging/top.fastp2p.daemon.plist" \
-  --license "$repo/LICENSE" \
-  --agpl "$repo/LICENSE-AGPL-3.0" \
-  --output "$out/fastp2p-ios-rootless-arm64.deb"
-
-ls -lh "$out/fastp2p-ios-unsigned.ipa" "$out/fastp2p-ios-trollstore.tipa" "$out/fastp2p-ios-rootless-arm64.deb"
+ls -lh "$out/fastp2p-ios-unsigned.ipa" "$out/fastp2p-ios-trollstore.tipa"

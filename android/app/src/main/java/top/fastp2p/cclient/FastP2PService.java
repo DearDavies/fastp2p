@@ -28,6 +28,14 @@ public final class FastP2PService extends VpnService {
     static volatile boolean running;
     static volatile int state;
     static volatile String status = "未连接";
+    static volatile String nodeName = "";
+    static volatile String sdwanIp = "";
+    static volatile int publicPort;
+    static volatile boolean dnsMountedLive;
+    static volatile String tunMode = "";
+    static volatile boolean vpnPermissionPending;
+    static volatile String lastError = "";
+    static volatile long connectedAtMs;
     private final AtomicBoolean stopping = new AtomicBoolean();
     private final AtomicBoolean reconfigure = new AtomicBoolean();
     private final AtomicBoolean workerExiting = new AtomicBoolean();
@@ -128,15 +136,15 @@ public final class FastP2PService extends VpnService {
         return true;
     }
     private Notification notification(boolean ongoing) {
-        Intent open = new Intent(this, InstallActivity.class);
+        Intent open = new Intent(this, InstallActivity.class).putExtra("fromNotification", true);
         Intent stop = new Intent(this, FastP2PService.class).setAction(STOP);
         Intent rootUpdates = new Intent(this, RootUpdateActivity.class);
         Intent sdwan = new Intent(this, SdwanActivity.class).putExtra("authorize", vpnPending);
-        return new Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setContentTitle("fastp2p").setContentText(sdwanStatus.isEmpty() ? status : status + " · " + sdwanStatus)
+        return new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_stat_fastp2p)
+            .setContentTitle("FastP2P").setContentText(sdwanStatus.isEmpty() ? status : status + " · " + sdwanStatus)
             .setOngoing(ongoing)
-            .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE))
-            .addAction(new Notification.Action.Builder(null, "停止", PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE)).build())
+            .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))
+            .addAction(new Notification.Action.Builder(null, "断开", PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE)).build())
             .addAction(new Notification.Action.Builder(null, "Root 更新",
                     PendingIntent.getActivity(this, 3, rootUpdates, PendingIntent.FLAG_IMMUTABLE)).build())
             .addAction(new Notification.Action.Builder(null, vpnPending ? "授权 VPN" : "SD-WAN",
@@ -203,6 +211,7 @@ public final class FastP2PService extends VpnService {
     private int startWorker(Intent intent) {
         String enrollment = intent == null ? null : intent.getStringExtra("token");
         final boolean migrate = intent != null && intent.getBooleanExtra("migrate", false);
+        final boolean userInitiated = intent != null && intent.getBooleanExtra("userInitiated", false);
         boolean enrolled = SecretStore.enrolled(this);
         if (enrollment == null && !enrolled) {
             try {
@@ -219,11 +228,13 @@ public final class FastP2PService extends VpnService {
         final String effectiveEnrollment = enrollment;
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager != null) manager.cancel(3);
-        running = true; state = 1; status = "正在校验网关";
+        running = true; state = 1; status = "正在连接网关";
+        lastError = ""; nodeName = ""; sdwanIp = ""; publicPort = 0;
+        dnsMountedLive = false; tunMode = ""; vpnPermissionPending = false; connectedAtMs = 0L;
         stopping.set(false); reconfigure.set(false); workerExiting.set(false);
         explicitStop = false;
         enterForeground();
-        worker = new Thread(() -> runClient(effectiveEnrollment, migrate), "fastp2p-owner");
+        worker = new Thread(() -> runClient(effectiveEnrollment, migrate, userInitiated), "fastp2p-owner");
         worker.start();
         return START_STICKY;
     }
@@ -266,7 +277,7 @@ public final class FastP2PService extends VpnService {
         }
         return startWorker(intent);
     }
-    private void runClient(String enrollment, boolean migrate) {
+    private void runClient(String enrollment, boolean migrate, boolean userInitiated) {
         long handle = 0; SdwanTun tun = null; String failure = null;
         try {
             Bootstrap pending = null;
@@ -274,7 +285,7 @@ public final class FastP2PService extends VpnService {
                 try {
                     pending = Bootstrap.decode(this, enrollment, migrate);
                 } catch (Exception error) {
-                    if (!SecretStore.enrolled(this)) throw error;
+                    if (!SecretStore.enrolled(this) || userInitiated) throw error;
                     AppLog.warning(this, "invalid enrollment update, keeping saved credentials", error);
                 }
             }
@@ -307,7 +318,11 @@ public final class FastP2PService extends VpnService {
                         .put("UpdateDir", getCacheDir().getAbsolutePath());
                 JSONObject sdwan = nativeConfig.optJSONObject("sdwan");
                 vpnPending = false;
+                vpnPermissionPending = false;
                 sdwanStatus = "";
+                sdwanIp = "";
+                tunMode = "";
+                dnsMountedLive = false;
                 handle = NativeClient.create(nativeConfig.toString().getBytes(StandardCharsets.UTF_8), token, ca, this);
                 if (handle == 0 && rejectManaged(saved)) { restart = true; continue; }
                 if (handle == 0 && sdwan != null && localSdwan.length() > 0 && !effectiveManaged.has("sdwan")) {
@@ -317,7 +332,7 @@ public final class FastP2PService extends VpnService {
                     handle = NativeClient.create(nativeConfig.toString().getBytes(StandardCharsets.UTF_8), token, ca, this);
                 }
                 if (handle == 0) {
-                    if (pending != null && SecretStore.enrolled(this) && !stopping.get()) {
+                    if (pending != null && !userInitiated && SecretStore.enrolled(this) && !stopping.get()) {
                         AppLog.warning(this, "rejected new enrollment config, keeping saved credentials", null);
                         pending = null;
                         restart = true;
@@ -354,6 +369,10 @@ public final class FastP2PService extends VpnService {
                         handle = NativeClient.create(nativeConfig.toString().getBytes(StandardCharsets.UTF_8), token, ca, this);
                         if (handle == 0) throw new IllegalArgumentException("接入配置无效");
                     }
+                    vpnPermissionPending = vpnPending;
+                    sdwanIp = tun != null ? plan.address : "";
+                    tunMode = tun != null ? (tun.root ? "Root TUN" : exportingSubnet ? "系统 VPN · 子网需 Root" : "系统 VPN")
+                            : vpnPending ? "等待 VPN 授权" : "";
                     sdwanStatus = tun != null ? (tun.root ? "SD-WAN Root" : exportingSubnet
                             ? "SD-WAN 系统 VPN，发布子网需要 Root" : "SD-WAN 系统 VPN")
                             : vpnPending ? "SD-WAN 等待 VPN 授权" : "SD-WAN 网卡不可用";
@@ -371,7 +390,7 @@ public final class FastP2PService extends VpnService {
                         restart = true;
                         continue;
                     }
-                    if (pending != null && SecretStore.enrolled(this) && !stopping.get()) {
+                    if (pending != null && !userInitiated && SecretStore.enrolled(this) && !stopping.get()) {
                         AppLog.warning(this, "could not start new enrollment, keeping saved credentials", null);
                         NativeClient.destroy(handle);
                         handle = 0;
@@ -384,10 +403,13 @@ public final class FastP2PService extends VpnService {
                 }
                 JSONObject network = enrollmentConfig.getJSONObject("network");
                 int portToSave = network.optInt("PublicIPPort") == 0 ? NativeClient.publicPort(handle) : 0;
+                publicPort = NativeClient.publicPort(handle);
                 long deadline = SystemClock.elapsedRealtime() + 30000;
                 boolean dnsMounted = false;
                 long dnsTransitionSince = 0;
                 long dnsRetryAfter = 0;
+                long lastInfoSync = 0;
+                int lastSyncedState = -1;
                 while (!stopping.get()) {
                     if (reconfigure.getAndSet(false) ||
                             (managedReloadAt != 0 && SystemClock.elapsedRealtime() >= managedReloadAt)) {
@@ -397,6 +419,16 @@ public final class FastP2PService extends VpnService {
                     int step = NativeClient.step(handle);
                     restart = step == NativeClient.STEP_RESTART_REQUESTED;
                     if (step != 0 && !restart) throw new IllegalStateException();
+                    long syncNow = SystemClock.elapsedRealtime();
+                    int curState = state;
+                    if (syncNow - lastInfoSync >= 1000L || curState != lastSyncedState) {
+                        lastInfoSync = syncNow;
+                        lastSyncedState = curState;
+                        String n = NativeClient.nodeName(handle);
+                        if (n != null && !n.isEmpty()) nodeName = n;
+                        int p = NativeClient.publicPort(handle);
+                        if (p > 0) publicPort = p;
+                    }
                     if (!restart && tun != null && plan != null && plan.dns != null
                             && (tun.root || plan.dnsRouted)) {
                         long nowMs = SystemClock.elapsedRealtime();
@@ -428,6 +460,7 @@ public final class FastP2PService extends VpnService {
                                 }
                                 if (switched) {
                                     dnsMounted = wantDns;
+                                    dnsMountedLive = wantDns;
                                     AppLog.info(this, wantDns ? "SD-WAN DNS mounted (" + plan.dns + ")"
                                             : "SD-WAN DNS withdrawn");
                                 } else {
@@ -444,7 +477,7 @@ public final class FastP2PService extends VpnService {
                         else SecretStore.saveConfig(this, enrollmentConfig.toString());
                         portToSave = 0;
                     } else if (pending != null && SystemClock.elapsedRealtime() > deadline) {
-                        if (SecretStore.enrolled(this) && !stopping.get()) {
+                        if (!userInitiated && SecretStore.enrolled(this) && !stopping.get()) {
                             AppLog.warning(this, "new enrollment verification timed out, keeping saved credentials", null);
                             pending = null;
                             restart = true;
@@ -484,7 +517,11 @@ public final class FastP2PService extends VpnService {
                     startWorker(next);
                     return;
                 }
-                state = 0; status = finalStatus; running = false; sdwanStatus = ""; vpnPending = false;
+                state = 0; status = finalStatus; running = false;
+                sdwanStatus = ""; vpnPending = false; vpnPermissionPending = false;
+                nodeName = ""; sdwanIp = ""; publicPort = 0; dnsMountedLive = false;
+                tunMode = ""; connectedAtMs = 0L;
+                lastError = failed ? finalStatus : "";
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 if (failed && canNotify()) getSystemService(NotificationManager.class).notify(3, notification(false));
                 stopSelf();
@@ -495,7 +532,16 @@ public final class FastP2PService extends VpnService {
         AppLog.info(this, "event type=" + type + " state=" + newState + " code=" + code
                 + " id=" + id + " " + message);
         state = newState;
-        status = newState == 2 ? "已连接" : newState == 3 ? "正在重连" : newState == 1 ? "正在连接" : "已停止";
+        if (newState == 2) {
+            if (connectedAtMs == 0L) connectedAtMs = SystemClock.elapsedRealtime();
+            lastError = "";
+        } else {
+            connectedAtMs = 0L;
+        }
+        status = newState == 2 ? "已连接" : newState == 3 ? "正在重连网关" : newState == 1 ? "正在连接网关" : "未连接";
+        if (type == 1 && message != null && !message.isEmpty()) {
+            lastError = message;
+        }
         if (type == 0 && code == 0 && message != null && message.startsWith("update-ready:"))
             updateReady(message.substring("update-ready:".length()));
         if (type == 0) main.post(() -> { if (running && canNotify()) getSystemService(NotificationManager.class).notify(1, notification(true)); });

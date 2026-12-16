@@ -10,7 +10,7 @@ enum SharedStoreError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidToken: return "安装 Token 无效，需要 16 位数字（可粘贴完整安装命令或链接）"
+        case .invalidToken: return "安装 Token 无效，请输入 16 位非零开头的数字"
         case .invalidBootstrap: return "内置网关配置无效"
         case .encodingFailed: return "配置序列化失败"
         }
@@ -51,26 +51,6 @@ final class SharedStore {
     private var statusURL: URL { baseDirectory.appendingPathComponent("status.json") }
     private var logURL: URL { baseDirectory.appendingPathComponent("fastp2p.log") }
 
-    static func extractToken(from raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isValidToken(trimmed) {
-            return trimmed
-        }
-        if let url = URL(string: trimmed),
-           let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-           let q = components.queryItems?.first(where: { $0.name.lowercased() == "token" })?.value,
-           isValidToken(q) {
-            return q
-        }
-        let pattern = #"(?<![0-9])[1-9][0-9]{15}(?![0-9])"#
-        if let regex = try? NSRegularExpression(pattern: pattern),
-           let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
-           let range = Range(match.range, in: trimmed) {
-            return String(trimmed[range])
-        }
-        return nil
-    }
-
     static func isValidToken(_ token: String) -> Bool {
         guard token.count == 16, let first = token.first, first >= "1", first <= "9" else {
             return false
@@ -94,7 +74,8 @@ final class SharedStore {
     }
 
     func buildEnrollment(token rawToken: String) throws -> EnrollmentRecord {
-        guard let token = Self.extractToken(from: rawToken) else {
+        let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidToken(token) else {
             throw SharedStoreError.invalidToken
         }
         guard let bootData = Self.defaultGatewayJSON().data(using: .utf8),
@@ -265,6 +246,24 @@ final class SharedStore {
         lock.lock()
         defer { lock.unlock() }
         try? fm.removeItem(at: logURL)
+    }
+
+    func exportLogSnapshot() throws -> URL {
+        lock.lock()
+        let rawData = try? Data(contentsOf: logURL)
+        lock.unlock()
+
+        let exportURL = fm.temporaryDirectory.appendingPathComponent("fastp2p.log")
+        let payload: Data
+        if let rawData, !rawData.isEmpty {
+            payload = rawData
+        } else {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            payload = Data("\(formatter.string(from: Date())) FastP2P 暂无运行日志\n".utf8)
+        }
+        try payload.write(to: exportURL, options: [.atomic])
+        return exportURL
     }
 
     static func mergeManaged(base: [String: Any], managed: [String: Any]) -> [String: Any] {

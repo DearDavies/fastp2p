@@ -4,12 +4,9 @@ enum FastP2PConstants {
     static let appBundleID = "top.fastp2p.ios"
     static let tunnelBundleID = "top.fastp2p.ios.packet-tunnel"
     static let appGroupID = "group.top.fastp2p.ios"
-    static let urlScheme = "fastp2p"
-    static let tunnelLocalizedName = "FastP2P SD-WAN"
+    static let tunnelLocalizedName = "FastP2P"
     static let sdwanMTU: Int = 1280
     static let managedKeys = ["apps", "socks5", "sdwan"]
-    static let jailbreakRootlessSocket = "/var/jb/var/run/fastp2p.sock"
-    static let jailbreakRootfulSocket = "/var/run/fastp2p.sock"
 }
 
 struct TunnelLiveStatus: Codable, Equatable {
@@ -25,6 +22,7 @@ struct TunnelLiveStatus: Codable, Equatable {
     var lastError: String
     var version: String
     var updatedAt: TimeInterval
+    var connectedAt: TimeInterval?
 
     static let idle = TunnelLiveStatus(
         running: false,
@@ -38,6 +36,7 @@ struct TunnelLiveStatus: Codable, Equatable {
         dnsMounted: false,
         lastError: "",
         version: "",
-        updatedAt: 0
+        updatedAt: 0,
+        connectedAt: nil
     )
 }

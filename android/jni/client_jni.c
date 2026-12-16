@@ -323,6 +323,13 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_publicPort(JNIEnv *
     binding *b = (binding *)(intptr_t)handle;
     return b ? fastp2p_client_public_port(b->client) : 0;
 }
+JNIEXPORT jstring JNICALL Java_top_fastp2p_cclient_NativeClient_nodeName(JNIEnv *env, jclass cls,
+                                                                         jlong handle) {
+    (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    const char *node = b && b->client ? fastp2p_client_node(b->client) : NULL;
+    return utf8_to_jstring(env, node ? node : "");
+}
 JNIEXPORT void JNICALL Java_top_fastp2p_cclient_NativeClient_destroy(JNIEnv *env, jclass cls,
                                                                         jlong handle) {
     (void)cls;

@@ -72,7 +72,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let err = NSError(
                 domain: "FastP2P.Tunnel",
                 code: 1001,
-                userInfo: [NSLocalizedDescriptionKey: "尚未绑定 16 位安装 Token，请使用网关控制台提供的安装链接接入"]
+                userInfo: [NSLocalizedDescriptionKey: "尚未输入 16 位安装 Token，请在 FastP2P 应用中输入后再连接"]
             )
             store.appendLog("startTunnel aborted: not enrolled")
             completionHandler(err)
@@ -86,7 +86,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         currentStatus = TunnelLiveStatus(
             running: true,
             state: 1,
-            statusText: "正在启动隧道",
+            statusText: "正在连接网关",
             node: "",
             deviceId: enrollment.deviceID,
             publicPort: 0,
@@ -95,7 +95,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             dnsMounted: false,
             lastError: "",
             version: SharedStore.coreVersion(),
-            updatedAt: Date().timeIntervalSince1970
+            updatedAt: Date().timeIntervalSince1970,
+            connectedAt: nil
         )
         stateLock.unlock()
         store.saveStatus(currentStatus)
@@ -143,9 +144,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         updateStatus { status in
             status.running = false
             status.state = 0
-            status.statusText = "已停止"
+            status.statusText = "未连接"
             status.sdwanActive = false
             status.dnsMounted = false
+            status.connectedAt = nil
         }
         completionHandler()
     }
@@ -370,7 +372,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         if plan.dns == nil { vpnSd.removeValue(forKey: "DNS") }
                         nativeConfig["sdwan"] = vpnSd
                         sdwanObj = vpnSd
-                        store.appendLog("VPN mode stripped LocalRoutes (subnet export requires jailbreak daemon)")
+                        store.appendLog("VPN mode stripped LocalRoutes (subnet export is unavailable in NEPacketTunnelProvider)")
                     }
                 } catch {
                     store.appendLog("invalid SD-WAN plan: \(error.localizedDescription)")
@@ -442,6 +444,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             updateStatus { s in
                 s.running = true
+                s.state = 1
+                s.statusText = "正在连接网关"
+                s.connectedAt = nil
                 s.sdwanIp = activePlan?.address ?? ""
                 s.sdwanActive = tunAttached
                 s.dnsMounted = false
@@ -469,7 +474,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if stepRC < 0 {
                     let errText = fp_ios_bridge_last_error(bridge).map { String(cString: $0) } ?? "连接中断"
                     store.appendLog("bridge step failed (\(stepRC)): \(errText)")
-                    updateStatus { s in s.lastError = errText }
+                    updateStatus { s in
+                        s.state = 3
+                        s.statusText = "正在重连网关"
+                        s.connectedAt = nil
+                        s.lastError = errText
+                    }
                     break
                 }
 
@@ -511,6 +521,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         s.state = st
                         s.node = nodeStr
                         s.publicPort = pubPort
+                        if st == 2 {
+                            if s.connectedAt == nil {
+                                s.connectedAt = Date().timeIntervalSince1970
+                            }
+                            s.statusText = "已连接"
+                            s.lastError = ""
+                        } else {
+                            s.connectedAt = nil
+                            s.statusText = st == 3 ? "正在重连网关" : st == 1 ? "正在连接网关" : "未连接"
+                        }
                     }
                 }
             }
@@ -544,8 +564,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         SharedStore.shared.appendLog("event type=\(type) state=\(state) code=\(code) id=\(id) \(message)")
         updateStatus { s in
             s.state = state
+            if state == 2 {
+                if s.connectedAt == nil {
+                    s.connectedAt = Date().timeIntervalSince1970
+                }
+                s.lastError = ""
+            } else {
+                s.connectedAt = nil
+            }
             if type == 0 {
-                s.statusText = state == 2 ? "已连接" : state == 3 ? "正在重连" : state == 1 ? "正在连接" : "已停止"
+                s.statusText = state == 2 ? "已连接" : state == 3 ? "正在重连网关" : state == 1 ? "正在连接网关" : "未连接"
             }
             if type == 1 && !message.isEmpty {
                 s.lastError = message
