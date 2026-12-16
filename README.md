@@ -1,8 +1,8 @@
 # FastP2P C 客户端
 
-本项目基于 [OpenP2P](https://github.com/openp2p-cn/openp2p)，在移植到 C 语言的过程中参考并学习了 [EasyTier](https://github.com/EasyTier/EasyTier) 等优秀开源项目的设计。
+本项目设计灵感参考了 [OpenP2P](https://github.com/openp2p-cn/openp2p)、[EasyTier](https://github.com/EasyTier/EasyTier) 等开源项目；C 客户端及核心 NAT/CGNAT 穿透打洞算法均为独立设计并从零用 C 语言实现。
 
-项目结合公开的 CGNAT 相关论文与发明专利，用于研究和测试现网环境下的 NAT4 打洞方案。**本项目仅用于计算机网络学习**，欢迎各位大佬提 PR 一起交流进步 `(^ v ^)`。
+项目结合公开的 CGNAT 相关论文与技术资料，面向真实复杂网络环境持续优化 NAT4 与多出口打洞能力，欢迎交流讨论与提交反馈 `(^ v ^)`。
 
 > **QQ 交流群**：`1130016201`
 
@@ -111,4 +111,4 @@ SD-WAN 通过虚拟网卡（Linux 下为 TUN 接口 `fastp2p0`）在 FastP2P 的
 
 ## 开源许可
 
-详见仓库根目录的 [LICENSE](https://www.google.com/search?q=LICENSE) 文件。
+本项目采用 **GNU AGPLv3 + 商业双许可**（含 Windows 官方签名 `wintun.dll` 的 AGPLv3 第 7 条附加例外），详见仓库根目录的 [LICENSE](LICENSE) 与 [LICENSE-AGPL-3.0](LICENSE-AGPL-3.0)。如需闭源集成、OEM 或商业授权，请联系 `a16673997618@gmail.com`。

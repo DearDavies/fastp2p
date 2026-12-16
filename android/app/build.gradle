@@ -60,6 +60,7 @@ def nativeNotices = tasks.register('copyNativeNotices', Sync) {
     outputs.upToDateWhen { false }
     into noticeOutput
     from('../../LICENSE') { into 'licenses'; rename { 'fastp2p-LICENSE' } }
+    from('../../LICENSE-AGPL-3.0') { into 'licenses'; rename { 'fastp2p-LICENSE-AGPL-3.0' } }
     from('../../THIRD_PARTY.md') { into 'licenses' }
     def versions = new groovy.json.JsonSlurper().parse(file('../../deps.lock.json'))
     versions.each { name, entry ->

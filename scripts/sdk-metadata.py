@@ -8,7 +8,7 @@ import shutil
 PROJECT = Path(__file__).resolve().parents[1]
 SDK_FILES = {
     name: name for name in (
-        'LICENSE', 'README.md',
+        'LICENSE', 'LICENSE-AGPL-3.0', 'README.md',
         'config.example.json', 'config.socks5.example.json', 'deps.lock.json',
         'include/fastp2p.h', 'examples/embed.c',
     )

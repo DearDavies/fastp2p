@@ -1,18 +1,60 @@
-MIT License
+FastP2P Dual License
 
-Copyright (c) 2022 FastP2P
-Copyright (c) 2026 Fastp2p-test contributors
+Copyright (c) 2026 windows0041 <a16673997618@gmail.com>. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+This software and its associated documentation files (the "Software") are
+dual-licensed under the following two options:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+------------------------------------------------------------------------
+Option 1: Open Source License (GNU AGPLv3 with Wintun Exception)
+------------------------------------------------------------------------
+You may use, copy, modify, merge, publish, and distribute this Software under
+the terms of the GNU Affero General Public License, version 3 (AGPL-3.0-only),
+as published by the Free Software Foundation.
 
+A full copy of the GNU AGPLv3 license is provided in the file
+`LICENSE-AGPL-3.0` in this repository, or at:
+https://www.gnu.org/licenses/agpl-3.0.txt
+
+Under the AGPLv3, if you modify the Software and distribute it OR provide
+network access to a modified version (such as running it as a cloud/SaaS
+or relay service), you must make the complete corresponding source code of
+your combined work publicly available under the AGPLv3.
+
+Additional Permission under GNU AGPLv3 Section 7 (Wintun Exception):
+As a special exception under Section 7 of the GNU Affero General Public
+License, version 3, the copyright holder hereby grants you additional
+permission to combine, link with, embed, or distribute this Software together
+with the official, unmodified prebuilt `wintun.dll` binaries published by
+WireGuard LLC under the Wintun Prebuilt Binaries License (using only the
+`wintun.h` Permitted API), and to convey the resulting combined work under
+the terms of the GNU AGPLv3, provided that:
+  1. You comply with all terms of the Wintun Prebuilt Binaries License
+     (including retaining its copyright and license notices); and
+  2. You comply with all other terms of the GNU AGPLv3 for all other parts
+     of the combined work.
+If you modify this Software, you may extend this exception to your version of
+the Software, or you may remove this exception in accordance with Section 7
+of the GNU AGPLv3 if you distribute it without the prebuilt `wintun.dll`
+binaries.
+
+------------------------------------------------------------------------
+Option 2: Commercial License
+------------------------------------------------------------------------
+If you wish to incorporate, distribute, embed, or operate this Software in
+proprietary or closed-source products, hardware devices, or commercial
+services without complying with the copyleft obligations of the GNU AGPLv3,
+you must obtain a separate written Commercial License from the copyright
+holder (windows0041 <a16673997618@gmail.com>).
+
+For commercial licensing inquiries, OEM/enterprise agreements, or custom
+support, please contact:
+  Email: a16673997618@gmail.com
+
+------------------------------------------------------------------------
+Disclaimer of Warranty
+------------------------------------------------------------------------
+Unless explicitly stated otherwise in a signed Commercial License Agreement,
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE

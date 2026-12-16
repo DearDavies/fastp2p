@@ -11,6 +11,8 @@ p.add_argument('--output', required=True)
 args = p.parse_args()
 root = Path(__file__).resolve().parents[1]
 files = [('fastp2p LICENSE', root/'LICENSE')]
+if (root/'LICENSE-AGPL-3.0').is_file():
+    files.append(('GNU AGPL-3.0', root/'LICENSE-AGPL-3.0'))
 if (root/'THIRD_PARTY.md').is_file():
     files.append(('Third-party notices', root/'THIRD_PARTY.md'))
 if args.prefix:
