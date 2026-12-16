@@ -116,8 +116,22 @@ jobs:
       - name: Install XcodeGen
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+            rm -rf /tmp/xcodegen && mkdir -p /tmp/xcodegen
+            unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+            if [ -f /tmp/xcodegen/xcodegen/install.sh ]; then
+              (cd /tmp/xcodegen/xcodegen && sudo bash install.sh)
+            else
+              bin=$(find /tmp/xcodegen -type f -name xcodegen | head -n 1)
+              sudo install -m 755 "$bin" /usr/local/bin/xcodegen
+              share=$(find /tmp/xcodegen -type d -name xcodegen -path '*/share/*' | head -n 1 || true)
+              if [ -n "$share" ]; then
+                sudo mkdir -p /usr/local/share/xcodegen
+                sudo cp -R "$share/"* /usr/local/share/xcodegen/
+              fi
+            fi
           fi
+          xcodegen --version
       - uses: actions/cache/restore@v4
         id: ios-deps
         with:

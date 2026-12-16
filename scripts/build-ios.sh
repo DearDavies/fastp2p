@@ -9,8 +9,9 @@ jobs=${FASTP2P_IOS_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 3)}
 
 build_slice() {
   local target=$1
-  local toolchain=$2
-  local with_daemon=$3
+  local arch=$2
+  local toolchain=$3
+  local with_daemon=$4
   local bdir="$repo/build/$target"
   local prefix="$work/prefix/$target"
 
@@ -20,6 +21,8 @@ build_slice() {
   cmake -S "$repo" -B "$bdir" -G Ninja \
     -DCMAKE_BUILD_TYPE=MinSizeRel \
     -DCMAKE_TOOLCHAIN_FILE="$repo/cmake/$toolchain" \
+    -DCMAKE_OSX_ARCHITECTURES="$arch" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
     -DFASTP2P_BUILD_SHARED=OFF \
     -DFASTP2P_BUILD_CLI=OFF \
     -DFASTP2P_BUILD_IOS_DAEMON="$with_daemon" \
@@ -52,7 +55,7 @@ build_slice() {
 }
 
 mkdir -p "$out"
-build_slice ios-arm64 ios-arm64.cmake ON
+build_slice ios-arm64 arm64 ios-arm64.cmake ON
 
 headers="$repo/build/ios-headers"
 rm -rf "$headers"
@@ -65,7 +68,7 @@ xcfw="$out/FastP2PCore.xcframework"
 rm -rf "$xcfw"
 
 if [[ "$build_sim" == "1" ]]; then
-  build_slice ios-sim-x86_64 ios-sim-x86_64.cmake OFF
+  build_slice ios-sim-x86_64 x86_64 ios-sim-x86_64.cmake OFF
   xcodebuild -create-xcframework \
     -library "$repo/build/ios-arm64/libFastP2PCore.a" -headers "$headers" \
     -library "$repo/build/ios-sim-x86_64/libFastP2PCore.a" -headers "$headers" \
