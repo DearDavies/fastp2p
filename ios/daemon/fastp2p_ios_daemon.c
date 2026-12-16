@@ -788,15 +788,47 @@ static void handle_ipc_client(daemon_ctx *d, int cfd) {
         const char *tok = (req && json_object_object_get_ex(req, "token", &jtok) &&
                            json_object_is_type(jtok, json_type_string))
                               ? json_object_get_string(jtok) : "";
-        char err[160] = "";
-        if (enroll_token_to_disk(&d->paths, tok, err, sizeof(err)) != 0) {
+        if (!valid_token_str(tok)) {
             json_object_object_add(resp, "ok", json_object_new_boolean(0));
-            json_object_object_add(resp, "error", json_object_new_string(err));
+            json_object_object_add(resp, "error", json_object_new_string("安装 Token 必须为 16 位数字"));
         } else {
-            d->enabled = 1;
-            d->want_reload = 1;
-            daemon_log(d, "enrolled new token via IPC");
-            build_status_json(d, resp);
+            char existing_tok[32] = "";
+            char *tok_raw = read_entire_file(d->paths.token_path, 64);
+            if (tok_raw) {
+                size_t tlen = strlen(tok_raw);
+                while (tlen > 0 && (tok_raw[tlen - 1] == '\n' || tok_raw[tlen - 1] == '\r' ||
+                                    tok_raw[tlen - 1] == ' ' || tok_raw[tlen - 1] == '\t'))
+                    tok_raw[--tlen] = '\0';
+                if (valid_token_str(tok_raw))
+                    snprintf(existing_tok, sizeof(existing_tok), "%s", tok_raw);
+                free(tok_raw);
+            }
+            if (existing_tok[0] && access(d->paths.config_path, R_OK) == 0) {
+                if (strcmp(existing_tok, tok) != 0) {
+                    json_object_object_add(resp, "ok", json_object_new_boolean(0));
+                    json_object_object_add(resp, "alreadyEnrolled", json_object_new_boolean(1));
+                    json_object_object_add(resp, "error",
+                                           json_object_new_string("设备已绑定其他安装 Token，请卸载后重新安装再绑定"));
+                } else {
+                    d->enabled = 1;
+                    save_enabled_state(&d->paths, 1);
+                    if (!d->running)
+                        d->want_reload = 1;
+                    daemon_log(d, "enroll requested with existing token; keeping active");
+                    build_status_json(d, resp);
+                }
+            } else {
+                char err[160] = "";
+                if (enroll_token_to_disk(&d->paths, tok, err, sizeof(err)) != 0) {
+                    json_object_object_add(resp, "ok", json_object_new_boolean(0));
+                    json_object_object_add(resp, "error", json_object_new_string(err));
+                } else {
+                    d->enabled = 1;
+                    d->want_reload = 1;
+                    daemon_log(d, "enrolled new token via IPC");
+                    build_status_json(d, resp);
+                }
+            }
         }
     } else if (!strcmp(cmd, "start")) {
         d->enabled = 1;

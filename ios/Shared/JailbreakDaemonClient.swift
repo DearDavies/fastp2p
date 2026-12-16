@@ -17,6 +17,7 @@ struct JailbreakDaemonStatus: Codable, Equatable {
     var version: String?
     var lastError: String?
     var error: String?
+    var alreadyEnrolled: Bool?
 }
 
 struct JailbreakLogsResponse: Codable {

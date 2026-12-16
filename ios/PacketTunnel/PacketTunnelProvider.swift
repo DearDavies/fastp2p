@@ -72,7 +72,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let err = NSError(
                 domain: "FastP2P.Tunnel",
                 code: 1001,
-                userInfo: [NSLocalizedDescriptionKey: "尚未绑定 16 位安装 Token，请先在 FastP2P 应用中完成绑定"]
+                userInfo: [NSLocalizedDescriptionKey: "尚未绑定 16 位安装 Token，请使用网关控制台提供的安装链接接入"]
             )
             store.appendLog("startTunnel aborted: not enrolled")
             completionHandler(err)

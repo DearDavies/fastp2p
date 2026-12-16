@@ -155,8 +155,8 @@ def main():
         'Name: FastP2P\n'
         'Description: FastP2P P2P/SD-WAN client and native utun LaunchDaemon for Rootless iOS\n'
         ' Includes the native arm64 background daemon (/var/jb/usr/bin/fastp2p-daemon)\n'
-        ' and the FastP2P SwiftUI control app supporting both jailbreak root utun\n'
-        ' and non-jailbreak NetworkExtension VPN modes.\n'
+        ' and the headless fastp2p://install?token=... URL activator supporting both\n'
+        ' jailbreak root utun and non-jailbreak NetworkExtension VPN modes.\n'
     ).encode('utf-8')
 
     postinst = (
@@ -194,6 +194,12 @@ def main():
         'elif command -v uicache >/dev/null 2>&1; then\n'
         '  uicache -u /var/jb/Applications/FastP2P.app >/dev/null 2>&1 || true\n'
         'fi\n'
+        'case "${1:-}" in\n'
+        '  remove|purge)\n'
+        '    rm -f /var/jb/etc/fastp2p/token /var/jb/etc/fastp2p/config.json /var/jb/etc/fastp2p/managed.json /var/jb/etc/fastp2p/state.json /var/jb/var/run/fastp2p.sock\n'
+        '    rmdir /var/jb/etc/fastp2p >/dev/null 2>&1 || true\n'
+        '    ;;\n'
+        'esac\n'
         'exit 0\n'
     ).encode('utf-8')
 

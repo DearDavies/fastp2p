@@ -12,22 +12,6 @@ enum FastP2PConstants {
     static let jailbreakRootfulSocket = "/var/run/fastp2p.sock"
 }
 
-enum FastP2PRunMode: String, CaseIterable, Identifiable {
-    case auto = "auto"
-    case jailbreakDaemon = "daemon"
-    case systemVPN = "vpn"
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .auto: return "自动选择"
-        case .jailbreakDaemon: return "越狱原生守护 (Root utun)"
-        case .systemVPN: return "系统 VPN (NetworkExtension)"
-        }
-    }
-}
-
 struct TunnelLiveStatus: Codable, Equatable {
     var running: Bool
     var state: Int

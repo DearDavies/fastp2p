@@ -44,6 +44,7 @@ targets:
       - sdk: NetworkExtension.framework
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
+      - sdk: UserNotifications.framework
       - target: FastP2PPacketTunnel
         embed: true
         codeSign: false

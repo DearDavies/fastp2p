@@ -50,7 +50,6 @@ final class SharedStore {
     private var managedURL: URL { baseDirectory.appendingPathComponent("managed.json") }
     private var statusURL: URL { baseDirectory.appendingPathComponent("status.json") }
     private var logURL: URL { baseDirectory.appendingPathComponent("fastp2p.log") }
-    private var prefsURL: URL { baseDirectory.appendingPathComponent("prefs.json") }
 
     static func extractToken(from raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -225,27 +224,6 @@ final class SharedStore {
             return .idle
         }
         return decoded
-    }
-
-    func preferredRunMode() -> FastP2PRunMode {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: prefsURL),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let raw = obj["runMode"] as? String,
-              let mode = FastP2PRunMode(rawValue: raw) else {
-            return .auto
-        }
-        return mode
-    }
-
-    func setPreferredRunMode(_ mode: FastP2PRunMode) {
-        lock.lock()
-        defer { lock.unlock() }
-        let obj: [String: Any] = ["runMode": mode.rawValue]
-        if let data = try? JSONSerialization.data(withJSONObject: obj) {
-            try? data.write(to: prefsURL, options: [.atomic])
-        }
     }
 
     func appendLog(_ message: String) {
