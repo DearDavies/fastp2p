@@ -216,7 +216,6 @@ final class VPNViewModel: ObservableObject {
         connectedAt = nil
         uptimeText = "00:00:00"
 
-        // Only request system VPN permission when SD-WAN is actually configured.
         if store.hasEffectiveSdwan(for: record) {
             vpnPromptedInSession = true
             store.appendLog("saved enrollment token with SD-WAN config; requesting system VPN")
@@ -349,8 +348,6 @@ final class VPNViewModel: ObservableObject {
         upgradingToVPN = true
         let store = SharedStore.shared
 
-        // Save VPN preferences FIRST while direct mode stays online; if permission is denied,
-        // port forwarding and SOCKS5 experience zero interruption.
         ensureTunnelManager { [weak self] manager, error in
             guard let self else { return }
             if let error {
@@ -368,8 +365,6 @@ final class VPNViewModel: ObservableObject {
                 return
             }
 
-            // Permission succeeded: switch mode before stopping direct runner so its stop callback
-            // does not flash disconnected, then hand the gateway session over to PacketTunnel.
             self.transportMode = .systemVPN
             self.phase = .connecting
             self.connectedAt = nil
@@ -466,7 +461,6 @@ final class VPNViewModel: ObservableObject {
                     }
                     return
                 } catch {
-                    // Fall back to App Group shared status snapshot below.
                 }
             }
             applyGatewayStatus(SharedStore.shared.loadStatus())
@@ -496,7 +490,6 @@ final class VPNViewModel: ObservableObject {
     }
 
     private func applyGatewayStatus(_ live: TunnelLiveStatus) {
-        // Strictly judge "已连接" vs "未连接/连接中" by gateway authentication state (state == 2).
         if live.running && live.state == 2 {
             phase = .connected
             nodeName = live.node

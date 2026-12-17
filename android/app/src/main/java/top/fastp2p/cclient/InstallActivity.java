@@ -122,7 +122,6 @@ public final class InstallActivity extends Activity {
             return;
         }
 
-        // Preserve non-UI automation path for instrumentation / explicit intent extras.
         String extraToken = launch == null ? null : launch.getStringExtra("token");
         boolean fromNotification = launch != null && launch.getBooleanExtra("fromNotification", false);
         String action = launch == null ? null : launch.getAction();
@@ -847,7 +846,6 @@ public final class InstallActivity extends Activity {
         String tunMode = FastP2PService.tunMode == null ? "" : FastP2PService.tunMode;
         boolean vpnPending = running && FastP2PService.vpnPermissionPending;
 
-        // Auto-prompt once for non-root VpnService consent when SD-WAN needs system VPN.
         if (vpnPending && !vpnPromptIssuedForSession) {
             vpnPromptIssuedForSession = true;
             requestVpnAuthorization();
@@ -867,7 +865,6 @@ public final class InstallActivity extends Activity {
         rootUpdateBtn.setTextColor(rootUpdateOn ? cBrand : cSub);
         rootUpdateBtn.setBackground(rounded(rootUpdateOn ? cBrandSoft : cCard, 12));
 
-        // Token field state
         String token = currentToken();
         boolean valid = isValidToken(token);
         tokenEdit.setEnabled(!running);
@@ -899,7 +896,6 @@ public final class InstallActivity extends Activity {
             tokenHintView.setTextColor(cSub);
         }
 
-        // Gateway-driven status card
         if (gwOnline) {
             statusTitleView.setText("已连接");
             String sub = tunMode.isEmpty()
@@ -966,7 +962,6 @@ public final class InstallActivity extends Activity {
 
         authorizeVpnBtn.setVisibility(vpnPending ? View.VISIBLE : View.GONE);
 
-        // Primary button
         if (running) {
             connectBtn.setEnabled(true);
             connectBtn.setAlpha(1.0f);
@@ -979,7 +974,6 @@ public final class InstallActivity extends Activity {
             connectBtn.setBackground(rounded(cBrand, 16));
         }
 
-        // Logs preview (O(1) cached read, no disk I/O on 1s poll)
         String latest = AppLog.latestLine(this);
         logPreviewView.setText(latest.isEmpty() ? "暂无日志" : latest);
     }

@@ -33,10 +33,6 @@ private func fpDirectRestartCallback(ctx: UnsafeMutableRawPointer?) {
     runner.handleGatewayRestart()
 }
 
-/// Runs libfastp2p directly inside the app process for port forwarding and SOCKS5
-/// without requesting iOS system VPN permission. When the gateway pushes an `sdwan`
-/// configuration, the runner saves it, keeps forwarding/SOCKS5 alive (stripping `sdwan`),
-/// and notifies the host ViewModel to request system VPN on demand.
 final class DirectClientRunner {
     private let stateLock = NSLock()
     private var workerThread: Thread?
@@ -210,7 +206,6 @@ final class DirectClientRunner {
             var hasSdwanInConfig = false
             if let sd = nativeConfig["sdwan"] as? [String: Any], !sd.isEmpty {
                 hasSdwanInConfig = true
-                // Direct mode does not own a VPN TUN; strip sdwan so port forwarding & SOCKS5 stay active.
                 nativeConfig.removeValue(forKey: "sdwan")
             }
 
@@ -440,7 +435,6 @@ final class DirectClientRunner {
             "fields": desired,
         ]
 
-        // Non-SD-WAN config (apps / socks5 only): hot-apply directly without requesting VPN.
         if !wantSdwan, let bridge {
             let rc = Int(fp_ios_bridge_prepare_rules(bridge, candStr))
             if rc != 0 { return rc }
@@ -459,7 +453,6 @@ final class DirectClientRunner {
             return 0
         }
 
-        // SD-WAN config pushed: validate with probe, persist managed config, and ask UI to upgrade to System VPN.
         guard let probe = fp_ios_bridge_create(candStr, token, nil, nil, nil, nil, nil) else {
             return -1
         }
@@ -471,8 +464,6 @@ final class DirectClientRunner {
             SharedStore.shared.saveManagedJSON(rstr)
         }
 
-        // Reload after a brief delay so any updated apps/socks5 rules take effect
-        // in direct mode (with sdwan stripped) if System VPN is unavailable or denied.
         var shouldNotifyEscalation = false
         stateLock.lock()
         managedFields = desired
