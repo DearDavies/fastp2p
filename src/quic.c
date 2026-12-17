@@ -47,6 +47,7 @@ struct opq {
     ngtcp2_crypto_ossl_ctx *native_tls;
     op_socket fd;
     int server, shared, failed, ready, more_tx, stream_opened;
+    int quic_v2;
     int peer_fin, stream_closed;
     int datagram_allowed, migrate_allowed, has_expected_id, asymmetric_rx;
     uint8_t expected_id[OPQ_DIRECT_ID_LEN];
@@ -104,6 +105,12 @@ static int quic_datagram_enabled(void) {
 }
 static int quic_bbr_enabled(void) {
     return quic_env_flag("FASTP2P_QUIC_BBR", 1);
+}
+static int quic_v2_enabled(void) {
+    return quic_env_flag("FASTP2P_QUIC_V2", 1);
+}
+static int opq_version_supported(uint32_t version) {
+    return version == NGTCP2_PROTO_VER_V1 || version == NGTCP2_PROTO_VER_V2;
 }
 static void push_oversized_datagram(opq *q, const uint8_t *data, uint16_t len) {
     if (!q || !data || !len || len > OPQ_DGRAM_MAX)
@@ -459,10 +466,15 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
     if (qrandom(scid.data, scid.datalen))
         return -1;
     int rv;
+    static const uint32_t v2_versions[] = {NGTCP2_PROTO_VER_V2, NGTCP2_PROTO_VER_V1};
     if (q->server) {
         dcid = first->scid;
         params.original_dcid = first->dcid;
         params.original_dcid_present = 1;
+        if (first->version == NGTCP2_PROTO_VER_V2) {
+            settings.preferred_versions = v2_versions;
+            settings.preferred_versionslen = 2;
+        }
         rv = ngtcp2_conn_server_new(&q->conn, &dcid, &scid, &path, first->version, &cb, &settings,
                                     &params, NULL, q);
     } else {
@@ -471,7 +483,12 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
             return -1;
         if (direct_id)
             memcpy(dcid.data, direct_id, OPQ_DIRECT_ID_LEN);
-        rv = ngtcp2_conn_client_new(&q->conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &cb,
+        uint32_t client_version = q->quic_v2 ? NGTCP2_PROTO_VER_V2 : NGTCP2_PROTO_VER_V1;
+        if (client_version == NGTCP2_PROTO_VER_V2) {
+            settings.preferred_versions = v2_versions;
+            settings.preferred_versionslen = 2;
+        }
+        rv = ngtcp2_conn_client_new(&q->conn, &dcid, &scid, &path, client_version, &cb,
                                     &settings, &params, NULL, q);
     }
     if (rv)
@@ -481,7 +498,8 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
     return 0;
 }
 static opq *create(op_socket fd, const struct sockaddr *peer, op_socklen peer_len,
-                   int server, int shared, const uint8_t *direct_id, const char *tls_host) {
+                   int server, int shared, const uint8_t *direct_id, const char *tls_host,
+                   int quic_v2) {
     if ((size_t)peer_len > sizeof(struct sockaddr_storage))
         return NULL;
     opq *q = calloc(1, sizeof(*q));
@@ -490,6 +508,7 @@ static opq *create(op_socket fd, const struct sockaddr *peer, op_socklen peer_le
     q->fd = fd;
     q->server = server;
     q->shared = shared;
+    q->quic_v2 = (!server && quic_v2 && quic_v2_enabled()) ? 1 : 0;
     q->datagram_allowed = quic_datagram_enabled();
     q->migrate_allowed = quic_migrate_enabled();
     q->stream = -1;
@@ -537,14 +556,22 @@ error:
 }
 opq *opq_new(op_socket fd, const struct sockaddr *peer, op_socklen peer_len, int server,
              const char *tls_host) {
-    return create(fd, peer, peer_len, server, 0, NULL, tls_host);
+    return create(fd, peer, peer_len, server, 0, NULL, tls_host, 1);
+}
+opq *opq_new_ex(op_socket fd, const struct sockaddr *peer, op_socklen peer_len, int server,
+                const char *tls_host, int quic_v2) {
+    return create(fd, peer, peer_len, server, 0, NULL, tls_host, quic_v2);
 }
 opq *opq_dial_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len,
                       const uint8_t id[OPQ_DIRECT_ID_LEN], const char *tls_host) {
-    return create(fd, peer, peer_len, 0, 0, id, tls_host);
+    return create(fd, peer, peer_len, 0, 0, id, tls_host, 1);
+}
+opq *opq_dial_listener_ex(op_socket fd, const struct sockaddr *peer, op_socklen peer_len,
+                          const uint8_t id[OPQ_DIRECT_ID_LEN], const char *tls_host, int quic_v2) {
+    return create(fd, peer, peer_len, 0, 0, id, tls_host, quic_v2);
 }
 opq *opq_accept_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len) {
-    return create(fd, peer, peer_len, 1, 1, NULL, NULL);
+    return create(fd, peer, peer_len, 1, 1, NULL, NULL, 1);
 }
 void opq_set_expected_id(opq *q, const uint8_t id[OPQ_DIRECT_ID_LEN]) {
     if (!q || !id)
@@ -653,12 +680,12 @@ static int can_retarget_initial(const opq *q, const uint8_t *packet, size_t leng
 int opq_is_initial(const uint8_t *packet, size_t length) {
     ngtcp2_pkt_hd first;
     return length >= 1200 && ngtcp2_pkt_decode_hd_long(&first, packet, length) >= 0 &&
-           first.version == NGTCP2_PROTO_VER_V1 && first.type == NGTCP2_PKT_INITIAL;
+           opq_version_supported(first.version) && first.type == NGTCP2_PKT_INITIAL;
 }
 int opq_initial_tunnel_id(const uint8_t *packet, size_t length, uint8_t id[OPQ_DIRECT_ID_LEN]) {
     ngtcp2_pkt_hd first;
     if (length < 1200 || ngtcp2_pkt_decode_hd_long(&first, packet, length) < 0 ||
-        first.version != NGTCP2_PROTO_VER_V1 || first.type != NGTCP2_PKT_INITIAL ||
+        !opq_version_supported(first.version) || first.type != NGTCP2_PKT_INITIAL ||
         first.dcid.datalen != DIRECT_CID_LEN)
         return 0;
     memcpy(id, first.dcid.data, OPQ_DIRECT_ID_LEN);
@@ -785,7 +812,7 @@ int opq_receive_from(opq *q, const uint8_t *packet, size_t length, const struct 
     if (!q->conn) {
         ngtcp2_pkt_hd first;
         if (length < 1200 || ngtcp2_pkt_decode_hd_long(&first, packet, length) < 0 ||
-            first.version != NGTCP2_PROTO_VER_V1 || first.type != NGTCP2_PKT_INITIAL)
+            !opq_version_supported(first.version) || first.type != NGTCP2_PKT_INITIAL)
             return 0;
         if (init_conn(q, &first, NULL))
             return -1;
@@ -1286,6 +1313,11 @@ uint64_t opq_last_rx_ns(const opq *q) {
 }
 int opq_ready(const opq *q) {
     return q && q->ready;
+}
+uint32_t opq_version(const opq *q) {
+    if (!q || !q->conn)
+        return 0;
+    return ngtcp2_conn_get_negotiated_version(q->conn);
 }
 int opq_peer_digest(opq *q, uint8_t out[32]) {
     if (!q || !q->tls || q->failed)
