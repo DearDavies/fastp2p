@@ -959,6 +959,10 @@ struct fastp2p_client {
     unsigned tcp_preserve_seen, tcp_preserve_hits;
     int force_relay;
     int nat_override;
+    uint8_t disable_low_lat;
+    uint8_t disable_sdwan_mss_clamp;
+    uint8_t disable_sdwan_datagram;
+    uint8_t disable_quic_raw_stream;
     char curl_error[CURL_ERROR_SIZE];
     op_socket listener[OP_FAM_COUNT], udp_listener[OP_FAM_COUNT];
     char ip[OP_FAM_COUNT][OP_ADDR_TEXT], local_ip[OP_FAM_COUNT][OP_ADDR_TEXT];
@@ -2225,7 +2229,10 @@ static int flush(op_socket fd, op_buffer *b) {
     return 0;
 }
 static int tcp_low_latency_enabled(void) {
-    return fastp2p_env_enabled("FASTP2P_TCP_LOW_LATENCY", 1);
+    static int cached = -1;
+    if (cached < 0)
+        cached = fastp2p_env_enabled("FASTP2P_TCP_LOW_LATENCY", 1);
+    return cached;
 }
 static int flush_tunnel_tx(tunnel *t) {
     size_t before = op_buffer_size(&t->tx);
@@ -2361,7 +2368,35 @@ static size_t tcp_overlay_tx_limit(int have_kernel, size_t cwnd) {
     }
     return 49152u;
 }
-static int tunnel_tcp_backlog_ok(tunnel *t, int unreliable, size_t pkt_len) {
+static int sdwan_packet_is_prio(const uint8_t *packet, size_t length) {
+    if (!packet || length < 20u)
+        return 0;
+    if (length <= FP_SDWAN_TCP_PRIO_PKT_MAX)
+        return 1;
+    if ((packet[0] >> 4) != 4u)
+        return 0;
+    size_t ihl = (size_t)(packet[0] & 0x0fu) * 4u;
+    if (ihl < 20u || ihl > length)
+        return 0;
+    uint8_t proto = packet[9];
+    if (proto == 1u)
+        return 1;
+    if (proto == 17u && length >= ihl + 8u) {
+        uint16_t sp = (uint16_t)(((uint16_t)packet[ihl] << 8) | packet[ihl + 1u]);
+        uint16_t dp = (uint16_t)(((uint16_t)packet[ihl + 2u] << 8) | packet[ihl + 3u]);
+        return sp == 53u || dp == 53u;
+    }
+    if (proto == 6u && length >= ihl + 20u) {
+        const uint8_t *tcp = packet + ihl;
+        if (tcp[13] & 0x07u)
+            return 1;
+        size_t doff = (size_t)(tcp[12] >> 4) * 4u;
+        if (doff >= 20u && ihl + doff >= length)
+            return 1;
+    }
+    return 0;
+}
+static int tunnel_tcp_backlog_ok(tunnel *t, int unreliable, size_t pkt_len, int force_prio) {
     if (!t || t->fd < 0 || !tcp_low_latency_enabled())
         return 1;
     uint64_t now = mono();
@@ -2369,7 +2404,7 @@ static int tunnel_tcp_backlog_ok(tunnel *t, int unreliable, size_t pkt_len) {
         op_tcp_tune_sdwan_sndbuf(t->fd, &t->tcp_sndbuf_cur);
         t->tcp_sndbuf_tuned_at = now;
     }
-    int is_prio = unreliable && pkt_len <= FP_SDWAN_TCP_PRIO_PKT_MAX;
+    int is_prio = unreliable && (force_prio || pkt_len <= FP_SDWAN_TCP_PRIO_PKT_MAX);
     size_t tx_used = op_buffer_size(&t->tx);
     if (tx_used >= 16384u) {
         if (flush_tunnel_tx(t) < 0)
@@ -2444,11 +2479,14 @@ static int tunnel_tcp_backlog_ok(tunnel *t, int unreliable, size_t pkt_len) {
     }
     return sdwan_tcp_aqm_step(t, now, backlog, soft, hard, is_prio);
 }
+static int sdwan_tcp_allow_ex(tunnel *t, size_t pkt_len, int prio) {
+    return tunnel_tcp_backlog_ok(t, 1, pkt_len, prio);
+}
 static int sdwan_tcp_allow(tunnel *t, size_t pkt_len) {
-    return tunnel_tcp_backlog_ok(t, 1, pkt_len);
+    return tunnel_tcp_backlog_ok(t, 1, pkt_len, 0);
 }
 static int tunnel_tcp_stream_congested(tunnel *t) {
-    return !tunnel_tcp_backlog_ok(t, 0, 0);
+    return !tunnel_tcp_backlog_ok(t, 0, 0, 0);
 }
 static int read_socket(op_socket fd, op_buffer *b, size_t limit) {
     uint8_t data[16384];
@@ -3933,9 +3971,9 @@ static int tunnel_quic_raw_rx_ok(const tunnel *t) {
            t->relay_link < 0 && !t->relay_wait &&
            t->keyed && t->cert_sent && t->cert_checked;
 }
-static int tunnel_quic_raw_tx_ok(const tunnel *t) {
+static int tunnel_quic_raw_tx_ok(const fastp2p_client *c, const tunnel *t) {
     return tunnel_quic_raw_rx_ok(t) && t->quic_raw_stream &&
-           fastp2p_env_enabled("FASTP2P_QUIC_RAW_STREAM", 1);
+           (!c || !c->disable_quic_raw_stream);
 }
 static void push_session_to(fastp2p_client *c, const char *peer, uint64_t session,
                             const uint8_t *secret, const char *relay, int transport,
@@ -3950,7 +3988,7 @@ static void push_session_to(fastp2p_client *c, const char *peer, uint64_t sessio
     op_ju(j, "tunnelID", tunnel_id);
     if (relay && *relay)
         op_js(j, "relay", relay);
-    else if (transport == FASTP2P_TRANSPORT_QUIC && fastp2p_env_enabled("FASTP2P_QUIC_RAW_STREAM", 1))
+    else if (transport == FASTP2P_TRANSPORT_QUIC && !c->disable_quic_raw_stream)
         op_ju(j, "quicRaw", 1);
     push(c, peer, PUSH_SESSION, j);
     json_object_put(j);
@@ -17171,7 +17209,7 @@ static void session_receive_ex(fastp2p_client *c, uint64_t peer_id, const char *
                                int transport, uint64_t tunnel_id, int quic_raw) {
     int direct = -1;
     int allow_raw = quic_raw && transport == FASTP2P_TRANSPORT_QUIC && (!relay || !*relay) &&
-                    fastp2p_env_enabled("FASTP2P_QUIC_RAW_STREAM", 1);
+                    !c->disable_quic_raw_stream;
     if (!relay || !*relay) {
         direct = tunnel_id ? tunnel_by_id(c, tunnel_id) : -1;
         if (direct < 0)
@@ -17450,7 +17488,7 @@ static int overlay_data(fastp2p_client *c, int oi, const uint8_t *data, size_t l
     o->activity = now;
     tunnel *t = &c->tunnels[o->tunnel_index];
     t->last_payload = now;
-    if (tunnel_quic_raw_tx_ok(t)) {
+    if (tunnel_quic_raw_tx_ok(c, t)) {
         c->tunnel_dirty_tx = 1;
         return tframe(t, TUN_DATA_RAW, payload, len + 8);
     }
@@ -18910,8 +18948,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
     } else if (main == 3 && sub == PUSH_SESSION_ACK) {
         uint64_t session = op_integer(j, "session");
         uint64_t tunnel_id = op_integer(j, "tunnelID");
-        int quic_raw = op_integer(j, "quicRaw") == 1 &&
-                       fastp2p_env_enabled("FASTP2P_QUIC_RAW_STREAM", 1);
+        int quic_raw = op_integer(j, "quicRaw") == 1 && !c->disable_quic_raw_stream;
         for (int i = 0; i < NT; ++i) {
             tunnel *t = &c->tunnels[i];
             if (t->state != T_ACTIVE || !t->session_owner || t->session != session)
@@ -19292,7 +19329,7 @@ static void sdwan_note_drop(fastp2p_client *c, const char *why) {
 static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, uint8_t *packet,
                        size_t length) {
     fp_sdwan *state = c->sdwan;
-    if (fastp2p_env_enabled("FASTP2P_SDWAN_MSS_CLAMP", 1))
+    if (!c->disable_sdwan_mss_clamp)
         fp_sdwan_clamp_tcp_mss(packet, length, FP_SDWAN_MTU - 40);
     if (state->central && state->center_index != FP_SDWAN_LOCAL)
         owner = state->center_index;
@@ -19304,13 +19341,13 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
     app *a = &c->apps[state->peers[owner].app_index];
     if (a->synced && a->tunnel_index >= 0 && tunnel_ready(&c->tunnels[a->tunnel_index])) {
         tunnel *t = &c->tunnels[a->tunnel_index];
+        int prio = sdwan_packet_is_prio(packet, length);
         if (t->quic && t->relay_link < 0 && !t->relay_wait && length <= FP_SDWAN_MTU &&
-            fastp2p_env_enabled("FASTP2P_SDWAN_DATAGRAM", 1) &&
-            opq_max_datagram(t->quic) >= length + 4u) {
+            !c->disable_sdwan_datagram && opq_max_datagram(t->quic) >= length + 4u) {
             if (frame_headroom && frame_headroom + 4 == packet) {
                 op_put16(frame_headroom, 4);
                 op_put16(frame_headroom + 2, TUN_SDWAN_IPV4);
-                if (!opq_write_datagram(t->quic, frame_headroom, length + 4u)) {
+                if (!opq_write_datagram_ex(t->quic, frame_headroom, length + 4u, prio)) {
                     c->tunnel_dirty_tx = 1;
                     ++state->tx_packets;
                     return;
@@ -19320,18 +19357,18 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
                 op_put16(dgram, 4);
                 op_put16(dgram + 2, TUN_SDWAN_IPV4);
                 memcpy(dgram + 4, packet, length);
-                if (!opq_write_datagram(t->quic, dgram, length + 4u)) {
+                if (!opq_write_datagram_ex(t->quic, dgram, length + 4u, prio)) {
                     c->tunnel_dirty_tx = 1;
                     ++state->tx_packets;
                     return;
                 }
             }
         }
-        if (!t->quic && t->fd >= 0 && !sdwan_tcp_allow(t, length)) {
+        if (!t->quic && t->fd >= 0 && !sdwan_tcp_allow_ex(t, length, prio)) {
             ++state->drop_link;
             return;
         }
-        int sent_rv = tunnel_quic_raw_tx_ok(t)
+        int sent_rv = tunnel_quic_raw_tx_ok(c, t)
                           ? tframe(t, TUN_SDWAN_RAW, packet, length)
                           : tseal(c, t, TUN_SDWAN_IPV4, packet, length);
         if (!sent_rv) {
@@ -19384,7 +19421,7 @@ static void sdwan_receive(fastp2p_client *c, const tunnel *t, uint8_t *frame_hea
     ++state->rx_from_peer;
     if (to == FP_SDWAN_LOCAL) {
         ++state->rx_packets;
-        if (fastp2p_env_enabled("FASTP2P_SDWAN_MSS_CLAMP", 1))
+        if (!c->disable_sdwan_mss_clamp)
             fp_sdwan_clamp_tcp_mss(packet, length, FP_SDWAN_MTU - 40);
         fp_sdwan_write(state, packet, length);
         return;
@@ -19688,7 +19725,7 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
             return;
         t->last_payload = mono();
         t->released = 0;
-        if (fastp2p_env_enabled("FASTP2P_QUIC_RAW_STREAM", 1))
+        if (!c->disable_quic_raw_stream)
             t->quic_raw_stream = 1;
         uint8_t pkt[FP_SDWAN_MTU + 64u];
         if (len)
@@ -19701,7 +19738,7 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
             return;
         t->last_payload = mono();
         t->released = 0;
-        if (fastp2p_env_enabled("FASTP2P_QUIC_RAW_STREAM", 1))
+        if (!c->disable_quic_raw_stream)
             t->quic_raw_stream = 1;
         tunnel_dispatch_overlay_data(c, ti, data, len);
         return;
@@ -24595,7 +24632,7 @@ static void drain_quic_oversized_datagrams(fastp2p_client *c, tunnel *t) {
         if (dlen < 4u || op_u16(dgram) != 4u || op_u16(dgram + 2) != TUN_SDWAN_IPV4)
             continue;
         if (tunnel_ready(t) &&
-            !(tunnel_quic_raw_tx_ok(t)
+            !(tunnel_quic_raw_tx_ok(c, t)
                   ? tframe(t, TUN_SDWAN_RAW, dgram + 4, dlen - 4u)
                   : tseal(c, t, TUN_SDWAN_IPV4, dgram + 4, dlen - 4u)))
             c->tunnel_dirty_tx = 1;
@@ -25877,7 +25914,7 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                             uint8_t ack[4];
                             op_put16(ack, 4);
                             op_put16(ack + 2, TUN_KEEPALIVE_ACK);
-                            if (!opq_write_datagram(t->quic, ack, sizeof(ack)))
+                            if (!opq_write_datagram_ex(t->quic, ack, sizeof(ack), 1))
                                 c->tunnel_dirty_tx = 1;
                         }
                     }
@@ -26025,7 +26062,7 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                 uint8_t dg[4];
                 op_put16(dg, 4);
                 op_put16(dg + 2, TUN_KEEPALIVE);
-                if (!opq_write_datagram(t->quic, dg, sizeof(dg)))
+                if (!opq_write_datagram_ex(t->quic, dg, sizeof(dg), 1))
                     ka_sent = 1;
             }
             if (!tframe(t, TUN_KEEPALIVE, NULL, 0))
@@ -30512,6 +30549,10 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
     for (unsigned i = 0; i < TCP_CARD_ORACLE_BATCH; ++i)
         c->tcp_card_oracle_fds[i] = -1;
     c->force_relay = getenv("FASTP2P_FORCE_RELAY") != NULL;
+    c->disable_low_lat = fastp2p_env_enabled("FASTP2P_LOW_LATENCY_POLL", 1) ? 0u : 1u;
+    c->disable_sdwan_mss_clamp = fastp2p_env_enabled("FASTP2P_SDWAN_MSS_CLAMP", 1) ? 0u : 1u;
+    c->disable_sdwan_datagram = fastp2p_env_enabled("FASTP2P_SDWAN_DATAGRAM", 1) ? 0u : 1u;
+    c->disable_quic_raw_stream = fastp2p_env_enabled("FASTP2P_QUIC_RAW_STREAM", 1) ? 0u : 1u;
     c->nat_override = 0;
     const char *nat_override = getenv("FASTP2P_NAT_TYPE");
     if (nat_override && *nat_override) {
@@ -32747,7 +32788,7 @@ static void tick_sdwan(fastp2p_client *c) {
     if (!state->route_heal_at) {
         state->route_heal_at = now + 2 * NS;
     } else if (now >= state->route_heal_at) {
-        state->route_heal_at = now + 5 * NS;
+        state->route_heal_at = now + 15 * NS;
         if (fp_sdwan_heal(state) > 0) {
             sdwan_refresh_firewall(c);
             emit(c, FASTP2P_EVENT_TUNNEL, 0, 0,
@@ -33239,7 +33280,7 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
     c->sdwan_more = 0;
     c->tunnel_dirty_tx = 0;
     c->overlay_dirty_tx = 0;
-    int low_lat = fastp2p_env_enabled("FASTP2P_LOW_LATENCY_POLL", 1);
+    int low_lat = !c->disable_low_lat;
     if (low_lat) {
         tick_accept(c, now);
         tick_port_mapping(c);
@@ -33361,7 +33402,14 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
                             wait_ms = 0;
                             break;
                         }
-                        uint64_t diff_ms = (exp - cur + MS - 1ull) / MS;
+                        uint64_t rem = exp - cur;
+                        if (rem <= MS && (opq_dgram_queued(q) > 0 || opq_pending(q) > 0)) {
+                            wait_ms = 0;
+                            if (!subburst_sleep_ns || rem < subburst_sleep_ns)
+                                subburst_sleep_ns = rem;
+                            break;
+                        }
+                        uint64_t diff_ms = (rem + MS - 1ull) / MS;
                         if (diff_ms < wait_ms)
                             wait_ms = (unsigned)diff_ms;
                     }
@@ -33531,7 +33579,7 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
                 SwitchToThread();
         }
 #else
-        if (!wait_ms && subburst_sleep_ns) {
+        if (!wait_ms && subburst_sleep_ns && !events) {
             struct timespec ts = {0, (long)subburst_sleep_ns};
             nanosleep(&ts, NULL);
         }

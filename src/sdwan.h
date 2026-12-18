@@ -11,6 +11,7 @@
 #define FP_SDWAN_NO_ROUTE (-2)
 #define FP_SDWAN_MAX_PEERS 32
 #define FP_SDWAN_MAX_ROUTES 128
+#define FP_SDWAN_ROUTE_CACHE 64
 #define FP_SDWAN_SHARED_METRIC_WIN 500u
 #define FP_SDWAN_SHARED_METRIC_LINUX 2048u
 #define FP_SDWAN_PEER_LAN_MAX 8
@@ -77,8 +78,10 @@ typedef struct {
     uint64_t dns_down_at;
     uint64_t dns_retry_at;
     uint64_t route_heal_at;
+    uint64_t fw4_state_mtime;
     unsigned char fw4_applied;
     unsigned char fw4_heal_tick;
+    unsigned char fw4_mtime_valid;
     unsigned char route_skipped[FP_SDWAN_MAX_ROUTES];
     unsigned char route_lan_bypass[FP_SDWAN_MAX_ROUTES];
     unsigned char route_installed[FP_SDWAN_MAX_ROUTES];
@@ -97,9 +100,9 @@ typedef struct {
     fp_sdwan_route routes[FP_SDWAN_MAX_ROUTES];
     unsigned route_count;
     int routes_sorted;
-    uint32_t route_cache_ip[4];
-    int route_cache_owner[4];
-    unsigned char route_cache_valid[4];
+    uint32_t route_cache_ip[FP_SDWAN_ROUTE_CACHE];
+    int route_cache_owner[FP_SDWAN_ROUTE_CACHE];
+    unsigned char route_cache_valid[FP_SDWAN_ROUTE_CACHE];
 } fp_sdwan;
 
 int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_len);

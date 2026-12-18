@@ -180,8 +180,13 @@ static void proxy_wake_net(fp_sdwan_win_proxy *p) {
     (void)op_sendto(p->wake_tx, &b, 1u, 0, (const struct sockaddr *)&dst, (op_socklen)sizeof(dst));
 }
 
-static void proxy_push_rx(void *user, const uint8_t *packet, size_t length) {
-    fp_sdwan_win_proxy *p = user;
+typedef struct {
+    fp_sdwan_win_proxy *p;
+    unsigned pushed;
+} proxy_rx_batch;
+
+static void proxy_push_rx_ex(fp_sdwan_win_proxy *p, const uint8_t *packet, size_t length,
+                             int signal_now, unsigned *pushed_out) {
     if (!p || !packet || length < 20u || length > FP_SDWAN_MTU)
         return;
     int pushed = 0;
@@ -196,8 +201,22 @@ static void proxy_push_rx(void *user, const uint8_t *packet, size_t length) {
         pushed = 1;
     }
     ReleaseSRWLockExclusive(&p->rx_lock);
-    if (pushed)
-        proxy_signal_main(p);
+    if (pushed) {
+        if (pushed_out)
+            ++(*pushed_out);
+        if (signal_now)
+            proxy_signal_main(p);
+    }
+}
+
+static void proxy_push_rx(void *user, const uint8_t *packet, size_t length) {
+    proxy_push_rx_ex(user, packet, length, 1, NULL);
+}
+
+static void proxy_push_rx_batched(void *user, const uint8_t *packet, size_t length) {
+    proxy_rx_batch *b = user;
+    if (b)
+        proxy_push_rx_ex(b->p, packet, length, 0, &b->pushed);
 }
 
 static void tune_tcp_socket(op_socket fd) {
@@ -591,6 +610,20 @@ static unsigned __stdcall proxy_net_worker(void *arg) {
                         }
                         r->connecting = 0u;
                         r->last_active_ms = now_ms;
+                        int c_err = 0;
+                        if (!r->cli_eof &&
+                            read_relay_dir(r->cli_fd, r->c2l_buf, &r->c2l_off, &r->c2l_len,
+                                           &r->cli_eof, &r->last_active_ms, now_ms))
+                            c_err = 1;
+                        if (!c_err && (r->c2l_len > 0u || (r->cli_eof && !r->lan_shut_wr)) &&
+                            flush_relay_dir(r->lan_fd, r->c2l_buf, &r->c2l_off, &r->c2l_len,
+                                            r->cli_eof, &r->lan_shut_wr, &r->last_active_ms,
+                                            now_ms))
+                            c_err = 1;
+                        if (c_err || (r->cli_shut_wr && r->lan_shut_wr)) {
+                            close_tcp_relay(p, r, c_err, now_ms);
+                            --active_relays;
+                        }
                         continue;
                     }
                     int err = 0;
@@ -649,6 +682,7 @@ static unsigned __stdcall proxy_net_worker(void *arg) {
                         f->used = 0u;
                         continue;
                     }
+                    proxy_rx_batch rxb = {.p = p, .pushed = 0};
                     for (int burst = 0; burst < 16; ++burst) {
                         struct sockaddr_in from = {0};
                         op_socklen flen = (op_socklen)sizeof(from);
@@ -668,8 +702,10 @@ static unsigned __stdcall proxy_net_worker(void *arg) {
                                                         f->orig_src_ip, f->orig_src_port,
                                                         udp_rx_buf, (size_t)got,
                                                         proxy_next_ip_id(p), FP_SDWAN_MTU,
-                                                        proxy_push_rx, p);
+                                                        proxy_push_rx_batched, &rxb);
                     }
+                    if (rxb.pushed)
+                        proxy_signal_main(p);
                 }
             }
         }

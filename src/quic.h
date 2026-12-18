@@ -31,6 +31,7 @@ int opq_write(opq *q, const void *data, size_t length);
 size_t opq_read(opq *q, void *data, size_t capacity);
 size_t opq_max_datagram(const opq *q);
 int opq_write_datagram(opq *q, const void *data, size_t length);
+int opq_write_datagram_ex(opq *q, const void *data, size_t length, int prio);
 size_t opq_read_datagram(opq *q, void *data, size_t capacity);
 size_t opq_pop_oversized_datagram(opq *q, void *data, size_t capacity);
 size_t opq_dgram_queued(const opq *q);

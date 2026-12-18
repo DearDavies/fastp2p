@@ -292,7 +292,7 @@ int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_l
 int fp_sdwan_owner(fp_sdwan *state, uint32_t address) {
     if (!state)
         return FP_SDWAN_NO_ROUTE;
-    unsigned cslot = ((address ^ (address >> 16)) * 2654435761u) >> 30;
+    unsigned cslot = ((address ^ (address >> 16)) * 2654435761u) >> 26;
     if (state->route_cache_valid[cslot] && state->route_cache_ip[cslot] == address)
         return state->route_cache_owner[cslot];
     unsigned longest = 0;
@@ -922,6 +922,16 @@ static int linux_fw4_host(void) {
            !access("/usr/bin/fw4", X_OK);
 }
 
+static int linux_fw4_state_mtime(uint64_t *mtime_out) {
+    struct stat st;
+    if (stat("/var/run/fw4.state", &st) == 0 || stat("/tmp/run/fw4.state", &st) == 0) {
+        if (mtime_out)
+            *mtime_out = (uint64_t)st.st_mtime;
+        return 1;
+    }
+    return 0;
+}
+
 static int linux_nft_chain_has_tag(const char *nft, const char *family, const char *table,
                                    const char *chain, const char *tag, int *exists_out) {
     if (exists_out)
@@ -1269,6 +1279,8 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     if (sdwan_has_local_routes(state))
         linux_enable_forwarding_and_nat(state);
     (void)linux_fw4_ensure(state, 0);
+    state->fw4_mtime_valid = (unsigned char)linux_fw4_state_mtime(&state->fw4_state_mtime);
+    state->fw4_heal_tick = 0;
     return NULL;
 }
 
@@ -1455,7 +1467,15 @@ static int linux_sync_routes(fp_sdwan *state, int check_addr) {
 int fp_sdwan_heal(fp_sdwan *state) {
     int changed = linux_sync_routes(state, 1);
     if (state && state->fd >= 0 && (state->fw4_applied || linux_fw4_host())) {
-        if (++state->fw4_heal_tick >= 3u) {
+        uint64_t mtime = 0;
+        if (linux_fw4_state_mtime(&mtime)) {
+            if (!state->fw4_mtime_valid || mtime != state->fw4_state_mtime) {
+                state->fw4_state_mtime = mtime;
+                state->fw4_mtime_valid = 1;
+                if (linux_fw4_ensure(state, 1))
+                    changed = 1;
+            }
+        } else if (++state->fw4_heal_tick >= 20u) {
             state->fw4_heal_tick = 0;
             if (linux_fw4_ensure(state, 1))
                 changed = 1;

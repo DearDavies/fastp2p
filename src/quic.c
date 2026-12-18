@@ -19,6 +19,9 @@
 #define OPQ_MTU_FALLBACK 1200u
 #define OPQ_DGRAM_MAX 1400u
 #define OPQ_DGRAM_RING 256u
+#define OPQ_PRIO_DGRAM_RING 64u
+#define OPQ_DGRAM_SOJOURN_MIN_NS UINT64_C(60000000)
+#define OPQ_DGRAM_SOJOURN_MAX_NS UINT64_C(150000000)
 #define OPQ_STEP_BURST 128
 #define OPQ_TX_CHUNK_MIN 16384u
 #define OPQ_SRV_REBIND_SILENCE_NS UINT64_C(1000000000)
@@ -37,6 +40,7 @@ struct qchunk {
     uint8_t data[];
 };
 struct qdgram {
+    uint64_t enqueued_ns;
     uint16_t len;
     uint8_t data[OPQ_DGRAM_MAX];
 };
@@ -67,13 +71,15 @@ struct opq {
     uint8_t big_tx_pto_streak;
     uint8_t big_dg_lost_streak;
     uint8_t server_rebound;
+    uint8_t disable_mmsg;
     size_t tx_mtu;
     int64_t stream;
     struct sockaddr_storage local, peer;
     op_socklen local_len, peer_len;
     struct qchunk *head, *tail;
-    struct qdgram *tx_dgrams, *rx_dgrams, *fb_dgrams;
+    struct qdgram *tx_dgrams, *prio_dgrams, *rx_dgrams, *fb_dgrams;
     unsigned tx_dg_head, tx_dg_count;
+    unsigned prio_dg_head, prio_dg_count;
     unsigned rx_dg_head, rx_dg_count;
     unsigned fb_dg_head, fb_dg_count;
     uint64_t next_offset;
@@ -477,6 +483,7 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
     q->tx_mtu = quic_mtu_1380_enabled() ? OPQ_MTU_DEFAULT : OPQ_MTU_FALLBACK;
     ngtcp2_settings_default(&settings);
     settings.initial_ts = now_ns();
+    settings.initial_rtt = 100 * NGTCP2_MILLISECONDS;
     if (quic_bbr_enabled())
         settings.cc_algo = NGTCP2_CC_ALGO_BBR;
     settings.no_pmtud = 1;
@@ -489,6 +496,7 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
     params.initial_max_stream_data_bidi_remote = QLIMIT;
     params.initial_max_data = QLIMIT;
     params.max_idle_timeout = 60 * NGTCP2_SECONDS;
+    params.max_ack_delay = 5 * NGTCP2_MILLISECONDS;
     params.max_udp_payload_size = 2048;
     if (q->datagram_allowed)
         params.max_datagram_frame_size = OPQ_DGRAM_MAX;
@@ -541,6 +549,7 @@ static opq *create(op_socket fd, const struct sockaddr *peer, op_socklen peer_le
     q->quic_v2 = (!server && quic_v2 && quic_v2_enabled()) ? 1 : 0;
     q->datagram_allowed = quic_datagram_enabled();
     q->migrate_allowed = quic_migrate_enabled();
+    q->disable_mmsg = quic_env_flag("FASTP2P_QUIC_MMSG", 1) ? 0u : 1u;
     q->stream = -1;
     q->peer_len = peer_len;
     memcpy(&q->peer, peer, peer_len);
@@ -909,7 +918,7 @@ static int receive_packets(opq *q) {
             return fail(q, "QUIC receive memory", 0);
     }
 #if defined(__linux__)
-    if (quic_env_flag("FASTP2P_QUIC_MMSG", 1)) {
+    if (!q->disable_mmsg) {
         enum { MMSG_BATCH = 16 };
         uint8_t (*bufs)[2048] = (uint8_t (*)[2048])q->rx_scratch;
         struct sockaddr_storage peers[MMSG_BATCH];
@@ -1006,6 +1015,17 @@ size_t opq_max_datagram(const opq *q) {
     size_t local_cap = path_mtu > 44u ? path_mtu - 44u : 0u;
     return peer_cap < local_cap ? peer_cap : local_cap;
 }
+static void pop_tx_dgram(opq *q, int prio) {
+    if (prio) {
+        if (q->prio_dg_count > 0u) {
+            q->prio_dg_head = (q->prio_dg_head + 1u) % OPQ_PRIO_DGRAM_RING;
+            --q->prio_dg_count;
+        }
+    } else if (q->tx_dg_count > 0u) {
+        q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
+        --q->tx_dg_count;
+    }
+}
 static int flush_packets(opq *q) {
     q->more_tx = 0;
     if (!q->conn)
@@ -1062,6 +1082,19 @@ static int flush_packets(opq *q) {
     int emitted = 0;
     int dg_cwnd_blocked = 0;
     int stream_idle = 0;
+    uint64_t max_dg_sojourn = UINT64_C(100000000);
+    if (q->ready && q->tx_dg_count > 1u) {
+        ngtcp2_conn_info cinfo;
+        ngtcp2_conn_get_conn_info(q->conn, &cinfo);
+        if (cinfo.smoothed_rtt > 0u) {
+            uint64_t cand = cinfo.smoothed_rtt * 2u;
+            if (cand < OPQ_DGRAM_SOJOURN_MIN_NS)
+                cand = OPQ_DGRAM_SOJOURN_MIN_NS;
+            else if (cand > OPQ_DGRAM_SOJOURN_MAX_NS)
+                cand = OPQ_DGRAM_SOJOURN_MAX_NS;
+            max_dg_sojourn = cand;
+        }
+    }
     size_t pkt_cap = q->ready && q->tx_mtu >= OPQ_MTU_FALLBACK ? q->tx_mtu : OPQ_MTU_FALLBACK;
     if (pkt_cap > sizeof(q->blocked_packet))
         pkt_cap = sizeof(q->blocked_packet);
@@ -1070,7 +1103,7 @@ static int flush_packets(opq *q) {
         while (p && p->sent == p->len)
             p = p->next;
         int can_send_stream = !stream_idle;
-        int can_send_dg = !dg_cwnd_blocked && q->tx_dg_count > 0 && q->ready;
+        int can_send_dg = !dg_cwnd_blocked && (q->prio_dg_count > 0 || q->tx_dg_count > 0) && q->ready;
         if (!can_send_stream && !can_send_dg)
             break;
         ngtcp2_path_storage path;
@@ -1079,14 +1112,29 @@ static int flush_packets(opq *q) {
         ngtcp2_ssize accepted = -1;
         ngtcp2_ssize n = 0;
         struct qdgram *sent_dg = NULL;
-        int pick_dg = can_send_dg && (!can_send_stream || !p || (i & 1) == 1);
+        int sent_prio = 0;
+        int pick_dg = can_send_dg && (q->prio_dg_count > 0 || !can_send_stream || !p || (i & 1) == 0);
         if (pick_dg) {
-            struct qdgram *dg = &q->tx_dgrams[q->tx_dg_head];
+            struct qdgram *dg;
+            if (q->prio_dg_count > 0) {
+                dg = &q->prio_dgrams[q->prio_dg_head];
+                sent_prio = 1;
+            } else {
+                while (q->tx_dg_count > 1u) {
+                    struct qdgram *cand = &q->tx_dgrams[q->tx_dg_head];
+                    if (cand->enqueued_ns && now > cand->enqueued_ns &&
+                        now - cand->enqueued_ns > max_dg_sojourn) {
+                        pop_tx_dgram(q, 0);
+                    } else {
+                        break;
+                    }
+                }
+                dg = &q->tx_dgrams[q->tx_dg_head];
+            }
             size_t max_dg = opq_max_datagram(q);
             if (!max_dg || dg->len > max_dg) {
                 push_oversized_datagram(q, dg->data, dg->len);
-                q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
-                --q->tx_dg_count;
+                pop_tx_dgram(q, sent_prio);
                 continue;
             }
             int dg_accepted = 0;
@@ -1105,10 +1153,8 @@ static int flush_packets(opq *q) {
                 break;
             }
             if (!n) {
-                if (sent_dg) {
-                    q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
-                    --q->tx_dg_count;
-                }
+                if (sent_dg)
+                    pop_tx_dgram(q, sent_prio);
                 break;
             }
         } else {
@@ -1172,8 +1218,7 @@ static int flush_packets(opq *q) {
             if (sent_dg) {
                 q->blocked_dg = *sent_dg;
                 q->blocked_has_dg = 1;
-                q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
-                --q->tx_dg_count;
+                pop_tx_dgram(q, sent_prio);
             } else {
                 q->blocked_has_dg = 0;
             }
@@ -1187,8 +1232,7 @@ static int flush_packets(opq *q) {
         if (sent_dg) {
             if (rv == 2)
                 push_oversized_datagram(q, sent_dg->data, sent_dg->len);
-            q->tx_dg_head = (q->tx_dg_head + 1u) % OPQ_DGRAM_RING;
-            --q->tx_dg_count;
+            pop_tx_dgram(q, sent_prio);
         }
         if (rv == 0) {
             if (q->ready && q->tx_mtu > OPQ_MTU_FALLBACK && !sent_dg &&
@@ -1221,12 +1265,30 @@ int opq_flush_tx(opq *q) {
         return -1;
     return flush_packets(q);
 }
-int opq_write_datagram(opq *q, const void *data, size_t len) {
+int opq_write_datagram_ex(opq *q, const void *data, size_t len, int prio) {
     if (!q || q->failed)
         return -1;
     size_t max_dg = opq_max_datagram(q);
     if (!len || !max_dg || len > max_dg || len > OPQ_DGRAM_MAX)
         return -1;
+    uint64_t ts = now_ns();
+    if (prio) {
+        if (!q->prio_dgrams) {
+            q->prio_dgrams = malloc(OPQ_PRIO_DGRAM_RING * sizeof(*q->prio_dgrams));
+            if (!q->prio_dgrams)
+                return -1;
+        }
+        if (q->prio_dg_count == OPQ_PRIO_DGRAM_RING) {
+            q->prio_dg_head = (q->prio_dg_head + 1u) % OPQ_PRIO_DGRAM_RING;
+            --q->prio_dg_count;
+        }
+        unsigned slot = (q->prio_dg_head + q->prio_dg_count) % OPQ_PRIO_DGRAM_RING;
+        q->prio_dgrams[slot].enqueued_ns = ts;
+        q->prio_dgrams[slot].len = (uint16_t)len;
+        memcpy(q->prio_dgrams[slot].data, data, len);
+        ++q->prio_dg_count;
+        return 0;
+    }
     if (!q->tx_dgrams) {
         q->tx_dgrams = malloc(OPQ_DGRAM_RING * sizeof(*q->tx_dgrams));
         if (!q->tx_dgrams)
@@ -1237,10 +1299,14 @@ int opq_write_datagram(opq *q, const void *data, size_t len) {
         --q->tx_dg_count;
     }
     unsigned slot = (q->tx_dg_head + q->tx_dg_count) % OPQ_DGRAM_RING;
+    q->tx_dgrams[slot].enqueued_ns = ts;
     q->tx_dgrams[slot].len = (uint16_t)len;
     memcpy(q->tx_dgrams[slot].data, data, len);
     ++q->tx_dg_count;
     return 0;
+}
+int opq_write_datagram(opq *q, const void *data, size_t len) {
+    return opq_write_datagram_ex(q, data, len, 0);
 }
 size_t opq_read_datagram(opq *q, void *data, size_t cap) {
     if (!q || (!data && cap))
@@ -1273,7 +1339,7 @@ size_t opq_pop_oversized_datagram(opq *q, void *data, size_t cap) {
     return 0;
 }
 size_t opq_dgram_queued(const opq *q) {
-    return q ? q->tx_dg_count : 0;
+    return q ? (q->prio_dg_count + q->tx_dg_count) : 0;
 }
 int opq_write_blocked(const opq *q) {
     return q && q->blocked_len > 0;
@@ -1397,6 +1463,7 @@ void opq_free(opq *q) {
         free(p);
     }
     free(q->tx_dgrams);
+    free(q->prio_dgrams);
     free(q->rx_dgrams);
     free(q->fb_dgrams);
     free(q->rx);
