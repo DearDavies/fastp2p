@@ -121,6 +121,7 @@ int fp_tcp_echo_response(const uint8_t *data, size_t length, op_addr *mapped);
 int fp_tcp_echo_response_ext(const uint8_t *data, size_t length, op_addr *mapped,
                              unsigned *obs_ttl_out);
 fp_tcp_resolver *fp_resolver_start(fp_tcp_resolve_fn resolve);
+void fp_resolver_set_wake(fp_tcp_resolver *resolver, void (*wake)(void *), void *user);
 void fp_resolver_stop(fp_tcp_resolver *resolver, int wait);
 int fp_resolver_submit(fp_tcp_resolver *resolver, const char *host, uint16_t port, uint32_t tag);
 unsigned fp_resolver_drain(fp_tcp_resolver *resolver, fp_tcp_resolve_answer *out, unsigned max);

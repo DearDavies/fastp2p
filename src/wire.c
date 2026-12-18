@@ -128,6 +128,24 @@ int op_frame_add(op_buffer *b, uint16_t main, uint16_t sub, const void *data, si
     free(alias);
     return 0;
 }
+int op_frame_peek(const op_buffer *b, uint16_t *main, uint16_t *sub, const uint8_t **body,
+                  size_t *len, size_t *consumed) {
+    size_t n = op_buffer_size(b);
+    if (n < 8)
+        return 0;
+    const uint8_t *p = b->data + b->offset;
+    size_t length = op_u32(p);
+    if (length > OP_FRAME_LIMIT || op_u16(p + 4) > 8)
+        return -1;
+    if (n < length + 8)
+        return 0;
+    *main = op_u16(p + 4);
+    *sub = op_u16(p + 6);
+    *len = length;
+    *body = p + 8;
+    *consumed = length + 8;
+    return 1;
+}
 int op_frame_take(op_buffer *b, uint16_t *main, uint16_t *sub, uint8_t **body, size_t *len) {
     size_t n = op_buffer_size(b);
     if (n < 8)

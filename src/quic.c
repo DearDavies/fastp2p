@@ -20,6 +20,7 @@
 #define OPQ_DGRAM_MAX 1400u
 #define OPQ_DGRAM_RING 256u
 #define OPQ_STEP_BURST 128
+#define OPQ_TX_CHUNK_MIN 16384u
 #define OPQ_SRV_REBIND_SILENCE_NS UINT64_C(1000000000)
 #if defined(_MSC_VER)
 #define OPQ_TLS __declspec(thread)
@@ -32,7 +33,7 @@ static OPQ_TLS uint8_t opq_rx_nonce_len;
 struct qchunk {
     struct qchunk *next;
     uint64_t offset;
-    size_t len, sent;
+    size_t len, sent, cap;
     uint8_t data[];
 };
 struct qdgram {
@@ -78,6 +79,7 @@ struct opq {
     uint64_t next_offset;
     size_t pending, rxlen, rxcap, rxoff;
     uint8_t *rx;
+    uint8_t *rx_scratch;
     uint8_t blocked_packet[1500];
     size_t blocked_len;
     int blocked_has_dg;
@@ -900,10 +902,16 @@ int opq_receive(opq *q, const uint8_t *packet, size_t length) {
              : -1;
 }
 static int receive_packets(opq *q) {
+    enum { RX_SCRATCH_BYTES = 65536 };
+    if (!q->rx_scratch) {
+        q->rx_scratch = malloc(RX_SCRATCH_BYTES);
+        if (!q->rx_scratch)
+            return fail(q, "QUIC receive memory", 0);
+    }
 #if defined(__linux__)
     if (quic_env_flag("FASTP2P_QUIC_MMSG", 1)) {
         enum { MMSG_BATCH = 16 };
-        uint8_t bufs[MMSG_BATCH][2048];
+        uint8_t (*bufs)[2048] = (uint8_t (*)[2048])q->rx_scratch;
         struct sockaddr_storage peers[MMSG_BATCH];
         struct iovec iovs[MMSG_BATCH];
         struct mmsghdr msgs[MMSG_BATCH];
@@ -955,12 +963,12 @@ static int receive_packets(opq *q) {
         return 0;
     }
 #endif
-    uint8_t packet[65536];
+    uint8_t *packet = q->rx_scratch;
     int err_budget = 16;
     for (int i = 0; i < OPQ_STEP_BURST; ++i) {
         struct sockaddr_storage peer;
         op_socklen plen = sizeof(peer);
-        op_ssize n = op_recvfrom(q->fd, packet, sizeof(packet), MSG_DONTWAIT,
+        op_ssize n = op_recvfrom(q->fd, packet, RX_SCRATCH_BYTES, MSG_DONTWAIT,
                                  (struct sockaddr *)&peer, &plen);
         if (n < 0) {
             if (errno == EINTR || is_transient_icmp_err(errno)) {
@@ -1283,13 +1291,22 @@ int opq_write(opq *q, const void *data, size_t len) {
         return -1;
     if (!len)
         return 0;
-    struct qchunk *p = malloc(sizeof(*p) + len);
+    if (q->tail && q->tail->cap - q->tail->len >= len) {
+        memcpy(q->tail->data + q->tail->len, data, len);
+        q->tail->len += len;
+        q->pending += len;
+        q->next_offset += len;
+        return 0;
+    }
+    size_t cap = len > OPQ_TX_CHUNK_MIN ? len : OPQ_TX_CHUNK_MIN;
+    struct qchunk *p = malloc(sizeof(*p) + cap);
     if (!p)
         return -1;
     p->next = NULL;
     p->offset = q->next_offset;
     p->len = len;
     p->sent = 0;
+    p->cap = cap;
     memcpy(p->data, data, len);
     if (q->tail)
         q->tail->next = p;
@@ -1383,5 +1400,6 @@ void opq_free(opq *q) {
     free(q->rx_dgrams);
     free(q->fb_dgrams);
     free(q->rx);
+    free(q->rx_scratch);
     free(q);
 }

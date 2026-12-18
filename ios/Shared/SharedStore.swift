@@ -29,7 +29,19 @@ final class SharedStore {
 
     private let fm = FileManager.default
     private let lock = NSLock()
+    private let ioLock = NSLock()
+    private let flushQueue = DispatchQueue(label: "top.fastp2p.ios.store-flush", qos: .utility)
     private let maxLogBytes: UInt64 = 512 * 1024
+    private let maxPendingLogLines = 512
+    private let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+    private var pendingLogLines: [String] = []
+    private var pendingStatus: TunnelLiveStatus?
+    private var flushScheduled = false
 
     private init() {}
 
@@ -211,17 +223,66 @@ final class SharedStore {
         return false
     }
 
-    func saveStatus(_ status: TunnelLiveStatus) {
-        lock.lock()
-        defer { lock.unlock() }
-        if let data = try? JSONEncoder().encode(status) {
-            try? data.write(to: statusURL, options: [.atomic])
+    private func scheduleFlushLocked() {
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        flushQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.performFlush()
         }
     }
 
-    func loadStatus() -> TunnelLiveStatus {
+    private func performFlush() {
         lock.lock()
-        defer { lock.unlock() }
+        let lines = pendingLogLines
+        pendingLogLines.removeAll(keepingCapacity: true)
+        let statusToWrite = pendingStatus
+        pendingStatus = nil
+        flushScheduled = false
+        lock.unlock()
+
+        guard !lines.isEmpty || statusToWrite != nil else { return }
+        ioLock.lock()
+        defer { ioLock.unlock() }
+
+        if let statusToWrite, let data = try? JSONEncoder().encode(statusToWrite) {
+            try? data.write(to: statusURL, options: [.atomic])
+        }
+        if !lines.isEmpty {
+            let chunk = Data(lines.joined().utf8)
+            if let attrs = try? fm.attributesOfItem(atPath: logURL.path),
+               let sz = attrs[.size] as? UInt64,
+               sz >= maxLogBytes {
+                if let existing = try? Data(contentsOf: logURL), existing.count > 131072 {
+                    let tail = existing.suffix(131072)
+                    try? tail.write(to: logURL, options: [.atomic])
+                }
+            }
+            if fm.fileExists(atPath: logURL.path),
+               let handle = try? FileHandle(forWritingTo: logURL) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: chunk)
+            } else {
+                try? chunk.write(to: logURL, options: [.atomic])
+            }
+        }
+    }
+
+    func flushSync() {
+        performFlush()
+    }
+
+    func saveStatus(_ status: TunnelLiveStatus) {
+        lock.lock()
+        pendingStatus = status
+        scheduleFlushLocked()
+        lock.unlock()
+    }
+
+    func loadStatus() -> TunnelLiveStatus {
+        performFlush()
+        ioLock.lock()
+        defer { ioLock.unlock() }
         guard let data = try? Data(contentsOf: statusURL),
               let decoded = try? JSONDecoder().decode(TunnelLiveStatus.self, from: data) else {
             return .idle
@@ -231,31 +292,19 @@ final class SharedStore {
 
     func appendLog(_ message: String) {
         lock.lock()
-        defer { lock.unlock() }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        let line = "\(formatter.string(from: Date())) \(message)\n"
-        if let attrs = try? fm.attributesOfItem(atPath: logURL.path),
-           let sz = attrs[.size] as? UInt64,
-           sz >= maxLogBytes {
-            if let existing = try? Data(contentsOf: logURL), existing.count > 131072 {
-                let tail = existing.suffix(131072)
-                try? tail.write(to: logURL, options: [.atomic])
-            }
+        let line = "\(timeFormatter.string(from: Date())) \(message)\n"
+        if pendingLogLines.count >= maxPendingLogLines {
+            pendingLogLines.removeFirst(pendingLogLines.count - maxPendingLogLines + 1)
         }
-        if fm.fileExists(atPath: logURL.path),
-           let handle = try? FileHandle(forWritingTo: logURL) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: Data(line.utf8))
-        } else {
-            try? Data(line.utf8).write(to: logURL, options: [.atomic])
-        }
+        pendingLogLines.append(line)
+        scheduleFlushLocked()
+        lock.unlock()
     }
 
     func readLogs(maxLines: Int = 200) -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
+        performFlush()
+        ioLock.lock()
+        defer { ioLock.unlock() }
         guard let data = try? Data(contentsOf: logURL),
               let text = String(data: data, encoding: .utf8) else {
             return []
@@ -266,14 +315,18 @@ final class SharedStore {
 
     func clearLogs() {
         lock.lock()
-        defer { lock.unlock() }
+        pendingLogLines.removeAll(keepingCapacity: false)
+        lock.unlock()
+        ioLock.lock()
+        defer { ioLock.unlock() }
         try? fm.removeItem(at: logURL)
     }
 
     func exportLogSnapshot() throws -> URL {
-        lock.lock()
+        performFlush()
+        ioLock.lock()
         let rawData = try? Data(contentsOf: logURL)
-        lock.unlock()
+        ioLock.unlock()
 
         let exportURL = fm.temporaryDirectory.appendingPathComponent("fastp2p.log")
         let payload: Data

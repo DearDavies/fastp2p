@@ -31,6 +31,8 @@ struct fp_tcp_resolver {
     int started, stopping, orphan;
     uint32_t generation;
     fp_tcp_resolve_fn resolve;
+    void (*wake_fn)(void *);
+    void *wake_user;
     fp_tcp_resolve_job jobs[FP_TCP_RESOLVE_QUEUE];
     unsigned job_head, job_count, inflight;
     fp_tcp_resolve_answer answers[FP_TCP_RESOLVE_QUEUE];
@@ -130,6 +132,8 @@ static void *resolver_worker(void *arg) {
         if (!r->stopping && job_gen == r->generation && r->answer_count < FP_TCP_RESOLVE_QUEUE) {
             r->answers[(r->answer_head + r->answer_count) % FP_TCP_RESOLVE_QUEUE] = answer;
             ++r->answer_count;
+            if (r->wake_fn)
+                r->wake_fn(r->wake_user);
         }
         resolver_unlock(r);
     }
@@ -182,6 +186,14 @@ fp_tcp_resolver *fp_resolver_start(fp_tcp_resolve_fn resolve) {
     r->started = 1;
     return r;
 }
+void fp_resolver_set_wake(fp_tcp_resolver *r, void (*wake)(void *), void *user) {
+    if (!r)
+        return;
+    resolver_lock(r);
+    r->wake_fn = wake;
+    r->wake_user = user;
+    resolver_unlock(r);
+}
 void fp_resolver_stop(fp_tcp_resolver *r, int wait) {
     if (!r)
         return;
@@ -192,6 +204,8 @@ void fp_resolver_stop(fp_tcp_resolver *r, int wait) {
     pthread_t thread = r->thread;
 #endif
     r->stopping = 1;
+    r->wake_fn = NULL;
+    r->wake_user = NULL;
     if (!wait)
         r->orphan = 1;
     resolver_wake_all(r);

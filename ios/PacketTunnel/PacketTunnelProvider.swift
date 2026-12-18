@@ -50,6 +50,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var readLoopStarted = false
 
     private var activePeerFd: Int32 = -1
+    private var activeBridge: OpaquePointer?
     private var readSource: DispatchSourceRead?
 
     private var currentStatus = TunnelLiveStatus.idle
@@ -101,6 +102,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         stateLock.unlock()
         store.saveStatus(currentStatus)
         store.appendLog("NEPacketTunnelProvider starting (v\(SharedStore.coreVersion()))")
+        store.flushSync()
 
         let initialSettings = buildInitialNetworkSettings(enrollment: enrollment)
         setTunnelNetworkSettings(initialSettings) { [weak self] error in
@@ -149,6 +151,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             status.dnsMounted = false
             status.connectedAt = nil
         }
+        SharedStore.shared.flushSync()
         completionHandler()
     }
 
@@ -211,6 +214,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let summary = "\(path.status):\(kind)"
             if !self.lastPathSummary.isEmpty && self.lastPathSummary != summary {
                 SharedStore.shared.appendLog("network path changed: \(self.lastPathSummary) -> \(summary)")
+                self.stateLock.lock()
+                if let bridge = self.activeBridge {
+                    fp_ios_bridge_notify_network_change(bridge)
+                }
+                self.stateLock.unlock()
             }
             self.lastPathSummary = summary
         }
@@ -442,6 +450,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 continue
             }
 
+            stateLock.lock()
+            activeBridge = bridge
+            stateLock.unlock()
+
             updateStatus { s in
                 s.running = true
                 s.state = 1
@@ -534,6 +546,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                 }
             }
+
+            stateLock.lock()
+            activeBridge = nil
+            stateLock.unlock()
 
             fp_ios_bridge_destroy(bridge)
             teardownActiveSocketPair()

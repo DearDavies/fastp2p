@@ -36,6 +36,7 @@ int fp_ios_bridge_attach_tun(fp_ios_bridge *bridge, int fd);
 int fp_ios_bridge_replace_tun(fp_ios_bridge *bridge, int fd);
 int fp_ios_bridge_sdwan_dns_ready(const fp_ios_bridge *bridge);
 int fp_ios_bridge_prepare_rules(fp_ios_bridge *bridge, const char *candidate_json);
+void fp_ios_bridge_notify_network_change(fp_ios_bridge *bridge);
 int fp_ios_bridge_start(fp_ios_bridge *bridge);
 int fp_ios_bridge_step(fp_ios_bridge *bridge, unsigned max_wait_ms);
 int fp_ios_bridge_stop(fp_ios_bridge *bridge);

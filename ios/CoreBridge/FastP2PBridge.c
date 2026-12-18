@@ -135,6 +135,12 @@ int fp_ios_bridge_prepare_rules(fp_ios_bridge *bridge, const char *candidate_jso
     return fp_client_rules_prepare(bridge->client, candidate_json, &bridge->pending_rules);
 }
 
+void fp_ios_bridge_notify_network_change(fp_ios_bridge *bridge) {
+    if (!bridge || !bridge->client)
+        return;
+    fp_client_notify_network_change(bridge->client);
+}
+
 int fp_ios_bridge_start(fp_ios_bridge *bridge) {
     if (!bridge || !bridge->client)
         return FASTP2P_EINVAL;

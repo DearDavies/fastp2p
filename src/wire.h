@@ -21,6 +21,8 @@ void op_buffer_consume(op_buffer *b, size_t len);
 void op_buffer_clear(op_buffer *b);
 size_t op_buffer_size(const op_buffer *b);
 int op_frame_add(op_buffer *b, uint16_t main, uint16_t sub, const void *data, size_t len);
+int op_frame_peek(const op_buffer *b, uint16_t *main, uint16_t *sub, const uint8_t **body,
+                  size_t *len, size_t *consumed);
 int op_frame_take(op_buffer *b, uint16_t *main, uint16_t *sub, uint8_t **body, size_t *len);
 json_object *op_json(const void *data, size_t len);
 json_object *op_get(json_object *obj, const char *name);
