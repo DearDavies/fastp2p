@@ -467,7 +467,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if shouldReloadNow() {
                     break
                 }
-                let stepRC = fp_ios_bridge_step(bridge, 10)
+                let stepRC = fp_ios_bridge_step(bridge, 250)
                 if stepRC == Int32(FP_IOS_STEP_RESTART) {
                     break
                 }

@@ -323,9 +323,29 @@ typedef struct {
     uint8_t digest[32];
     EVP_PKEY *key;
     X509 *cert;
+    SSL_CTX *client_ctx;
+    SSL_CTX *server_ctx;
 } fp_identity;
 static fp_identity identity;
 static op_once identity_once = OP_ONCE_INIT;
+static int accept_any_certificate(int preverify_ok, X509_STORE_CTX *ctx);
+static int select_alpn(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                       const unsigned char *in, unsigned int inlen, void *arg);
+static SSL_CTX *make_shared_ssl_ctx(int server, X509 *cert, EVP_PKEY *key) {
+    SSL_CTX *ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
+    if (!ctx || !SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION)) {
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, accept_any_certificate);
+    if (SSL_CTX_use_certificate(ctx, cert) != 1 || SSL_CTX_use_PrivateKey(ctx, key) != 1) {
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    if (server)
+        SSL_CTX_set_alpn_select_cb(ctx, select_alpn, NULL);
+    return ctx;
+}
 static void identity_init(void) {
     EVP_PKEY_CTX *generator = NULL;
     BIGNUM *serial = NULL;
@@ -342,7 +362,7 @@ static void identity_init(void) {
     serial = BN_bin2bn(bytes, sizeof(bytes), NULL);
     if (!serial || !BN_to_ASN1_INTEGER(serial, X509_get_serialNumber(identity.cert)) ||
         !X509_gmtime_adj(X509_getm_notBefore(identity.cert), -60) ||
-        !X509_gmtime_adj(X509_getm_notAfter(identity.cert), 7 * 86400) ||
+        !X509_gmtime_adj(X509_getm_notAfter(identity.cert), 10L * 365L * 86400L) ||
         !X509_set_pubkey(identity.cert, identity.key))
         goto done;
     X509_NAME *name = X509_get_subject_name(identity.cert);
@@ -352,13 +372,21 @@ static void identity_init(void) {
         !X509_sign(identity.cert, identity.key, EVP_sha256()) ||
         !X509_digest(identity.cert, EVP_sha256(), identity.digest, &length) || length != 32)
         goto done;
+    identity.client_ctx = make_shared_ssl_ctx(0, identity.cert, identity.key);
+    identity.server_ctx = make_shared_ssl_ctx(1, identity.cert, identity.key);
+    if (!identity.client_ctx || !identity.server_ctx)
+        goto done;
     identity.ready = 1;
 done:
     BN_free(serial);
     EVP_PKEY_CTX_free(generator);
     if (!identity.ready) {
+        SSL_CTX_free(identity.client_ctx);
+        SSL_CTX_free(identity.server_ctx);
         X509_free(identity.cert);
         EVP_PKEY_free(identity.key);
+        identity.client_ctx = NULL;
+        identity.server_ctx = NULL;
         identity.cert = NULL;
         identity.key = NULL;
         identity.failed = 1;
@@ -522,15 +550,9 @@ static opq *create(op_socket fd, const struct sockaddr *peer, op_socklen peer_le
     fp_identity *id = get_identity();
     if (!id)
         goto error;
-    q->tls_context = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
-    if (!q->tls_context || !SSL_CTX_set_min_proto_version(q->tls_context, TLS1_3_VERSION))
+    q->tls_context = server ? id->server_ctx : id->client_ctx;
+    if (!q->tls_context)
         goto error;
-    SSL_CTX_set_verify(q->tls_context, SSL_VERIFY_PEER, accept_any_certificate);
-    if (SSL_CTX_use_certificate(q->tls_context, id->cert) != 1 ||
-        SSL_CTX_use_PrivateKey(q->tls_context, id->key) != 1)
-        goto error;
-    if (server)
-        SSL_CTX_set_alpn_select_cb(q->tls_context, select_alpn, NULL);
     q->tls = SSL_new(q->tls_context);
     if (!q->tls || ngtcp2_crypto_ossl_ctx_new(&q->native_tls, q->tls))
         goto error;
@@ -1351,8 +1373,7 @@ void opq_free(opq *q) {
     }
     if (q->native_tls)
         ngtcp2_crypto_ossl_ctx_del(q->native_tls);
-    if (q->tls_context)
-        SSL_CTX_free(q->tls_context);
+    q->tls_context = NULL;
     while (q->head) {
         struct qchunk *p = q->head;
         q->head = p->next;

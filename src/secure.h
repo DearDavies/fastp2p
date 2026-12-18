@@ -7,6 +7,8 @@
 #define FP_TAG 16
 #define FP_AAD 10
 
+struct evp_cipher_ctx_st;
+
 typedef struct {
     uint8_t tx[32];
     uint8_t rx[32];
@@ -15,6 +17,8 @@ typedef struct {
     uint64_t rx_seen;
     int rx_started;
     int broken;
+    struct evp_cipher_ctx_st *tx_ctx;
+    struct evp_cipher_ctx_st *rx_ctx;
 } fp_crypto;
 
 int fp_crypto_init(fp_crypto *c, const uint8_t secret[FP_SESSION_SECRET], uint64_t session,

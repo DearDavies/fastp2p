@@ -311,7 +311,7 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_step(JNIEnv *env, j
     binding *b = (binding *)(intptr_t)handle;
     if (!b)
         return FASTP2P_EINVAL;
-    int rv = fastp2p_client_step(b->client, 10);
+    int rv = fastp2p_client_step(b->client, 250);
     if (b->callback_failed)
         return FASTP2P_EIO;
     return !rv && b->restart_requested ? STEP_RESTART_REQUESTED : rv;

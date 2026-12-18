@@ -11,7 +11,6 @@
 #define PUNCH_SAMPLE_TIMEOUT UINT64_C(450000000)
 #define ALLOC_SAMPLE_TIMEOUT UINT64_C(650000000)
 #define TCP_RESOLVE_INTERVAL (200 * SECOND / 1000)
-#define RESOLVE_POLL_MS 10
 
 typedef struct {
     char host[254];
@@ -23,9 +22,11 @@ struct fp_tcp_resolver {
 #ifdef _WIN32
     HANDLE thread;
     SRWLOCK lock;
+    CONDITION_VARIABLE cv;
 #else
     pthread_t thread;
     pthread_mutex_t lock;
+    pthread_cond_t cv;
 #endif
     int started, stopping, orphan;
     uint32_t generation;
@@ -48,6 +49,20 @@ static void resolver_unlock(fp_tcp_resolver *r) {
     ReleaseSRWLockExclusive(&r->lock);
 #else
     pthread_mutex_unlock(&r->lock);
+#endif
+}
+static void resolver_wake(fp_tcp_resolver *r) {
+#ifdef _WIN32
+    WakeConditionVariable(&r->cv);
+#else
+    pthread_cond_signal(&r->cv);
+#endif
+}
+static void resolver_wake_all(fp_tcp_resolver *r) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&r->cv);
+#else
+    pthread_cond_broadcast(&r->cv);
 #endif
 }
 static int resolver_trylock(fp_tcp_resolver *r) {
@@ -82,11 +97,16 @@ static void *resolver_worker(void *arg) {
         char host[254];
         uint16_t port = 0;
         uint32_t tag = 0, job_gen = 0;
-        int have = 0, stop = 0;
+        int have = 0;
         resolver_lock(r);
-        if (r->stopping) {
-            stop = 1;
-        } else if (r->job_count) {
+        while (!r->stopping && !r->job_count) {
+#ifdef _WIN32
+            SleepConditionVariableSRW(&r->cv, &r->lock, INFINITE, 0);
+#else
+            pthread_cond_wait(&r->cv, &r->lock);
+#endif
+        }
+        if (!r->stopping && r->job_count) {
             memcpy(host, r->jobs[r->job_head].host, sizeof(host));
             port = r->jobs[r->job_head].port;
             tag = r->jobs[r->job_head].tag;
@@ -97,11 +117,8 @@ static void *resolver_worker(void *arg) {
             have = 1;
         }
         resolver_unlock(r);
-        if (!have) {
-            if (stop) break;
-            op_sleep_ms(RESOLVE_POLL_MS);
-            continue;
-        }
+        if (!have)
+            break;
         fp_tcp_resolve_answer answer;
         memset(&answer, 0, sizeof(answer));
         answer.port = port;
@@ -121,6 +138,7 @@ static void *resolver_worker(void *arg) {
     resolver_unlock(r);
     if (orphan) {
 #ifndef _WIN32
+        pthread_cond_destroy(&r->cv);
         pthread_mutex_destroy(&r->lock);
 #endif
         free(r);
@@ -138,6 +156,7 @@ fp_tcp_resolver *fp_resolver_start(fp_tcp_resolve_fn resolve) {
     r->resolve = resolve ? resolve : platform_resolve;
 #ifdef _WIN32
     InitializeSRWLock(&r->lock);
+    InitializeConditionVariable(&r->cv);
     r->thread = (HANDLE)_beginthreadex(NULL, 0, resolver_worker, r, 0, NULL);
     if (!r->thread) {
         free(r);
@@ -148,7 +167,13 @@ fp_tcp_resolver *fp_resolver_start(fp_tcp_resolve_fn resolve) {
         free(r);
         return NULL;
     }
+    if (pthread_cond_init(&r->cv, NULL)) {
+        pthread_mutex_destroy(&r->lock);
+        free(r);
+        return NULL;
+    }
     if (pthread_create(&r->thread, NULL, resolver_worker, r)) {
+        pthread_cond_destroy(&r->cv);
         pthread_mutex_destroy(&r->lock);
         free(r);
         return NULL;
@@ -169,6 +194,7 @@ void fp_resolver_stop(fp_tcp_resolver *r, int wait) {
     r->stopping = 1;
     if (!wait)
         r->orphan = 1;
+    resolver_wake_all(r);
     resolver_unlock(r);
     if (!wait) {
 #ifdef _WIN32
@@ -183,6 +209,7 @@ void fp_resolver_stop(fp_tcp_resolver *r, int wait) {
     CloseHandle(thread);
 #else
     pthread_join(thread, NULL);
+    pthread_cond_destroy(&r->cv);
     pthread_mutex_destroy(&r->lock);
 #endif
     free(r);
@@ -199,6 +226,7 @@ int fp_resolver_submit(fp_tcp_resolver *r, const char *host, uint16_t port, uint
         r->jobs[slot].tag = tag;
         r->jobs[slot].gen = r->generation;
         ++r->job_count;
+        resolver_wake(r);
     }
     resolver_unlock(r);
     return room;
@@ -247,6 +275,8 @@ static int resolver_submit(fp_tcp_nat *s, const fp_stun_server *servers, unsigne
         r->jobs[slot].gen = r->generation;
         ++r->job_count;
     }
+    if (room && count)
+        resolver_wake(r);
     resolver_unlock(r);
     return room;
 }

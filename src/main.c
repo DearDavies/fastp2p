@@ -375,7 +375,7 @@ static int client_main(int argc, char **argv) {
     time_t deadline = run_seconds ? time(NULL) + (time_t)run_seconds : 0;
     while (!interrupted && !fastp2p_runtime_stopping() && (!deadline || time(NULL) < deadline) &&
            fastp2p_client_state(client) != FASTP2P_STOPPED) {
-        rv = fastp2p_client_step(client, 10);
+        rv = fastp2p_client_step(client, 250);
         if (!persisted_node[0] && fastp2p_client_state(client) == FASTP2P_ONLINE) {
             const char *assigned = fastp2p_client_node(client);
             if (assigned && *assigned && !fp_config_sync_persist_node(assigned)) {

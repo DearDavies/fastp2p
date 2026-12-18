@@ -12,6 +12,8 @@
 #include <string.h>
 #ifdef _WIN32
 #include <process.h>
+#else
+#include <time.h>
 #endif
 
 #define LEASE_SECONDS 300u
@@ -38,9 +40,11 @@ struct fp_port_mapping {
 #ifdef _WIN32
     HANDLE thread;
     SRWLOCK lock;
+    CONDITION_VARIABLE cv;
 #else
     pthread_t thread;
     pthread_mutex_t lock;
+    pthread_cond_t cv;
 #endif
     atomic_int stopping;
     atomic_int first_udp_pass_done;
@@ -527,6 +531,30 @@ static void update_lease(mapper *m, int index, uint32_t now) {
     unlock_mapping(m->owner);
 }
 
+static void mapping_wait_seconds(fp_port_mapping *owner, uint32_t wait_sec) {
+    if (wait_sec < 1u)
+        wait_sec = 1u;
+    if (wait_sec > 60u)
+        wait_sec = 60u;
+    lock_mapping(owner);
+    if (!atomic_load(&owner->stopping)) {
+#ifdef _WIN32
+        SleepConditionVariableSRW(&owner->cv, &owner->lock, wait_sec * 1000u, 0);
+#else
+        struct timespec ts;
+        if (!clock_gettime(CLOCK_REALTIME, &ts)) {
+            ts.tv_sec += (time_t)wait_sec;
+            pthread_cond_timedwait(&owner->cv, &owner->lock, &ts);
+        } else {
+            unlock_mapping(owner);
+            op_sleep_ms(1000u);
+            return;
+        }
+#endif
+    }
+    unlock_mapping(owner);
+}
+
 static void run_mapping(fp_port_mapping *owner) {
     mapper m = {.owner = owner};
     int rc = initnatpmp(&m.pmp, 0, 0);
@@ -569,8 +597,20 @@ static void run_mapping(fp_port_mapping *owner) {
             if (idx == MAP_UDP)
                 atomic_store(&owner->first_udp_pass_done, 1);
         }
-        if (!atomic_load(&owner->stopping))
-            op_sleep_ms(100);
+        if (!atomic_load(&owner->stopping)) {
+            uint32_t wait_now = seconds_now();
+            uint32_t next_due = 0;
+            if (m.http && !m.urls.controlURL && !m.ports[MAP_TCP].external &&
+                !m.ports[MAP_UDP].external && next_discovery > wait_now)
+                next_due = next_discovery;
+            for (int idx = 0; idx < MAP_COUNT; ++idx) {
+                if (m.ports[idx].internal && m.ports[idx].renew > wait_now &&
+                    (!next_due || m.ports[idx].renew < next_due))
+                    next_due = m.ports[idx].renew;
+            }
+            uint32_t wait_sec = (next_due > wait_now) ? (next_due - wait_now) : LEASE_RETRY_SECONDS;
+            mapping_wait_seconds(owner, wait_sec);
+        }
     }
     m.cleanup_deadline = owner->stop_deadline;
     for (int i = 0; i < MAP_COUNT; ++i) {
@@ -609,13 +649,17 @@ fp_port_mapping *fp_port_mapping_start(uint16_t tcp_port, uint16_t udp_port) {
     m->internal[MAP_UDP] = udp_port;
 #ifdef _WIN32
     InitializeSRWLock(&m->lock);
+    InitializeConditionVariable(&m->cv);
     m->thread = (HANDLE)_beginthreadex(NULL, 0, mapping_thread, m, 0, NULL);
     if (m->thread)
         return m;
 #else
     if (!pthread_mutex_init(&m->lock, NULL)) {
-        if (!pthread_create(&m->thread, NULL, mapping_thread, m))
-            return m;
+        if (!pthread_cond_init(&m->cv, NULL)) {
+            if (!pthread_create(&m->thread, NULL, mapping_thread, m))
+                return m;
+            pthread_cond_destroy(&m->cv);
+        }
         pthread_mutex_destroy(&m->lock);
     }
 #endif
@@ -645,13 +689,21 @@ fp_mapped_ports fp_port_mapping_read(fp_port_mapping *m) {
 void fp_port_mapping_stop(fp_port_mapping *m) {
     if (!m)
         return;
+    lock_mapping(m);
     m->stop_deadline = op_monotonic_ns() + STOP_TIMEOUT_MS * NS_PER_MS;
     atomic_store(&m->stopping, 1);
+#ifdef _WIN32
+    WakeAllConditionVariable(&m->cv);
+#else
+    pthread_cond_broadcast(&m->cv);
+#endif
+    unlock_mapping(m);
 #ifdef _WIN32
     WaitForSingleObject(m->thread, INFINITE);
     CloseHandle(m->thread);
 #else
     pthread_join(m->thread, NULL);
+    pthread_cond_destroy(&m->cv);
     pthread_mutex_destroy(&m->lock);
 #endif
     free(m);
