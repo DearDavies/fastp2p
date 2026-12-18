@@ -1129,7 +1129,10 @@ int fp_sdwan_sync_routes(fp_sdwan *state) {
                 }
             }
             if (local_conflict) {
-                state->route_skipped[i] = 1;
+                if (!state->route_skipped[i]) {
+                    state->route_skipped[i] = 1;
+                    memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
+                }
                 continue;
             }
             DWORD rc = CreateIpForwardEntry2(&row);

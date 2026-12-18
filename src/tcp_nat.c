@@ -67,13 +67,6 @@ static void resolver_wake_all(fp_tcp_resolver *r) {
     pthread_cond_broadcast(&r->cv);
 #endif
 }
-static int resolver_trylock(fp_tcp_resolver *r) {
-#ifdef _WIN32
-    return TryAcquireSRWLockExclusive(&r->lock) ? 1 : 0;
-#else
-    return pthread_mutex_trylock(&r->lock) ? 0 : 1;
-#endif
-}
 static int platform_resolve(const char *host, uint16_t port, op_addr *out) {
     struct addrinfo hints = {0}, *addresses = NULL;
     hints.ai_family = AF_INET;
@@ -248,8 +241,7 @@ int fp_resolver_submit(fp_tcp_resolver *r, const char *host, uint16_t port, uint
 unsigned fp_resolver_drain(fp_tcp_resolver *r, fp_tcp_resolve_answer *out, unsigned max) {
     if (!r || !out || !max)
         return 0;
-    if (!resolver_trylock(r))
-        return 0;
+    resolver_lock(r);
     unsigned n = 0;
     while (n < max && r->answer_count) {
         out[n] = r->answers[r->answer_head];
@@ -267,12 +259,29 @@ static int resolver_start(fp_tcp_nat *s) {
     if (s->resolver)
         return 1;
     s->resolver = fp_resolver_start(s->resolve);
+    if (s->resolver && s->wake_fn)
+        fp_resolver_set_wake(s->resolver, s->wake_fn, s->wake_user);
     return s->resolver != NULL;
 }
 static void resolver_stop(fp_tcp_nat *s, int wait) {
     fp_tcp_resolver *r = s->resolver;
     s->resolver = NULL;
     fp_resolver_stop(r, wait);
+}
+static void resolver_reset_or_detach(fp_tcp_nat *s) {
+    if (!s->resolver)
+        return;
+    int busy = 0;
+    resolver_lock(s->resolver);
+    busy = s->resolver->inflight > 0;
+    if (!busy) {
+        s->resolver->job_head = s->resolver->job_count = 0;
+        s->resolver->answer_head = s->resolver->answer_count = 0;
+        ++s->resolver->generation;
+    }
+    resolver_unlock(s->resolver);
+    if (busy)
+        resolver_stop(s, 0);
 }
 static int resolver_submit(fp_tcp_nat *s, const fp_stun_server *servers, unsigned count) {
     fp_tcp_resolver *r = s->resolver;
@@ -300,6 +309,14 @@ static unsigned resolver_drain(fp_tcp_nat *s, fp_tcp_resolve_answer *out, unsign
 void fp_tcp_nat_set_resolver(fp_tcp_nat *s, fp_tcp_resolve_fn resolve) {
     if (s)
         s->resolve = resolve;
+}
+void fp_tcp_nat_set_wake(fp_tcp_nat *s, void (*wake)(void *), void *user) {
+    if (!s)
+        return;
+    s->wake_fn = wake;
+    s->wake_user = user;
+    if (s->resolver)
+        fp_resolver_set_wake(s->resolver, wake, user);
 }
 void fp_tcp_nat_set_inline_resolution(fp_tcp_nat *s, int on) {
     if (s)
@@ -425,6 +442,13 @@ int fp_tcp_nat_configure(fp_tcp_nat *s, json_object *servers) {
     memcpy(s->servers, parsed, sizeof(parsed)); s->server_count = count;
     return 0;
 }
+void fp_tcp_nat_reset_async(fp_tcp_nat *s) {
+    s->step_last_ns = s->step_max_ns = 0;
+    s->step_slow = 0;
+    resolver_reset_or_detach(s);
+    for (int f = 0; f < OP_FAM_COUNT; ++f)
+        family_close(&s->family[f]);
+}
 void fp_tcp_nat_close(fp_tcp_nat *s) {
     s->step_last_ns = s->step_max_ns = 0;
     s->step_slow = 0;
@@ -517,12 +541,8 @@ void fp_tcp_nat_prepare(fp_tcp_nat *s, const op_addr gateway[OP_FAM_COUNT], int 
     fp_tcp_resolve_fn want_resolve = s->resolve ? s->resolve : platform_resolve;
     if (s->inline_resolution || (s->resolver && s->resolver->resolve != want_resolve)) {
         resolver_stop(s, 0);
-    } else if (s->resolver) {
-        resolver_lock(s->resolver);
-        s->resolver->job_head = s->resolver->job_count = 0;
-        s->resolver->answer_head = s->resolver->answer_count = 0;
-        ++s->resolver->generation;
-        resolver_unlock(s->resolver);
+    } else {
+        resolver_reset_or_detach(s);
     }
     for (int f = 0; f < OP_FAM_COUNT; ++f) family_close(&s->family[f]);
     if (!s->inline_resolution && !resolver_start(s))

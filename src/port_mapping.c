@@ -45,6 +45,9 @@ struct fp_port_mapping {
     pthread_t thread;
     pthread_mutex_t lock;
     pthread_cond_t cv;
+#if !defined(__APPLE__)
+    int cv_monotonic;
+#endif
 #endif
     atomic_int stopping;
     atomic_int first_udp_pass_done;
@@ -540,9 +543,17 @@ static void mapping_wait_seconds(fp_port_mapping *owner, uint32_t wait_sec) {
     if (!atomic_load(&owner->stopping)) {
 #ifdef _WIN32
         SleepConditionVariableSRW(&owner->cv, &owner->lock, wait_sec * 1000u, 0);
+#elif defined(__APPLE__)
+        struct timespec rel = {.tv_sec = (time_t)wait_sec, .tv_nsec = 0};
+        pthread_cond_timedwait_relative_np(&owner->cv, &owner->lock, &rel);
 #else
         struct timespec ts;
-        if (!clock_gettime(CLOCK_REALTIME, &ts)) {
+        clockid_t clk = CLOCK_REALTIME;
+#if defined(CLOCK_MONOTONIC)
+        if (owner->cv_monotonic)
+            clk = CLOCK_MONOTONIC;
+#endif
+        if (!clock_gettime(clk, &ts)) {
             ts.tv_sec += (time_t)wait_sec;
             pthread_cond_timedwait(&owner->cv, &owner->lock, &ts);
         } else {
@@ -653,9 +664,30 @@ fp_port_mapping *fp_port_mapping_start(uint16_t tcp_port, uint16_t udp_port) {
     m->thread = (HANDLE)_beginthreadex(NULL, 0, mapping_thread, m, 0, NULL);
     if (m->thread)
         return m;
-#else
+#elif defined(__APPLE__)
     if (!pthread_mutex_init(&m->lock, NULL)) {
         if (!pthread_cond_init(&m->cv, NULL)) {
+            if (!pthread_create(&m->thread, NULL, mapping_thread, m))
+                return m;
+            pthread_cond_destroy(&m->cv);
+        }
+        pthread_mutex_destroy(&m->lock);
+    }
+#else
+    if (!pthread_mutex_init(&m->lock, NULL)) {
+        pthread_condattr_t attr;
+        int cond_ok = 0;
+        if (!pthread_condattr_init(&attr)) {
+#if defined(CLOCK_MONOTONIC)
+            if (!pthread_condattr_setclock(&attr, CLOCK_MONOTONIC))
+                m->cv_monotonic = 1;
+#endif
+            cond_ok = !pthread_cond_init(&m->cv, &attr);
+            pthread_condattr_destroy(&attr);
+        } else {
+            cond_ok = !pthread_cond_init(&m->cv, NULL);
+        }
+        if (cond_ok) {
             if (!pthread_create(&m->thread, NULL, mapping_thread, m))
                 return m;
             pthread_cond_destroy(&m->cv);

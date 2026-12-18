@@ -42,6 +42,7 @@ final class SharedStore {
     private var pendingLogLines: [String] = []
     private var pendingStatus: TunnelLiveStatus?
     private var flushScheduled = false
+    private var clearGeneration: UInt64 = 0
 
     private init() {}
 
@@ -235,6 +236,7 @@ final class SharedStore {
         lock.lock()
         let lines = pendingLogLines
         pendingLogLines.removeAll(keepingCapacity: true)
+        let genAtPop = clearGeneration
         let statusToWrite = pendingStatus
         pendingStatus = nil
         flushScheduled = false
@@ -247,13 +249,23 @@ final class SharedStore {
         if let statusToWrite, let data = try? JSONEncoder().encode(statusToWrite) {
             try? data.write(to: statusURL, options: [.atomic])
         }
-        if !lines.isEmpty {
+        lock.lock()
+        let stillValid = (clearGeneration == genAtPop)
+        lock.unlock()
+        if stillValid && !lines.isEmpty {
             let chunk = Data(lines.joined().utf8)
             if let attrs = try? fm.attributesOfItem(atPath: logURL.path),
                let sz = attrs[.size] as? UInt64,
                sz >= maxLogBytes {
                 if let existing = try? Data(contentsOf: logURL), existing.count > 131072 {
-                    let tail = existing.suffix(131072)
+                    var tail = existing.suffix(131072)
+                    if let nl = tail.firstIndex(of: 0x0A), nl + 1 < tail.endIndex {
+                        tail = tail[(nl + 1)...]
+                    } else {
+                        while let first = tail.first, (first & 0xC0) == 0x80 {
+                            tail = tail.dropFirst()
+                        }
+                    }
                     try? tail.write(to: logURL, options: [.atomic])
                 }
             }
@@ -305,20 +317,21 @@ final class SharedStore {
         performFlush()
         ioLock.lock()
         defer { ioLock.unlock() }
-        guard let data = try? Data(contentsOf: logURL),
-              let text = String(data: data, encoding: .utf8) else {
+        guard let data = try? Data(contentsOf: logURL) else {
             return []
         }
+        let text = String(decoding: data, as: UTF8.self)
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
         return Array(lines.suffix(maxLines))
     }
 
     func clearLogs() {
-        lock.lock()
-        pendingLogLines.removeAll(keepingCapacity: false)
-        lock.unlock()
         ioLock.lock()
         defer { ioLock.unlock() }
+        lock.lock()
+        pendingLogLines.removeAll(keepingCapacity: false)
+        clearGeneration &+= 1
+        lock.unlock()
         try? fm.removeItem(at: logURL)
     }
 

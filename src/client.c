@@ -982,6 +982,12 @@ struct fastp2p_client {
     unsigned gateway_v4_rst_streak;
     int families_wanted;
     CURLM *multi;
+#ifdef _WIN32
+    SRWLOCK multi_lock;
+#else
+    pthread_mutex_t multi_lock;
+#endif
+    int multi_lock_init;
     CURL *ws;
     struct curl_slist *resolve;
     curl_socket_t ws_socket;
@@ -1148,10 +1154,32 @@ static void socks_acknowledged(fastp2p_client *, int, json_object *);
 static uint64_t mono(void) {
     return op_monotonic_ns();
 }
+static void client_multi_lock(fastp2p_client *c) {
+    if (!c || !c->multi_lock_init)
+        return;
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&c->multi_lock);
+#else
+    pthread_mutex_lock(&c->multi_lock);
+#endif
+}
+static void client_multi_unlock(fastp2p_client *c) {
+    if (!c || !c->multi_lock_init)
+        return;
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&c->multi_lock);
+#else
+    pthread_mutex_unlock(&c->multi_lock);
+#endif
+}
 static void client_sdwan_wakeup(void *user) {
     fastp2p_client *c = user;
-    if (c && c->multi)
+    if (!c)
+        return;
+    client_multi_lock(c);
+    if (c->multi)
         (void)curl_multi_wakeup(c->multi);
+    client_multi_unlock(c);
 }
 static int fastp2p_env_enabled(const char *name, int default_val) {
     const char *v = getenv(name);
@@ -19561,7 +19589,8 @@ static void overlay_connect_resolved(fastp2p_client *c, int oi, const op_addr *p
             op_ssize sent = op_send(o->fd, o->tx.data + o->tx.offset + 2u, dlen,
                                     MSG_DONTWAIT | MSG_NOSIGNAL);
             op_buffer_consume(&o->tx, dlen + 2u);
-            if (sent != (op_ssize)dlen) {
+            if (sent != (op_ssize)dlen &&
+                !(sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS))) {
                 close_overlay(c, oi, 1);
                 return;
             }
@@ -19583,7 +19612,7 @@ static void overlay_drain_resolved(fastp2p_client *c, uint64_t now) {
                 continue;
             o->resolving = 0;
             o->resolve_tag = 0;
-            if (o->tunnel_index < 0 || c->tunnels[o->tunnel_index].state != T_ACTIVE) {
+            if (o->peer_closed || o->tunnel_index < 0 || c->tunnels[o->tunnel_index].state != T_ACTIVE) {
                 close_overlay(c, i, 0);
             } else if (!ans[k].ok) {
                 overlay_ack(c, i, 4);
@@ -19623,7 +19652,8 @@ static void tunnel_dispatch_overlay_data(fastp2p_client *c, int ti, const uint8_
                 o->local_udp ? op_sendto(o->fd, payload, length, MSG_DONTWAIT,
                                          &o->source.u.sa, o->source.len)
                              : op_send(o->fd, payload, length, MSG_DONTWAIT | MSG_NOSIGNAL);
-            if (sent != (op_ssize)length)
+            if (sent != (op_ssize)length &&
+                !(sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)))
                 close_overlay(c, i, 1);
         }
     } else if (o->peer_eof || op_buffer_add(&o->tx, payload, length, OP_QUEUE_LIMIT)) {
@@ -19771,7 +19801,7 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
             } else if (!o->udp && op_integer(j, "writeEOF") == 1) {
                 o->peer_eof = 1;
                 o->activity = mono();
-            } else if (!o->udp && op_buffer_size(&o->tx)) {
+            } else if (!o->udp && !o->resolving && o->fd >= 0 && op_buffer_size(&o->tx)) {
                 o->peer_closed = 1;
                 o->waiting = 0;
                 o->deadline = mono() + 30 * NS;
@@ -19846,6 +19876,8 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
                     }
                     o->resolving = 1;
                     o->resolve_tag = tag;
+                    if (o->socks_exit)
+                        o->deadline = mono() + 15 * NS;
                 }
             }
         }
@@ -26559,12 +26591,16 @@ static void tick_overlays(fastp2p_client *c, uint64_t now) {
             if (rv < 0) {
                 overlay_ack(c, i, 5);
                 close_overlay(c, i, 1);
+                c->tunnel_dirty_tx = 1;
                 continue;
             }
             if (!rv)
                 continue;
             o->connected = 1;
             overlay_ack(c, i, 0);
+            c->tunnel_dirty_tx = 1;
+            if (use_rx_poll)
+                rx_ready[i] = 1;
         }
         if (o->waiting)
             continue;
@@ -28323,8 +28359,11 @@ static void udp_stun_resolve_start(fastp2p_client *c) {
     }
     if (!need_dns || c->tcp_nat.inline_resolution)
         return;
-    if (!c->udp_resolver)
+    if (!c->udp_resolver) {
         c->udp_resolver = fp_resolver_start(c->tcp_nat.resolve);
+        if (c->udp_resolver)
+            fp_resolver_set_wake(c->udp_resolver, client_sdwan_wakeup, c);
+    }
     if (!c->udp_resolver)
         return;
     for (int i = 0; i < c->stun_count && i < FP_STUN_MAX_SERVERS; ++i) {
@@ -30125,8 +30164,11 @@ static void near_nat_probe_tick(fastp2p_client *c, uint64_t now) {
 #endif
 }
 
-static void reset_tcp_nat_observations(fp_tcp_nat *s) {
-    fp_tcp_nat_close(s);
+static void reset_tcp_nat_observations(fp_tcp_nat *s, int wait) {
+    if (wait)
+        fp_tcp_nat_close(s);
+    else
+        fp_tcp_nat_reset_async(s);
     for (int f = 0; f < OP_FAM_COUNT; ++f) {
         s->family[f].type = FP_NAT_UNKNOWN;
         s->family[f].collected = 0;
@@ -30233,7 +30275,7 @@ static int nat_remeasure(fastp2p_client *c) {
     if (punch_in_flight(c))
         return 1;
     reset_path_nat_caches(c, 1);
-    reset_tcp_nat_observations(&c->tcp_nat);
+    reset_tcp_nat_observations(&c->tcp_nat, 0);
     c->udp_filter = c->tcp_filter = (nat_filter){0};
     cancel_tcp_level(c);
     c->tcp_handoff_at = 0;
@@ -30542,7 +30584,18 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
         c->nat[family].fd = c->nat[family].fd2 = -1;
         c->nat[family].phase = 0;
     }
+#ifdef _WIN32
+    InitializeSRWLock(&c->multi_lock);
+    c->multi_lock_init = 1;
+#else
+    if (pthread_mutex_init(&c->multi_lock, NULL)) {
+        free(c);
+        return FASTP2P_EIO;
+    }
+    c->multi_lock_init = 1;
+#endif
     fp_tcp_nat_init(&c->tcp_nat);
+    fp_tcp_nat_set_wake(&c->tcp_nat, client_sdwan_wakeup, c);
     c->stun.fd = -1;
     c->near_nat_fd = -1;
     c->tcp_level.listener = c->tcp_level.dialer = -1;
@@ -31221,6 +31274,7 @@ void fp_client_notify_network_change(fastp2p_client *c) {
     if (!c)
         return;
     atomic_store_explicit(&c->path_change_pending, 1, memory_order_release);
+    client_sdwan_wakeup(c);
 }
 
 void fp_client_rules_commit(fp_rule_update *update) {
@@ -32896,12 +32950,15 @@ int fastp2p_client_start(fastp2p_client *c) {
     snprintf(peer_port_message, sizeof(peer_port_message), "%s peer listener port: %u",
              has_udp_listener(c) ? "TCP/UDP" : "TCP", (unsigned)c->public_port);
     emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, peer_port_message);
-    c->multi = curl_multi_init();
-    if (!c->multi) {
+    CURLM *multi = curl_multi_init();
+    if (!multi) {
         emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, "curl_multi_init failed");
         fastp2p_client_stop(c);
         return FASTP2P_EIO;
     }
+    client_multi_lock(c);
+    c->multi = multi;
+    client_multi_unlock(c);
     const char *fw_ifname = NULL;
     if (c->sdwan) {
         c->sdwan->wakeup = client_sdwan_wakeup;
@@ -32944,7 +33001,7 @@ int fastp2p_client_start(fastp2p_client *c) {
     c->tcp_nat_reprepare = 3;
     c->tcp_nat_reprepare_at = 0;
     reset_path_nat_caches(c, 1);
-    reset_tcp_nat_observations(&c->tcp_nat);
+    reset_tcp_nat_observations(&c->tcp_nat, 0);
     near_nat_probe_close(c);
     udp_pool_probe_close(c);
     udp_stun_resolve_reset(c, 0);
@@ -33005,7 +33062,8 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
         fast_poll = 1;
 #endif
     for (int f = 0; !fast_poll && f < OP_FAM_COUNT; ++f) {
-        if (c->nat[f].phase || c->tcp_nat.family[f].phase || c->tcp_nat.family[f].resolving)
+        if (c->nat[f].phase || c->tcp_nat.family[f].phase ||
+            c->tcp_nat.family[f].resolving || c->tcp_nat.family[f].awaiting)
             fast_poll = 1;
     }
     for (int i = 0; !fast_poll && i < SDWAN_LAN_PROBE_SLOTS; ++i)
@@ -33024,7 +33082,9 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
     }
     for (int i = 0; !fast_poll && i < NO; ++i) {
         const overlay *o = &c->overlays[i];
-        if (o->used && (!o->connected || (o->socks_state && o->socks_state != S_STREAM)))
+        if (o->used && (!o->connected ||
+                        (o->socks_state && o->socks_state != S_STREAM &&
+                         o->socks_state != S_UDP && o->socks_state != S_FLOW)))
             fast_poll = 1;
     }
     if (fast_poll)
@@ -33106,7 +33166,7 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         c->tcp_port_preserving_v4 = 0;
         c->tcp_preserve_seen = 0;
         c->tcp_preserve_hits = 0;
-        reset_tcp_nat_observations(&c->tcp_nat);
+        reset_tcp_nat_observations(&c->tcp_nat, 0);
         c->tcp_nat.gateway_probe_v4 = c->gateway_tcp_probe_v4;
         fp_tcp_nat_prepare(&c->tcp_nat, c->gateway_addr, c->families_wanted);
         emit(c, FASTP2P_EVENT_TUNNEL, 0, 0,
@@ -33319,6 +33379,8 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         report_sdwan(c, now);
         tick_socks(c, now);
         tick_overlays(c, now);
+        if (c->tunnel_dirty_tx)
+            flush_dirty_tunnels(c);
     }
     wait_ms = client_idle_poll_ms(c, mono(), low_lat, wait_ms);
     if (low_lat && c->sdwan_more)
@@ -33553,13 +33615,23 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
             }
             for (int i = 0; i < NO && count < POLL_EXTRA_CAP; ++i) {
                 const overlay *o = &c->overlays[i];
-                if (o->used && !o->local_udp && o->connected && o->fd >= 0) {
-                    int paused = (!o->udp && o->tunnel_index >= 0 && o->tunnel_index < NT &&
-                                  c->tunnels[o->tunnel_index].tcp_overlay_paused);
-                    short ev = (short)((paused ? 0 : CURL_WAIT_POLLIN) |
-                                       ((!o->udp && op_buffer_size(&o->tx)) ? CURL_WAIT_POLLOUT : 0));
-                    if (ev)
-                        extra[count++] = (struct curl_waitfd){.fd = (curl_socket_t)o->fd, .events = ev};
+                if (!o->used)
+                    continue;
+                if (o->socks_state == S_UDP && o->socks_udp >= 0 && count < POLL_EXTRA_CAP)
+                    extra[count++] = (struct curl_waitfd){.fd = (curl_socket_t)o->socks_udp,
+                                                          .events = CURL_WAIT_POLLIN};
+                if (!o->local_udp && o->fd >= 0 && !o->resolving && count < POLL_EXTRA_CAP) {
+                    if (!o->connected) {
+                        extra[count++] = (struct curl_waitfd){.fd = (curl_socket_t)o->fd,
+                                                              .events = CURL_WAIT_POLLOUT};
+                    } else {
+                        int paused = (!o->udp && o->tunnel_index >= 0 && o->tunnel_index < NT &&
+                                      c->tunnels[o->tunnel_index].tcp_overlay_paused);
+                        short ev = (short)((paused ? 0 : CURL_WAIT_POLLIN) |
+                                           ((!o->udp && op_buffer_size(&o->tx)) ? CURL_WAIT_POLLOUT : 0));
+                        if (ev)
+                            extra[count++] = (struct curl_waitfd){.fd = (curl_socket_t)o->fd, .events = ev};
+                    }
                 }
             }
         }
@@ -33600,8 +33672,7 @@ int fastp2p_client_stop(fastp2p_client *c) {
     }
     c->stopping = 1;
     c->running = 0;
-    if (c->multi)
-        curl_multi_wakeup(c->multi);
+    client_sdwan_wakeup(c);
 #ifdef _WIN32
     sdwan_win_job_cancel(c);
 #endif
@@ -33615,7 +33686,7 @@ int fastp2p_client_stop(fastp2p_client *c) {
     c->port_mapping = NULL;
     c->mapped_listener = (fp_mapped_ports){0};
     c->port_mapping_wait_until = 0;
-    reset_tcp_nat_observations(&c->tcp_nat);
+    reset_tcp_nat_observations(&c->tcp_nat, 1);
     udp_stun_resolve_reset(c, 1);
     fp_resolver_stop(c->overlay_resolver, 0);
     c->overlay_resolver = NULL;
@@ -33675,10 +33746,12 @@ int fastp2p_client_stop(fastp2p_client *c) {
     }
     c->nat_settled = 0;
     close_gateway(c);
-    if (c->multi) {
-        curl_multi_cleanup(c->multi);
-        c->multi = NULL;
-    }
+    client_multi_lock(c);
+    CURLM *multi = c->multi;
+    c->multi = NULL;
+    client_multi_unlock(c);
+    if (multi)
+        curl_multi_cleanup(multi);
     free(c->udp_prev_self_bloom);
     c->udp_prev_self_bloom = NULL;
     free(c->tcp_prev_self_bloom);
@@ -33700,6 +33773,10 @@ void fastp2p_client_destroy(fastp2p_client *c) {
     free(c->poll_extra);
     free(c->udp_rx_buf);
     free(c->sdwan);
+#ifndef _WIN32
+    if (c->multi_lock_init)
+        pthread_mutex_destroy(&c->multi_lock);
+#endif
     OPENSSL_cleanse(c, sizeof(*c));
     free(c);
 }

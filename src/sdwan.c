@@ -922,11 +922,18 @@ static int linux_fw4_host(void) {
            !access("/usr/bin/fw4", X_OK);
 }
 
-static int linux_fw4_state_mtime(uint64_t *mtime_out) {
+static int linux_fw4_state_stamp(uint64_t *stamp_out) {
     struct stat st;
     if (stat("/var/run/fw4.state", &st) == 0 || stat("/tmp/run/fw4.state", &st) == 0) {
-        if (mtime_out)
-            *mtime_out = (uint64_t)st.st_mtime;
+        if (stamp_out) {
+            uint64_t ns = (uint64_t)st.st_mtime * UINT64_C(1000000000);
+#if defined(__linux__)
+            ns += (uint64_t)st.st_mtim.tv_nsec;
+#endif
+            uint64_t mix = ((uint64_t)st.st_ino * UINT64_C(0x9e3779b97f4a7c15)) ^
+                           ((uint64_t)st.st_size * UINT64_C(0xbf58476d1ce4e5b9));
+            *stamp_out = ns ^ mix;
+        }
         return 1;
     }
     return 0;
@@ -955,7 +962,9 @@ static int linux_nft_chain_has_tag(const char *nft, const char *family, const ch
     return found;
 }
 
-static int linux_fw4_ensure(fp_sdwan *state, int check_existing) {
+static int linux_fw4_ensure(fp_sdwan *state, int check_existing, int *ok_out) {
+    if (ok_out)
+        *ok_out = 0;
     const char *nft = nft_command();
     if (!nft)
         return 0;
@@ -966,15 +975,21 @@ static int linux_fw4_ensure(fp_sdwan *state, int check_existing) {
     int fwd_ok = linux_nft_chain_has_tag(nft, "inet", "fw4", "forward", "fastp2p_sdwan", &fwd_exists);
     if (!in_exists && !fwd_exists)
         return 0;
-    if (check_existing && (!in_exists || in_ok) && (!fwd_exists || fwd_ok))
+    if (check_existing && (!in_exists || in_ok) && (!fwd_exists || fwd_ok)) {
+        if (ok_out)
+            *ok_out = 1;
         return 0;
+    }
     int changed = 0;
+    int ok = 1;
     if (in_exists && (!check_existing || !in_ok)) {
         linux_nft_clean_tagged(nft, "inet", "fw4", "input", "fastp2p_sdwan");
         char *r_in[] = {"nft", "insert rule inet fw4 input iifname \"" TUN_NAME "\" accept comment \"fastp2p_sdwan\"", NULL};
         if (!run_cmd_capture(nft, r_in, NULL, 0)) {
             state->fw4_applied = 1;
             changed = 1;
+        } else {
+            ok = 0;
         }
     }
     if (fwd_exists && (!check_existing || !fwd_ok)) {
@@ -984,6 +999,8 @@ static int linux_fw4_ensure(fp_sdwan *state, int check_existing) {
         if (!run_cmd_capture(nft, r_fi, NULL, 0) && !run_cmd_capture(nft, r_fo, NULL, 0)) {
             state->fw4_applied = 1;
             changed = 1;
+        } else {
+            ok = 0;
         }
     }
     {
@@ -1000,11 +1017,15 @@ static int linux_fw4_ensure(fp_sdwan *state, int check_existing) {
                 if (!run_cmd_capture(nft, r_out, NULL, 0)) {
                     state->fw4_applied = 1;
                     changed = 1;
+                } else {
+                    ok = 0;
                 }
             }
             free(buf);
         }
     }
+    if (ok_out)
+        *ok_out = ok;
     return changed;
 }
 
@@ -1209,6 +1230,7 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     state->dns_retry_at = 0;
     state->route_heal_at = 0;
     memset(state->route_skipped, 0, sizeof(state->route_skipped));
+    memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
     if (state->dns)
         state->dns_skipped_local = 0;
     linux_resolv_conf_clean();
@@ -1278,8 +1300,12 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     }
     if (sdwan_has_local_routes(state))
         linux_enable_forwarding_and_nat(state);
-    (void)linux_fw4_ensure(state, 0);
-    state->fw4_mtime_valid = (unsigned char)linux_fw4_state_mtime(&state->fw4_state_mtime);
+    uint64_t fw4_stamp = 0;
+    int fw4_has_stamp = linux_fw4_state_stamp(&fw4_stamp);
+    int fw4_ok = 0;
+    (void)linux_fw4_ensure(state, 0, &fw4_ok);
+    state->fw4_state_mtime = fw4_stamp;
+    state->fw4_mtime_valid = (unsigned char)(fw4_ok && fw4_has_stamp);
     state->fw4_heal_tick = 0;
     return NULL;
 }
@@ -1443,7 +1469,10 @@ static int linux_sync_routes(fp_sdwan *state, int check_addr) {
         if (route->owner < 0 || state->route_skipped[i] || state->route_lan_bypass[i] || present[i])
             continue;
         if (posix_route_on_local_lan(route->network, route->bits, state->ifname)) {
-            state->route_skipped[i] = 1;
+            if (!state->route_skipped[i]) {
+                state->route_skipped[i] = 1;
+                memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
+            }
             if ((int)i == dns_lpm)
                 state->dns_skipped_local = 1;
             continue;
@@ -1467,18 +1496,21 @@ static int linux_sync_routes(fp_sdwan *state, int check_addr) {
 int fp_sdwan_heal(fp_sdwan *state) {
     int changed = linux_sync_routes(state, 1);
     if (state && state->fd >= 0 && (state->fw4_applied || linux_fw4_host())) {
-        uint64_t mtime = 0;
-        if (linux_fw4_state_mtime(&mtime)) {
-            if (!state->fw4_mtime_valid || mtime != state->fw4_state_mtime) {
-                state->fw4_state_mtime = mtime;
-                state->fw4_mtime_valid = 1;
-                if (linux_fw4_ensure(state, 1))
-                    changed = 1;
-            }
-        } else if (++state->fw4_heal_tick >= 20u) {
+        uint64_t stamp = 0;
+        int has_stamp = linux_fw4_state_stamp(&stamp);
+        int periodic_due = (++state->fw4_heal_tick >= 20u);
+        if ((has_stamp && (!state->fw4_mtime_valid || stamp != state->fw4_state_mtime)) ||
+            periodic_due) {
+            int fw4_ok = 0;
             state->fw4_heal_tick = 0;
-            if (linux_fw4_ensure(state, 1))
+            if (linux_fw4_ensure(state, 1, &fw4_ok))
                 changed = 1;
+            if (fw4_ok && has_stamp) {
+                state->fw4_state_mtime = stamp;
+                state->fw4_mtime_valid = 1;
+            } else if (!fw4_ok) {
+                state->fw4_mtime_valid = 0;
+            }
         }
     }
     return changed;
@@ -2083,7 +2115,10 @@ int fp_sdwan_sync_routes(fp_sdwan *state) {
             ++changed;
         } else if (want && !state->route_installed[i]) {
             if (posix_route_on_local_lan(route->network, route->bits, state->ifname)) {
-                state->route_skipped[i] = 1;
+                if (!state->route_skipped[i]) {
+                    state->route_skipped[i] = 1;
+                    memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
+                }
                 continue;
             }
             if (!ios_route_op(RTM_ADD, route->network, route->bits, state->ifname, NULL)) {
@@ -2511,6 +2546,7 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     state->dns_retry_at = 0;
     state->route_heal_at = 0;
     memset(state->route_skipped, 0, sizeof(state->route_skipped));
+    memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
     if (state->dns)
         state->dns_skipped_local = 0;
     macos_scutil_remove_dns(0);
@@ -2698,7 +2734,10 @@ int fp_sdwan_sync_routes(fp_sdwan *state) {
             ++changed;
         } else if (want && !state->route_installed[i]) {
             if (posix_route_on_local_lan(route->network, route->bits, state->ifname)) {
-                state->route_skipped[i] = 1;
+                if (!state->route_skipped[i]) {
+                    state->route_skipped[i] = 1;
+                    memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
+                }
                 continue;
             }
             int rc;

@@ -1079,7 +1079,6 @@ static int flush_packets(opq *q) {
         q->blocked_peer_len = 0;
         q->blocked_has_dg = 0;
     }
-    int emitted = 0;
     int dg_cwnd_blocked = 0;
     int stream_idle = 0;
     uint64_t max_dg_sojourn = UINT64_C(100000000);
@@ -1098,7 +1097,8 @@ static int flush_packets(opq *q) {
     size_t pkt_cap = q->ready && q->tx_mtu >= OPQ_MTU_FALLBACK ? q->tx_mtu : OPQ_MTU_FALLBACK;
     if (pkt_cap > sizeof(q->blocked_packet))
         pkt_cap = sizeof(q->blocked_packet);
-    for (int i = 0; i < OPQ_STEP_BURST; ++i) {
+    int i = 0;
+    for (; i < OPQ_STEP_BURST; ++i) {
         struct qchunk *p = q->head;
         while (p && p->sent == p->len)
             p = p->next;
@@ -1113,10 +1113,21 @@ static int flush_packets(opq *q) {
         ngtcp2_ssize n = 0;
         struct qdgram *sent_dg = NULL;
         int sent_prio = 0;
-        int pick_dg = can_send_dg && (q->prio_dg_count > 0 || !can_send_stream || !p || (i & 1) == 0);
+        int pick_dg = can_send_dg &&
+                      ((q->prio_dg_count > 0 && (!can_send_stream || !p || (i & 3) != 3)) ||
+                       !can_send_stream || !p || (i & 1) == 0);
         if (pick_dg) {
             struct qdgram *dg;
             if (q->prio_dg_count > 0) {
+                while (q->prio_dg_count > 1u) {
+                    struct qdgram *cand = &q->prio_dgrams[q->prio_dg_head];
+                    if (cand->enqueued_ns && now > cand->enqueued_ns &&
+                        now - cand->enqueued_ns > OPQ_DGRAM_SOJOURN_MAX_NS * 2u) {
+                        pop_tx_dgram(q, 1);
+                    } else {
+                        break;
+                    }
+                }
                 dg = &q->prio_dgrams[q->prio_dg_head];
                 sent_prio = 1;
             } else {
@@ -1242,13 +1253,17 @@ static int flush_packets(opq *q) {
                 q->big_tx_sent_ns = now_ns();
                 q->big_tx_pto_streak = 0;
             }
-            ++emitted;
         }
         pkt_cap = q->ready && q->tx_mtu >= OPQ_MTU_FALLBACK ? q->tx_mtu : OPQ_MTU_FALLBACK;
         if (pkt_cap > sizeof(q->blocked_packet))
             pkt_cap = sizeof(q->blocked_packet);
     }
-    q->more_tx = (emitted == OPQ_STEP_BURST && !q->blocked_len) ? 1 : 0;
+    struct qchunk *rem_p = q->head;
+    while (rem_p && rem_p->sent == rem_p->len)
+        rem_p = rem_p->next;
+    int more_stream = !stream_idle && rem_p != NULL;
+    int more_dg = !dg_cwnd_blocked && q->ready && (q->prio_dg_count > 0 || q->tx_dg_count > 0);
+    q->more_tx = (i == OPQ_STEP_BURST && !q->blocked_len && (more_stream || more_dg)) ? 1 : 0;
     return 0;
 }
 int opq_step(opq *q) {

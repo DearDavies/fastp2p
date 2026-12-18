@@ -91,6 +91,8 @@ typedef struct {
     int gateway_probe_v4;
     fp_tcp_resolver *resolver;
     fp_tcp_resolve_fn resolve;
+    void (*wake_fn)(void *);
+    void *wake_user;
     int inline_resolution;
     uint64_t step_last_ns, step_max_ns;
     unsigned step_slow;
@@ -100,7 +102,9 @@ void fp_tcp_nat_init(fp_tcp_nat *state);
 int fp_tcp_nat_configure(fp_tcp_nat *state, json_object *servers);
 void fp_tcp_nat_prepare(fp_tcp_nat *state, const op_addr gateway[OP_FAM_COUNT], int families);
 int fp_tcp_nat_step(fp_tcp_nat *state, uint64_t now);
+void fp_tcp_nat_reset_async(fp_tcp_nat *state);
 void fp_tcp_nat_close(fp_tcp_nat *state);
+void fp_tcp_nat_set_wake(fp_tcp_nat *state, void (*wake)(void *), void *user);
 fp_tcp_family *fp_tcp_punch_sample_start(const fp_tcp_family *catalog, const op_addr *source,
                                        const op_addr *first_mapping);
 int fp_tcp_punch_sample_step(fp_tcp_family *sample, uint64_t now, unsigned *mapping, uint16_t *port);
