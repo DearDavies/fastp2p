@@ -24,3 +24,7 @@ EXPORTS
     fastp2p_client_destroy
     fastp2p_client_state
     fastp2p_client_last_error
+    fp_client_rules_prepare
+    fp_client_rules_commit
+    fp_client_rules_abort
+    fp_client_notify_network_change

@@ -22,3 +22,7 @@ _fastp2p_client_stop
 _fastp2p_client_destroy
 _fastp2p_client_state
 _fastp2p_client_last_error
+_fp_client_rules_prepare
+_fp_client_rules_commit
+_fp_client_rules_abort
+_fp_client_notify_network_change
