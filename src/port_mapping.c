@@ -124,10 +124,11 @@ static int request_timeout(const mapper *m, int limit) {
 static size_t router_response(char *data, size_t size, size_t count, void *arg) {
     mapper *m = arg;
     size_t bytes = size * count;
-    if (bytes > IGD_RESPONSE_LIMIT - m->response_len)
+    if (bytes > (IGD_RESPONSE_LIMIT - 1u) - m->response_len)
         return 0;
     memcpy(m->response + m->response_len, data, bytes);
     m->response_len += bytes;
+    m->response[m->response_len] = '\0';
     return bytes;
 }
 
@@ -146,6 +147,7 @@ static long router_http(mapper *m, const char *url, const char *body, const char
         headers = next;
     }
     m->response_len = 0;
+    m->response[0] = '\0';
     curl_easy_reset(m->http);
     curl_easy_setopt(m->http, CURLOPT_URL, url);
     curl_easy_setopt(m->http, CURLOPT_PROTOCOLS_STR, "http");
@@ -568,9 +570,10 @@ static void mapping_wait_seconds(fp_port_mapping *owner, uint32_t wait_sec) {
 
 static void run_mapping(fp_port_mapping *owner) {
     mapper m = {.owner = owner};
-    int rc = initnatpmp(&m.pmp, 0, 0);
+    m.pmp.s = -1;
+    int pmp_opened = (initnatpmp(&m.pmp, 0, 0) == 0);
     op_addr local;
-    if (rc || op_addr_socketname(m.pmp.s, &local) || op_addr_family(&local) != AF_INET ||
+    if (!pmp_opened || op_addr_socketname(m.pmp.s, &local) || op_addr_family(&local) != AF_INET ||
         op_addr_text(&local, m.local, sizeof(m.local)))
         goto done;
     uint32_t ip = ntohl(local.u.in.sin_addr.s_addr);
@@ -638,7 +641,7 @@ static void run_mapping(fp_port_mapping *owner) {
     free(m.response);
 done:
     atomic_store(&owner->first_udp_pass_done, 1);
-    if (m.pmp.s >= 0)
+    if (pmp_opened && m.pmp.s >= 0)
         closenatpmp(&m.pmp);
 }
 

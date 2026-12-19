@@ -118,40 +118,13 @@ int fp_tcp_level_configure(fp_tcp_level *state, const char *text) {
     return 1;
 }
 
-void fp_tcp_level_start(fp_tcp_level *state) {
-    if (state->phase)
+void fp_tcp_level_start_resolved(fp_tcp_level *state, const op_addr *server_addr) {
+    if (!state || state->phase || !server_addr || !server_addr->len)
         return;
+    op_addr saved = *server_addr;
     fp_tcp_level_close(state);
     reset(state);
-    struct addrinfo hints, *found = NULL, *cursor, *pick = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    char service[8];
-    snprintf(service, sizeof(service), "%u", (unsigned)state->server_port);
-    if (getaddrinfo(state->host, service, &hints, &found) || !found) {
-        TRACE("cannot resolve %s", state->host);
-        state->phase = 4;
-        return;
-    }
-    for (cursor = found; cursor; cursor = cursor->ai_next)
-        if (cursor->ai_family == AF_INET) {
-            pick = cursor;
-            break;
-        }
-    for (cursor = found; !pick && cursor; cursor = cursor->ai_next)
-        if (cursor->ai_family == AF_INET6)
-            pick = cursor;
-    if (!pick || pick->ai_addrlen > sizeof(state->server.u)) {
-        freeaddrinfo(found);
-        state->phase = 4;
-        return;
-    }
-    memset(&state->server, 0, sizeof(state->server));
-    memcpy(&state->server.u.sa, pick->ai_addr, pick->ai_addrlen);
-    state->server.len = pick->ai_addrlen;
-    freeaddrinfo(found);
-
+    state->server = saved;
     int family = op_addr_family(&state->server);
     state->dialer = op_socket_open(family, SOCK_STREAM, 0);
     if (state->dialer < 0 || shareable(state->dialer)) {
@@ -177,6 +150,47 @@ void fp_tcp_level_start(fp_tcp_level *state) {
     }
     state->phase = 1;
     state->deadline = 0;
+}
+
+void fp_tcp_level_start(fp_tcp_level *state) {
+    if (!state || state->phase)
+        return;
+    op_addr resolved;
+    memset(&resolved, 0, sizeof(resolved));
+    if (!op_addr_from_text(&resolved, state->host, state->server_port)) {
+        fp_tcp_level_start_resolved(state, &resolved);
+        return;
+    }
+    fp_tcp_level_close(state);
+    reset(state);
+    struct addrinfo hints, *found = NULL, *cursor, *pick = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char service[8];
+    snprintf(service, sizeof(service), "%u", (unsigned)state->server_port);
+    if (getaddrinfo(state->host, service, &hints, &found) || !found) {
+        TRACE("cannot resolve %s", state->host);
+        state->phase = 4;
+        return;
+    }
+    for (cursor = found; cursor; cursor = cursor->ai_next)
+        if (cursor->ai_family == AF_INET) {
+            pick = cursor;
+            break;
+        }
+    for (cursor = found; !pick && cursor; cursor = cursor->ai_next)
+        if (cursor->ai_family == AF_INET6)
+            pick = cursor;
+    if (!pick || pick->ai_addrlen > sizeof(resolved.u)) {
+        freeaddrinfo(found);
+        state->phase = 4;
+        return;
+    }
+    memcpy(&resolved.u.sa, pick->ai_addr, pick->ai_addrlen);
+    resolved.len = pick->ai_addrlen;
+    freeaddrinfo(found);
+    fp_tcp_level_start_resolved(state, &resolved);
 }
 
 static int listen_here(fp_tcp_level *state) {
@@ -233,12 +247,16 @@ static void verdict(fp_tcp_level *state) {
 }
 
 static void retry_or_finish(fp_tcp_level *state) {
+    op_addr saved = state->server;
     fp_tcp_level_close(state);
     if (state->attempt < 1) {
         state->attempt++;
         TRACE("retrying with a fresh port");
         state->phase = 0;
-        fp_tcp_level_start(state);
+        if (saved.len)
+            fp_tcp_level_start_resolved(state, &saved);
+        else
+            fp_tcp_level_start(state);
         return;
     }
     state->phase = 4;

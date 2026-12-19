@@ -6,6 +6,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__linux__) && defined(_GNU_SOURCE) && (!defined(__ANDROID_API__) || __ANDROID_API__ >= 21)
+#include <sys/uio.h>
+#define FP_QUIC_HAVE_MMSG 1
+#else
+#define FP_QUIC_HAVE_MMSG 0
+#endif
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
@@ -44,6 +50,24 @@ struct qdgram {
     uint16_t len;
     uint8_t data[OPQ_DGRAM_MAX];
 };
+#if FP_QUIC_HAVE_MMSG
+#define OPQ_TX_BATCH 16u
+struct opq_tx_slot {
+    uint8_t packet[1500];
+    size_t len;
+    int has_dg;
+    struct qdgram dg;
+    struct sockaddr_storage peer;
+    op_socklen peer_len;
+};
+struct opq_tx_batch {
+    struct opq_tx_slot slots[OPQ_TX_BATCH];
+    struct mmsghdr msgs[OPQ_TX_BATCH];
+    struct iovec iovs[OPQ_TX_BATCH];
+    unsigned head;
+    unsigned count;
+};
+#endif
 struct opq {
     ngtcp2_crypto_conn_ref ref;
     ngtcp2_conn *conn;
@@ -92,6 +116,9 @@ struct opq {
     struct qdgram blocked_dg;
     struct sockaddr_storage blocked_peer;
     op_socklen blocked_peer_len;
+#if FP_QUIC_HAVE_MMSG
+    struct opq_tx_batch *tx_batch;
+#endif
     char error[160];
 };
 static int quic_env_flag(const char *name, int def_val) {
@@ -117,6 +144,11 @@ static int quic_bbr_enabled(void) {
 static int quic_v2_enabled(void) {
     return quic_env_flag("FASTP2P_QUIC_V2", 1);
 }
+#if FP_QUIC_HAVE_MMSG
+static int quic_sendmmsg_enabled(void) {
+    return quic_env_flag("FASTP2P_QUIC_SENDMMSG", 1);
+}
+#endif
 static int opq_version_supported(uint32_t version) {
     return version == NGTCP2_PROTO_VER_V1 || version == NGTCP2_PROTO_VER_V2;
 }
@@ -670,6 +702,12 @@ static int reset_server_handshake(opq *q) {
     q->blocked_len = 0;
     q->blocked_has_dg = 0;
     q->blocked_peer_len = 0;
+#if FP_QUIC_HAVE_MMSG
+    if (q->tx_batch) {
+        q->tx_batch->head = 0u;
+        q->tx_batch->count = 0u;
+    }
+#endif
     q->conn_created_ns = 0;
     q->total_acked = 0;
     q->big_tx_acked_snap = 0;
@@ -743,14 +781,110 @@ static int send_packet_to(opq *q, const struct sockaddr *peer, op_socklen peer_l
     }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS))
         return 1;
-    if (n < 0 && errno == EMSGSIZE && q->tx_mtu > OPQ_MTU_FALLBACK) {
-        q->tx_mtu = OPQ_MTU_FALLBACK;
+    if (n < 0 && errno == EMSGSIZE &&
+        (q->tx_mtu > OPQ_MTU_FALLBACK || len > OPQ_MTU_FALLBACK)) {
+        if (q->tx_mtu > OPQ_MTU_FALLBACK)
+            q->tx_mtu = OPQ_MTU_FALLBACK;
         return 2;
     }
     if (n != (op_ssize)len)
         return fail(q, "QUIC send", 0);
     return 0;
 }
+#if FP_QUIC_HAVE_MMSG
+static void opq_note_sent_slot(opq *q, const struct opq_tx_slot *slot, uint64_t now) {
+    if (q->ready && q->tx_mtu > OPQ_MTU_FALLBACK && !slot->has_dg &&
+        slot->len > OPQ_MTU_FALLBACK && !q->big_tx_active) {
+        q->big_tx_active = 1;
+        q->big_tx_acked_snap = q->total_acked;
+        q->big_tx_sent_ns = now;
+        q->big_tx_pto_streak = 0;
+    }
+}
+static int opq_flush_tx_batch(opq *q, uint64_t now) {
+    struct opq_tx_batch *b = q->tx_batch;
+    if (!b || !b->count)
+        return 0;
+    int saw_emsgsize = 0;
+    int rebind = (!q->server && q->server_rebound);
+    while (b->count > 0u) {
+        if (saw_emsgsize && b->slots[b->head].len > q->tx_mtu) {
+            struct opq_tx_slot *s = &b->slots[b->head];
+            if (s->has_dg && s->dg.len)
+                push_oversized_datagram(q, s->dg.data, s->dg.len);
+            ++b->head;
+            --b->count;
+            if (!b->count)
+                b->head = 0u;
+            continue;
+        }
+        if (!saw_emsgsize && !q->disable_mmsg && b->count > 1u) {
+            unsigned n = b->count;
+            memset(b->msgs, 0, n * sizeof(b->msgs[0]));
+            for (unsigned k = 0; k < n; ++k) {
+                struct opq_tx_slot *s = &b->slots[b->head + k];
+                b->iovs[k].iov_base = s->packet;
+                b->iovs[k].iov_len = s->len;
+                b->msgs[k].msg_hdr.msg_name = rebind ? (void *)&q->peer : (void *)&s->peer;
+                b->msgs[k].msg_hdr.msg_namelen = rebind ? q->peer_len : s->peer_len;
+                b->msgs[k].msg_hdr.msg_iov = &b->iovs[k];
+                b->msgs[k].msg_hdr.msg_iovlen = 1u;
+            }
+            int sent;
+            do {
+                sent = sendmmsg((int)q->fd, b->msgs, n, MSG_DONTWAIT);
+            } while (sent < 0 && errno == EINTR);
+            if (sent > 0) {
+                unsigned done = (unsigned)sent;
+                if (done > n)
+                    done = n;
+                for (unsigned k = 0; k < done; ++k)
+                    opq_note_sent_slot(q, &b->slots[b->head + k], now);
+                b->head += done;
+                b->count -= done;
+                if (!b->count)
+                    b->head = 0u;
+                continue;
+            }
+            int err = sent < 0 ? errno : EAGAIN;
+            if (err == ENOSYS || err == EPERM || err == EACCES) {
+                q->disable_mmsg = 1u;
+                continue;
+            }
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+            if (err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS)
+#else
+            if (err == EAGAIN || err == ENOBUFS)
+#endif
+                return 1;
+        }
+        struct opq_tx_slot *s = &b->slots[b->head];
+        const struct sockaddr *dst = rebind ? (const struct sockaddr *)&q->peer
+                                            : (const struct sockaddr *)&s->peer;
+        op_socklen dlen = rebind ? q->peer_len : s->peer_len;
+        int rv = send_packet_to(q, dst, dlen, s->packet, s->len);
+        if (rv < 0)
+            return -1;
+        if (rv == 1)
+            return 1;
+        if (rv == 2) {
+            saw_emsgsize = 1;
+            q->big_tx_active = 0;
+            q->big_tx_pto_streak = 0;
+            q->big_tx_sent_ns = 0;
+            if (s->has_dg && s->dg.len)
+                push_oversized_datagram(q, s->dg.data, s->dg.len);
+        } else {
+            opq_note_sent_slot(q, s, now);
+        }
+        ++b->head;
+        --b->count;
+        if (!b->count)
+            b->head = 0u;
+    }
+    return saw_emsgsize ? 2 : 0;
+}
+#endif
 int opq_matches_dcid(const opq *q, const uint8_t *packet, size_t length) {
     if (!q || !q->conn || !packet || length < 1 + DIRECT_CID_LEN)
         return 0;
@@ -917,7 +1051,7 @@ static int receive_packets(opq *q) {
         if (!q->rx_scratch)
             return fail(q, "QUIC receive memory", 0);
     }
-#if defined(__linux__)
+#if FP_QUIC_HAVE_MMSG
     if (!q->disable_mmsg) {
         enum { MMSG_BATCH = 16 };
         uint8_t (*bufs)[2048] = (uint8_t (*)[2048])q->rx_scratch;
@@ -925,6 +1059,7 @@ static int receive_packets(opq *q) {
         struct iovec iovs[MMSG_BATCH];
         struct mmsghdr msgs[MMSG_BATCH];
         int err_budget = 16;
+        int mmsg_fallback = 0;
         for (int round = 0; round < OPQ_STEP_BURST / MMSG_BATCH; ++round) {
             memset(msgs, 0, sizeof(msgs));
             for (int b = 0; b < MMSG_BATCH; ++b) {
@@ -945,8 +1080,11 @@ static int receive_packets(opq *q) {
                 }
                 if (errno == EAGAIN || errno == EWOULDBLOCK)
                     return 0;
-                if (errno == ENOSYS || errno == EINVAL)
+                if (errno == ENOSYS || errno == EINVAL || errno == EPERM || errno == EACCES) {
+                    q->disable_mmsg = 1u;
+                    mmsg_fallback = 1;
                     break;
+                }
                 return fail(q, "QUIC receive", 0);
             }
             if (got == 0)
@@ -969,7 +1107,8 @@ static int receive_packets(opq *q) {
             if (got < MMSG_BATCH)
                 return 0;
         }
-        return 0;
+        if (!mmsg_fallback)
+            return 0;
     }
 #endif
     uint8_t *packet = q->rx_scratch;
@@ -1073,12 +1212,32 @@ static int flush_packets(opq *q) {
             q->big_tx_sent_ns = now;
             q->big_tx_pto_streak = 0;
         }
-        if (rv == 2 && q->blocked_has_dg)
-            push_oversized_datagram(q, q->blocked_dg.data, q->blocked_dg.len);
+        if (rv == 2) {
+            q->big_tx_active = 0;
+            q->big_tx_pto_streak = 0;
+            q->big_tx_sent_ns = 0;
+            if (q->blocked_has_dg)
+                push_oversized_datagram(q, q->blocked_dg.data, q->blocked_dg.len);
+        }
         q->blocked_len = 0;
         q->blocked_peer_len = 0;
         q->blocked_has_dg = 0;
     }
+#if FP_QUIC_HAVE_MMSG
+    if (q->tx_batch && q->tx_batch->count > 0u) {
+        int frv = opq_flush_tx_batch(q, now);
+        if (frv < 0)
+            return -1;
+        if (frv == 1)
+            return 0;
+    }
+    int use_tx_batch = !q->disable_mmsg && q->ready && quic_sendmmsg_enabled();
+    if (use_tx_batch && !q->tx_batch) {
+        q->tx_batch = calloc(1, sizeof(*q->tx_batch));
+        if (!q->tx_batch)
+            use_tx_batch = 0;
+    }
+#endif
     int dg_cwnd_blocked = 0;
     int stream_idle = 0;
     uint64_t max_dg_sojourn = UINT64_C(100000000);
@@ -1116,6 +1275,15 @@ static int flush_packets(opq *q) {
         int pick_dg = can_send_dg &&
                       ((q->prio_dg_count > 0 && (!can_send_stream || !p || (i & 3) != 3)) ||
                        !can_send_stream || !p || (i & 1) == 0);
+        uint8_t *out_buf = q->blocked_packet;
+#if FP_QUIC_HAVE_MMSG
+        struct opq_tx_slot *tx_slot = NULL;
+        if (use_tx_batch && !q->disable_mmsg && q->tx_batch &&
+            q->tx_batch->head == 0u && q->tx_batch->count < OPQ_TX_BATCH) {
+            tx_slot = &q->tx_batch->slots[q->tx_batch->count];
+            out_buf = tx_slot->packet;
+        }
+#endif
         if (pick_dg) {
             struct qdgram *dg;
             if (q->prio_dg_count > 0) {
@@ -1151,7 +1319,7 @@ static int flush_packets(opq *q) {
             int dg_accepted = 0;
             uint64_t dg_id = dg->len > OPQ_MTU_FALLBACK - 44u ? 1u : 0u;
             ngtcp2_vec dvec = {dg->data, dg->len};
-            n = ngtcp2_conn_writev_datagram(q->conn, &path.path, &pi, q->blocked_packet, pkt_cap,
+            n = ngtcp2_conn_writev_datagram(q->conn, &path.path, &pi, out_buf, pkt_cap,
                                             &dg_accepted, 0, dg_id, &dvec, 1, now_ns());
             if (n < 0)
                 return fail(q, "QUIC datagram", (int)n);
@@ -1182,7 +1350,7 @@ static int flush_packets(opq *q) {
                     vec.len = 0;
                 }
             }
-            n = ngtcp2_conn_writev_stream(q->conn, &path.path, &pi, q->blocked_packet, pkt_cap,
+            n = ngtcp2_conn_writev_stream(q->conn, &path.path, &pi, out_buf, pkt_cap,
                                           &accepted, 0, sid, &vec, sid >= 0 ? 1 : 0, now_ns());
             if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
                 stream_idle = 1;
@@ -1216,6 +1384,44 @@ static int flush_packets(opq *q) {
                        ? (op_socklen)path.path.remote.addrlen
                        : q->peer_len);
         sync_authenticated_peer(q);
+#if FP_QUIC_HAVE_MMSG
+        if (tx_slot && (size_t)dst_len <= sizeof(tx_slot->peer)) {
+            tx_slot->len = (size_t)n;
+            tx_slot->has_dg = sent_dg ? 1 : 0;
+            if (sent_dg) {
+                if ((size_t)n > OPQ_MTU_FALLBACK && q->tx_mtu > OPQ_MTU_FALLBACK) {
+                    tx_slot->dg.enqueued_ns = sent_dg->enqueued_ns;
+                    tx_slot->dg.len = sent_dg->len;
+                    memcpy(tx_slot->dg.data, sent_dg->data, sent_dg->len);
+                } else {
+                    tx_slot->dg.len = 0u;
+                }
+                pop_tx_dgram(q, sent_prio);
+            } else {
+                tx_slot->dg.len = 0u;
+            }
+            memcpy(&tx_slot->peer, dst, (size_t)dst_len);
+            tx_slot->peer_len = dst_len;
+            ++q->tx_batch->count;
+            int big_probe = q->tx_mtu > OPQ_MTU_FALLBACK && !tx_slot->has_dg &&
+                            (size_t)n > OPQ_MTU_FALLBACK && !q->big_tx_active;
+            if (q->tx_batch->count >= OPQ_TX_BATCH || big_probe) {
+                int frv = opq_flush_tx_batch(q, now_ns());
+                if (frv < 0)
+                    return -1;
+                if (frv == 1)
+                    break;
+                if (frv == 2 && pkt_cap > OPQ_MTU_FALLBACK)
+                    pkt_cap = OPQ_MTU_FALLBACK;
+            }
+            pkt_cap = q->ready && q->tx_mtu >= OPQ_MTU_FALLBACK ? q->tx_mtu : OPQ_MTU_FALLBACK;
+            if (pkt_cap > sizeof(q->blocked_packet))
+                pkt_cap = sizeof(q->blocked_packet);
+            continue;
+        }
+        if (tx_slot)
+            memcpy(q->blocked_packet, tx_slot->packet, (size_t)n);
+#endif
         int rv = send_packet_to(q, dst, dst_len, q->blocked_packet, (size_t)n);
         if (rv < 0)
             return -1;
@@ -1258,12 +1464,19 @@ static int flush_packets(opq *q) {
         if (pkt_cap > sizeof(q->blocked_packet))
             pkt_cap = sizeof(q->blocked_packet);
     }
+#if FP_QUIC_HAVE_MMSG
+    if (q->tx_batch && q->tx_batch->count > 0u) {
+        int frv = opq_flush_tx_batch(q, now_ns());
+        if (frv < 0)
+            return -1;
+    }
+#endif
     struct qchunk *rem_p = q->head;
     while (rem_p && rem_p->sent == rem_p->len)
         rem_p = rem_p->next;
     int more_stream = !stream_idle && rem_p != NULL;
     int more_dg = !dg_cwnd_blocked && q->ready && (q->prio_dg_count > 0 || q->tx_dg_count > 0);
-    q->more_tx = (i == OPQ_STEP_BURST && !q->blocked_len && (more_stream || more_dg)) ? 1 : 0;
+    q->more_tx = (i == OPQ_STEP_BURST && !opq_write_blocked(q) && (more_stream || more_dg)) ? 1 : 0;
     return 0;
 }
 int opq_step(opq *q) {
@@ -1357,7 +1570,13 @@ size_t opq_dgram_queued(const opq *q) {
     return q ? (q->prio_dg_count + q->tx_dg_count) : 0;
 }
 int opq_write_blocked(const opq *q) {
-    return q && q->blocked_len > 0;
+    if (!q)
+        return 0;
+#if FP_QUIC_HAVE_MMSG
+    if (q->tx_batch && q->tx_batch->count > 0u)
+        return 1;
+#endif
+    return q->blocked_len > 0;
 }
 int opq_has_more_tx(const opq *q) {
     return q && q->more_tx;
@@ -1483,5 +1702,8 @@ void opq_free(opq *q) {
     free(q->fb_dgrams);
     free(q->rx);
     free(q->rx_scratch);
+#if FP_QUIC_HAVE_MMSG
+    free(q->tx_batch);
+#endif
     free(q);
 }

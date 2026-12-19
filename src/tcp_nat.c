@@ -1293,7 +1293,7 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
             uint32_t hi = lo + (uint32_t)B - 1u;
             int fit = (lo >= FP_EPHEMERAL_MIN && hi <= FP_EPHEMERAL_MAX && max_p <= hi);
             int dec_aligned = 0;
-            if (B <= 512u && base_1000 >= FP_EPHEMERAL_MIN) {
+            if (B <= 512u && base_1000 >= 1000u) {
                 uint32_t dlo = base_1000 + (((uint32_t)min_p - base_1000) / (uint32_t)B) * (uint32_t)B;
                 uint32_t dhi = dlo + (uint32_t)B - 1u;
                 if (dlo >= FP_EPHEMERAL_MIN && dhi <= FP_EPHEMERAL_MAX && max_p <= dhi &&
