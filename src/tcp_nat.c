@@ -774,6 +774,24 @@ static void cycle_finish(fp_tcp_family *k, uint64_t now) {
             if (best >= 3 && best * 3u >= k->samples * 2u)
                 k->type = FP_NAT_STABLE;
         }
+        int all_same_ip = 1;
+        unsigned exact_local_match = 0;
+        for (unsigned i = 0; i < k->samples; ++i) {
+            if (i > 0 && !op_addr_equal(&k->mapped[i], &k->mapped[0]))
+                all_same_ip = 0;
+            if (k->local_ports[i] >= 1024u && op_addr_port(&k->mapped[i]) == k->local_ports[i])
+                ++exact_local_match;
+        }
+        if (k->type == FP_NAT_DEPENDENT && all_same_ip &&
+            k->samples == 3 && k->destinations >= 2 && exact_local_match >= 2)
+            k->type = FP_NAT_STABLE;
+        if (k->type == FP_NAT_DEPENDENT && all_same_ip &&
+            k->samples == 2 && exact_local_match == 1)
+            k->next_cycle = now + 300 * SECOND;
+        else
+            k->next_cycle = 0;
+    } else {
+        k->next_cycle = 0;
     }
     for (unsigned i = 0; i < FP_TCP_PROBE_MAX; ++i) {
         if (k->held[i] >= 0) op_close(k->held[i]);
@@ -802,7 +820,8 @@ static void cycle_finish(fp_tcp_family *k, uint64_t now) {
             }
         }
     }
-    k->next_cycle = now + (k->type == FP_NAT_UNKNOWN ? 30 : 3600) * SECOND;
+    if (!k->next_cycle)
+        k->next_cycle = now + (k->type == FP_NAT_UNKNOWN ? 30 : 3600) * SECOND;
 }
 int fp_tcp_echo_response_ext(const uint8_t *p, size_t n, op_addr *out, unsigned *obs_ttl_out) {
     if (obs_ttl_out)
@@ -1203,9 +1222,31 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
             }
         }
         unsigned seq_adj = 0;
-        for (size_t i = 1; i < un; ++i)
-            if ((uint32_t)sorted_p[i] - (uint32_t)sorted_p[i - 1] <= 2u)
+        uint32_t max_sorted_gap = 0;
+        for (size_t i = 1; i < un; ++i) {
+            uint32_t sg = (uint32_t)sorted_p[i] - (uint32_t)sorted_p[i - 1];
+            if (sg <= 2u)
                 ++seq_adj;
+            if (sg > max_sorted_gap)
+                max_sorted_gap = sg;
+        }
+        if (un >= 4u && span <= (uint32_t)(un * 3u) && max_sorted_gap <= 6u &&
+            (un == 4u ? (seq_adj == 3u || (seq_adj == 2u && span <= 8u && max_sorted_gap <= 4u))
+                      : seq_adj >= un - 2u)) {
+            int32_t dir = (ports[0] == max_p && ports[n - 1] < ports[0]) ? -1 : 1;
+            int16_t err = clamp_i16((int32_t)span * 2 + 4, FP_DRIFT_ERR_MIN, FP_DRIFT_ERR_MAX);
+            out->kind = FP_TCP_MAP_DRIFT;
+            out->step = dir;
+            if (dir > 0) {
+                out->err_lo = 0;
+                out->err_hi = err;
+            } else {
+                out->err_lo = (int16_t)(-err);
+                out->err_hi = 0;
+            }
+            out->confidence = n >= 5u ? 80 : 70;
+            return 0;
+        }
         int split_seq_queues = 0;
         if (un >= 4 && span >= 512u) {
             size_t cl_start = 0;
@@ -1263,6 +1304,26 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
                     dec_aligned = 1;
                 }
             }
+            if (!fit && B <= 512u && min_p > FP_EPHEMERAL_MIN) {
+                uint32_t olo = (((uint32_t)min_p - 1u) & ~((uint32_t)B - 1u)) + 1u;
+                uint32_t ohi = olo + (uint32_t)B - 1u;
+                if (olo >= FP_EPHEMERAL_MIN && ohi <= FP_EPHEMERAL_MAX && max_p <= ohi) {
+                    lo = olo;
+                    hi = ohi;
+                    fit = 1;
+                    dec_aligned = 1;
+                }
+            }
+            if (!fit && B == 128u) {
+                uint32_t d125_lo = ((uint32_t)min_p / 125u) * 125u;
+                uint32_t d125_hi = d125_lo + 124u;
+                if (d125_lo >= FP_EPHEMERAL_MIN && d125_hi <= FP_EPHEMERAL_MAX && max_p <= d125_hi) {
+                    lo = d125_lo;
+                    hi = d125_hi;
+                    fit = 1;
+                    dec_aligned = 1;
+                }
+            }
             if (fit) {
                 if (!dec_aligned && n < 6 && span < (uint32_t)(B / 3u) &&
                     !(B == 128u && seq_adj >= 2u && span >= 32u) &&
@@ -1306,7 +1367,7 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
                 out->kind = FP_TCP_MAP_PBA_BLOCK;
                 out->block_lo = (uint16_t)lo;
                 out->block_hi = (uint16_t)hi;
-                out->block_size = B;
+                out->block_size = (uint16_t)(hi - lo + 1u);
                 out->confidence = n >= 6 ? 85 : 70;
                 return 0;
             }
