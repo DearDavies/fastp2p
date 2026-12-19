@@ -596,19 +596,48 @@ static void slot_launch(fp_tcp_family *k, int family, uint64_t now) {
     unsigned index = k->next_target++;
     op_addr bind_to;
     memset(&bind_to, 0, sizeof(bind_to));
-    if (k->source.len) {
-        bind_to = k->source;
-    } else if (!k->fresh_source && k->source_port) {
-        if (op_addr_from_text(&bind_to, family == OP_FAM_V6 ? "::" : "0.0.0.0", k->source_port))
+    s->fd = -1;
+    if (k->source.len || (!k->fresh_source && k->source_port) || family != OP_FAM_V4) {
+        if (k->source.len) {
+            bind_to = k->source;
+        } else if (!k->fresh_source && k->source_port) {
+            if (op_addr_from_text(&bind_to, family == OP_FAM_V6 ? "::" : "0.0.0.0", k->source_port))
+                return;
+        } else if (op_addr_from_text(&bind_to, family == OP_FAM_V6 ? "::" : "0.0.0.0", 0)) {
             return;
-    } else if (op_addr_from_text(&bind_to, family == OP_FAM_V6 ? "::" : "0.0.0.0", 0)) {
-        return;
-    }
-    s->fd = op_socket_open(op_index_family(family), SOCK_STREAM, 0);
-    v6_only(s->fd, family);
-    if (s->fd < 0 || op_reuse_socket(s->fd) || op_bind(s->fd, &bind_to.u.sa, bind_to.len)) {
-        if (s->fd >= 0) { op_close(s->fd); s->fd = -1; }
-        return;
+        }
+        s->fd = op_socket_open(op_index_family(family), SOCK_STREAM, 0);
+        v6_only(s->fd, family);
+        if (s->fd < 0 || op_reuse_socket(s->fd) || op_bind(s->fd, &bind_to.u.sa, bind_to.len)) {
+            if (s->fd >= 0) { op_close(s->fd); s->fd = -1; }
+            return;
+        }
+    } else {
+        for (unsigned tr = 0; tr < 4u && s->fd < 0; ++tr) {
+            uint16_t rraw = 0;
+            if (RAND_bytes((unsigned char *)&rraw, sizeof(rraw)) != 1)
+                break;
+            uint16_t hp = (uint16_t)(42000u + (unsigned)(rraw % 13001u));
+            if (op_addr_from_text(&bind_to, "0.0.0.0", hp))
+                continue;
+            op_socket cand = op_socket_open(op_index_family(family), SOCK_STREAM, 0);
+            if (cand < 0)
+                break;
+            if (!op_reuse_socket(cand) && !op_bind(cand, &bind_to.u.sa, bind_to.len)) {
+                s->fd = cand;
+                break;
+            }
+            op_close(cand);
+        }
+        if (s->fd < 0) {
+            if (op_addr_from_text(&bind_to, "0.0.0.0", 0))
+                return;
+            s->fd = op_socket_open(op_index_family(family), SOCK_STREAM, 0);
+            if (s->fd < 0 || op_reuse_socket(s->fd) || op_bind(s->fd, &bind_to.u.sa, bind_to.len)) {
+                if (s->fd >= 0) { op_close(s->fd); s->fd = -1; }
+                return;
+            }
+        }
     }
     {
         op_addr bound;
@@ -1177,9 +1206,48 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
         for (size_t i = 1; i < un; ++i)
             if ((uint32_t)sorted_p[i] - (uint32_t)sorted_p[i - 1] <= 2u)
                 ++seq_adj;
+        int split_seq_queues = 0;
+        if (un >= 4 && span >= 512u) {
+            size_t cl_start = 0;
+            unsigned cl_total = 0, tight_cl = 0;
+            uint32_t max_gap = 0;
+            for (size_t i = 1; i <= un; ++i) {
+                uint32_t gap = (i < un) ? ((uint32_t)sorted_p[i] - (uint32_t)sorted_p[i - 1]) : 0u;
+                if (i == un || gap >= 512u) {
+                    if (i < un && gap > max_gap)
+                        max_gap = gap;
+                    size_t cl_end = i - 1;
+                    size_t cl_cnt = cl_end - cl_start + 1;
+                    uint32_t cl_span = (uint32_t)sorted_p[cl_end] - (uint32_t)sorted_p[cl_start];
+                    unsigned cl_adj = 0;
+                    uint32_t cl_max_d = 0;
+                    for (size_t j = cl_start + 1; j <= cl_end; ++j) {
+                        uint32_t d = (uint32_t)sorted_p[j] - (uint32_t)sorted_p[j - 1];
+                        if (d <= 2u)
+                            ++cl_adj;
+                        if (d > cl_max_d)
+                            cl_max_d = d;
+                    }
+                    ++cl_total;
+                    if (cl_cnt >= 2) {
+                        if (un < 6) {
+                            if (cl_span <= 32u && cl_max_d <= 2u)
+                                ++tight_cl;
+                        } else if (cl_span <= 64u && cl_adj >= 1u && cl_max_d <= 16u) {
+                            ++tight_cl;
+                        }
+                    }
+                    cl_start = i;
+                }
+            }
+            if (cl_total >= 2u && tight_cl == cl_total && max_gap >= 512u)
+                split_seq_queues = 1;
+        }
         uint32_t base_1000 = ((uint32_t)min_p / 1000u) * 1000u;
         for (size_t k = 0; k < sizeof(pba_sizes) / sizeof(pba_sizes[0]); ++k) {
             uint16_t B = pba_sizes[k];
+            if (split_seq_queues && B >= 1024u)
+                continue;
             uint32_t lo = (uint32_t)min_p & ~((uint32_t)B - 1u);
             uint32_t hi = lo + (uint32_t)B - 1u;
             int fit = (lo >= FP_EPHEMERAL_MIN && hi <= FP_EPHEMERAL_MAX && max_p <= hi);
@@ -1243,7 +1311,7 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
                 return 0;
             }
         }
-        if (span <= FP_PBA_MAX_SPAN) {
+        if (!split_seq_queues && span <= FP_PBA_MAX_SPAN) {
             uint32_t pad = span / 2u < 64u ? 64u : span / 2u;
             uint32_t lo = min_p > FP_EPHEMERAL_MIN + pad ? (uint32_t)min_p - pad : FP_EPHEMERAL_MIN;
             uint32_t hi = (uint32_t)max_p + pad <= FP_EPHEMERAL_MAX ? (uint32_t)max_p + pad
@@ -1407,6 +1475,7 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
     unsigned valid_samples = 0;
     unsigned cluster_switches = 0;
     int prev_placed = -1;
+    uint16_t prev_p = 0, switch_from_p = 0, switch_to_p = 0;
     op_addr first_ip = {0};
     op_addr all_dests[FP_TCP_PROBE_MAX];
     unsigned total_dests = 0;
@@ -1454,9 +1523,15 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
             cl[placed].lo = cl[placed].hi = p;
         }
         ++valid_samples;
-        if (prev_placed >= 0 && placed != prev_placed)
+        if (prev_placed >= 0 && placed != prev_placed) {
             ++cluster_switches;
+            if (cluster_switches == 1u) {
+                switch_from_p = prev_p;
+                switch_to_p = p;
+            }
+        }
         prev_placed = placed;
+        prev_p = p;
         int seen_cl = 0;
         for (unsigned d = 0; d < cl[placed].dest_count; ++d) {
             if (op_addr_equal(dest, &cl[placed].dests[d])) {
@@ -1521,8 +1596,11 @@ fp_tcp_family *fp_tcp_subpool_sample_start(const fp_tcp_family *catalog, const o
     if (ccount < 2u || ccount > 8u || max_p <= min_p || (unsigned)(max_p - min_p) <= 1024u ||
         total_dests < ccount + 2u)
         return NULL;
-    if (ccount == 2u && cluster_switches == 1u && valid_samples >= 8u &&
-        (unsigned)(cl[0].hi - cl[0].lo) < 128u && (unsigned)(cl[1].hi - cl[1].lo) < 128u)
+    if (ccount == 2u && cluster_switches == 1u &&
+        (unsigned)(cl[0].hi - cl[0].lo) < 128u && (unsigned)(cl[1].hi - cl[1].lo) < 128u &&
+        (valid_samples >= 8u ||
+         (valid_samples >= 4u && switch_from_p >= 1024u && switch_to_p >= 1024u &&
+          (switch_from_p & 63u) >= 61u && (switch_to_p & 63u) <= 2u)))
         return NULL;
     unsigned multi_dest_clusters = 0;
     for (unsigned c = 0; c < ccount; ++c) {
