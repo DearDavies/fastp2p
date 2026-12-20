@@ -1296,9 +1296,10 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
             if (B <= 512u && base_1000 >= 1000u) {
                 uint32_t dlo = base_1000 + (((uint32_t)min_p - base_1000) / (uint32_t)B) * (uint32_t)B;
                 uint32_t dhi = dlo + (uint32_t)B - 1u;
-                if (dlo >= FP_EPHEMERAL_MIN && dhi <= FP_EPHEMERAL_MAX && max_p <= dhi &&
+                uint32_t eff_lo = (dlo == 1000u && dhi >= FP_EPHEMERAL_MIN) ? FP_EPHEMERAL_MIN : dlo;
+                if (eff_lo >= FP_EPHEMERAL_MIN && dhi <= FP_EPHEMERAL_MAX && max_p <= dhi &&
                     (!fit || (dlo == base_1000 && lo < base_1000 && (uint32_t)min_p - dlo <= 16u))) {
-                    lo = dlo;
+                    lo = eff_lo;
                     hi = dhi;
                     fit = 1;
                     dec_aligned = 1;
@@ -1331,11 +1332,11 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
                     uint16_t B2 = pba_sizes[k + 1];
                     uint32_t lo2 = (uint32_t)min_p & ~((uint32_t)B2 - 1u);
                     uint32_t hi2 = lo2 + (uint32_t)B2 - 1u;
-                    if (base_1000 >= FP_EPHEMERAL_MIN && B2 == 256u &&
+                    if (base_1000 >= 1000u && B2 == 256u &&
                         min_p >= base_1000 && max_p <= base_1000 + 255u &&
                         (max_p > hi2 || min_p - base_1000 < 64u)) {
                         B = 256u;
-                        lo = base_1000;
+                        lo = base_1000 < FP_EPHEMERAL_MIN ? FP_EPHEMERAL_MIN : base_1000;
                         hi = base_1000 + 255u;
                     } else if (lo2 >= FP_EPHEMERAL_MIN && hi2 <= FP_EPHEMERAL_MAX && max_p <= hi2) {
                         B = B2;

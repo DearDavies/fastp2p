@@ -17,6 +17,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -36,8 +37,11 @@ public final class FastP2PService extends VpnService {
     static volatile boolean vpnPermissionPending;
     static volatile String lastError = "";
     static volatile long connectedAtMs;
+    private static final long RECONFIGURE_DEBOUNCE_MS = 300L;
     private final AtomicBoolean stopping = new AtomicBoolean();
     private final AtomicBoolean reconfigure = new AtomicBoolean();
+    private final AtomicLong reconfigureAt = new AtomicLong();
+    private volatile String reconfigureReason = "";
     private final AtomicBoolean workerExiting = new AtomicBoolean();
     private static final AtomicBoolean UPDATE_IN_PROGRESS = new AtomicBoolean();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -231,7 +235,7 @@ public final class FastP2PService extends VpnService {
         running = true; state = 1; status = "正在连接网关";
         lastError = ""; nodeName = ""; sdwanIp = ""; publicPort = 0;
         dnsMountedLive = false; tunMode = ""; vpnPermissionPending = false; connectedAtMs = 0L;
-        stopping.set(false); reconfigure.set(false); workerExiting.set(false);
+        stopping.set(false); reconfigure.set(false); reconfigureAt.set(0L); reconfigureReason = ""; workerExiting.set(false);
         explicitStop = false;
         enterForeground();
         worker = new Thread(() -> runClient(effectiveEnrollment, migrate, userInitiated), "fastp2p-owner");
@@ -255,6 +259,8 @@ public final class FastP2PService extends VpnService {
                     if (pendingStartIntent == null)
                         pendingStartIntent = new Intent(this, FastP2PService.class);
                 } else {
+                    reconfigureReason = "reconfigure";
+                    reconfigureAt.set(Math.max(1L, SystemClock.elapsedRealtime() + RECONFIGURE_DEBOUNCE_MS));
                     reconfigure.set(true);
                 }
                 return START_STICKY;
@@ -411,13 +417,34 @@ public final class FastP2PService extends VpnService {
                 long lastInfoSync = 0;
                 int lastSyncedState = -1;
                 while (!stopping.get()) {
-                    if (reconfigure.getAndSet(false) ||
-                            (managedReloadAt != 0 && SystemClock.elapsedRealtime() >= managedReloadAt)) {
+                    long loopNow = SystemClock.elapsedRealtime();
+                    long dueReconfigure = 0L;
+                    boolean doReconfigure = false;
+                    if (reconfigure.get()) {
+                        dueReconfigure = reconfigureAt.get();
+                        doReconfigure = loopNow >= dueReconfigure;
+                    }
+                    boolean doManagedReload = managedReloadAt != 0 && loopNow >= managedReloadAt;
+                    if (doReconfigure || doManagedReload) {
+                        String why = "managed-config-reload";
+                        if (doReconfigure) {
+                            String reason = reconfigureReason;
+                            why = (reason != null && !reason.isEmpty()) ? reason : "reconfigure";
+                            reconfigureReason = "";
+                            if (reconfigureAt.compareAndSet(dueReconfigure, 0L)) {
+                                reconfigure.set(false);
+                                if (reconfigureAt.get() != 0L)
+                                    reconfigure.set(true);
+                            }
+                        }
+                        AppLog.info(this, "client restart triggered: " + why);
                         restart = true;
                         break;
                     }
                     int step = NativeClient.step(handle);
                     restart = step == NativeClient.STEP_RESTART_REQUESTED;
+                    if (restart)
+                        AppLog.info(this, "client restart triggered: native-restart");
                     if (step != 0 && !restart) throw new IllegalStateException();
                     long syncNow = SystemClock.elapsedRealtime();
                     int curState = state;
@@ -509,6 +536,8 @@ public final class FastP2PService extends VpnService {
                 worker = null;
                 Intent next = pendingStartIntent;
                 pendingStartIntent = null;
+                reconfigureAt.set(0L);
+                reconfigureReason = "";
                 boolean wantReconfigure = reconfigure.getAndSet(false);
                 if (next == null && wantReconfigure && !explicitStop && SecretStore.enrolled(this)) {
                     next = new Intent(this, FastP2PService.class);
@@ -547,5 +576,9 @@ public final class FastP2PService extends VpnService {
         if (type == 0) main.post(() -> { if (running && canNotify()) getSystemService(NotificationManager.class).notify(1, notification(true)); });
     }
     @Override public void onDestroy() { stopping.set(true); super.onDestroy(); }
-    @Override public void onRevoke() { reconfigure.set(true); }
+    @Override public void onRevoke() {
+        reconfigureReason = "vpn-revoked";
+        reconfigureAt.set(1L);
+        reconfigure.set(true);
+    }
 }

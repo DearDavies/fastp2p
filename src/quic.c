@@ -847,7 +847,7 @@ static int opq_flush_tx_batch(opq *q, uint64_t now) {
                 continue;
             }
             int err = sent < 0 ? errno : EAGAIN;
-            if (err == ENOSYS || err == EPERM || err == EACCES) {
+            if (err == ENOSYS || err == EPERM || err == EACCES || err == EINVAL) {
                 q->disable_mmsg = 1u;
                 continue;
             }
