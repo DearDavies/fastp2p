@@ -9,9 +9,9 @@
 #define FP_SDWAN_MTU 1280
 #define FP_SDWAN_LOCAL (-1)
 #define FP_SDWAN_NO_ROUTE (-2)
-#define FP_SDWAN_MAX_PEERS 32
-#define FP_SDWAN_MAX_ROUTES 128
-#define FP_SDWAN_ROUTE_CACHE 64
+#define FP_SDWAN_MAX_PEERS 64
+#define FP_SDWAN_MAX_ROUTES 256
+#define FP_SDWAN_ROUTE_CACHE 256
 #define FP_SDWAN_SHARED_METRIC_WIN 500u
 #define FP_SDWAN_SHARED_METRIC_LINUX 2048u
 #define FP_SDWAN_PEER_LAN_MAX 8
@@ -100,9 +100,12 @@ typedef struct {
     fp_sdwan_route routes[FP_SDWAN_MAX_ROUTES];
     unsigned route_count;
     int routes_sorted;
-    uint32_t route_cache_ip[FP_SDWAN_ROUTE_CACHE];
-    int route_cache_owner[FP_SDWAN_ROUTE_CACHE];
-    unsigned char route_cache_valid[FP_SDWAN_ROUTE_CACHE];
+    uint32_t route_cache_ip[FP_SDWAN_ROUTE_CACHE][2];
+    int route_cache_owner[FP_SDWAN_ROUTE_CACHE][2];
+    unsigned char route_cache_valid[FP_SDWAN_ROUTE_CACHE][2];
+    unsigned char route_cache_rr[FP_SDWAN_ROUTE_CACHE];
+    int16_t vnet_host_owner[256];
+    unsigned char vnet_host_valid;
 } fp_sdwan;
 
 int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_len);

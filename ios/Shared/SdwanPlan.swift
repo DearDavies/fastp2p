@@ -33,7 +33,7 @@ struct SdwanPlan {
         }
         self.exportingSubnet = !localRoutes.isEmpty
 
-        guard let peers = config["Peers"] as? [[String: Any]], !peers.isEmpty, peers.count <= 32 else {
+        guard let peers = config["Peers"] as? [[String: Any]], !peers.isEmpty, peers.count <= 64 else {
             throw NSError(domain: "FastP2P.Sdwan", code: 2, userInfo: [NSLocalizedDescriptionKey: "SD-WAN 对端列表无效"])
         }
 
@@ -68,7 +68,7 @@ struct SdwanPlan {
                 }
             }
         }
-        if parsedRoutes.count > 127 {
+        if parsedRoutes.count > 255 {
             throw NSError(domain: "FastP2P.Sdwan", code: 3, userInfo: [NSLocalizedDescriptionKey: "SD-WAN 路由数量过多"])
         }
 

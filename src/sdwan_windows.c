@@ -1131,6 +1131,9 @@ int fp_sdwan_sync_routes(fp_sdwan *state) {
             if (local_conflict) {
                 if (!state->route_skipped[i]) {
                     state->route_skipped[i] = 1;
+                    if (route->bits == 32u && state->subnet_bits >= 24u && state->subnet_bits <= 30u &&
+                        (route->network & (~UINT32_C(0) << (32u - state->subnet_bits))) == state->subnet)
+                        state->vnet_host_valid = 0;
                     memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
                 }
                 continue;

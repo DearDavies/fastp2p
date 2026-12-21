@@ -18,7 +18,9 @@ import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
@@ -56,11 +58,14 @@ final class SdwanTun implements AutoCloseable {
             }
             exportingSubnet = !localRoutes.isEmpty();
             List<String> skippedRoutes = new ArrayList<>();
+            Set<String> seenRoutes = new LinkedHashSet<>();
             JSONArray peers = config.getJSONArray("Peers");
-            if (peers.length() == 0 || peers.length() > 32) throw new IllegalArgumentException("对端节点数量无效");
+            if (peers.length() == 0 || peers.length() > 64) throw new IllegalArgumentException("对端节点数量无效");
             for (int i = 0; i < peers.length(); ++i) {
                 JSONObject peer = peers.getJSONObject(i);
-                routes.add(ipv4(peer.getString("Address")) + "/32");
+                String hostRoute = ipv4(peer.getString("Address")) + "/32";
+                if (seenRoutes.add(hostRoute))
+                    routes.add(hostRoute);
                 JSONArray networks = peer.optJSONArray("Routes");
                 if (networks != null) {
                     for (int j = 0; j < networks.length(); ++j) {
@@ -69,11 +74,12 @@ final class SdwanTun implements AutoCloseable {
                             skippedRoutes.add(cidr);
                             continue;
                         }
-                        routes.add(cidr);
+                        if (seenRoutes.add(cidr))
+                            routes.add(cidr);
                     }
                 }
             }
-            if (routes.size() > 127) throw new IllegalArgumentException("路由数量过多");
+            if (routes.size() > 255) throw new IllegalArgumentException("路由数量过多");
             String parsedDns = null;
             boolean routed = false;
             if (!config.optBoolean("IgnoreDNS", false) && config.has("DNS") && !config.isNull("DNS")) {

@@ -809,14 +809,16 @@ static void cycle_finish(fp_tcp_family *k, uint64_t now) {
     k->phase = 0;
     k->measured_at = now;
     k->addr_only_dep = 0;
-    for (unsigned i = 0; i < k->collected && !k->addr_only_dep; ++i) {
-        for (unsigned j = i + 1; j < k->collected; ++j) {
-            if (op_addr_equal(&k->target_used[i], &k->target_used[j]) &&
-                op_addr_port(&k->target_used[i]) != op_addr_port(&k->target_used[j])) {
-                if (op_addr_equal(&k->mapped[i], &k->mapped[j]) &&
-                    op_addr_port(&k->mapped[i]) == op_addr_port(&k->mapped[j]))
-                    k->addr_only_dep = 1;
-                break;
+    if (k->type == FP_NAT_DEPENDENT) {
+        for (unsigned i = 0; i < k->collected && !k->addr_only_dep; ++i) {
+            for (unsigned j = i + 1; j < k->collected; ++j) {
+                if (op_addr_equal(&k->target_used[i], &k->target_used[j]) &&
+                    op_addr_port(&k->target_used[i]) != op_addr_port(&k->target_used[j])) {
+                    if (op_addr_equal(&k->mapped[i], &k->mapped[j]) &&
+                        op_addr_port(&k->mapped[i]) == op_addr_port(&k->mapped[j]))
+                        k->addr_only_dep = 1;
+                    break;
+                }
             }
         }
     }

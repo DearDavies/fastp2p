@@ -191,7 +191,7 @@ static int receive(const char *fields,uint64_t revision,void *user) {
         fprintf(stderr, "%s\n", note);
         fp_client_event(client, note);
     }
-    if(!sync_state.path[0]||!sync_state.active||sync_state.reload||strlen(fields)>65536) {
+    if(!sync_state.path[0]||!sync_state.active||sync_state.reload||strlen(fields)>262144) {
         char note[192];
         snprintf(note, sizeof(note), "config: push dropped (%s) revision=%llu",
                  !sync_state.path[0] ? "no profile path" :
