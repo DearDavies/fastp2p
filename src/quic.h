@@ -6,16 +6,11 @@
 
 typedef struct opq opq;
 #define OPQ_DIRECT_ID_LEN 8
-#define OPQ_PROTO_VER_V1 UINT32_C(0x00000001)
 #define OPQ_PROTO_VER_V2 UINT32_C(0x6b3343cf)
 opq *opq_new(op_socket fd, const struct sockaddr *peer, op_socklen peer_len, int server,
              const char *tls_host);
-opq *opq_new_ex(op_socket fd, const struct sockaddr *peer, op_socklen peer_len, int server,
-                const char *tls_host, int quic_v2);
 opq *opq_dial_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len,
                       const uint8_t id[OPQ_DIRECT_ID_LEN], const char *tls_host);
-opq *opq_dial_listener_ex(op_socket fd, const struct sockaddr *peer, op_socklen peer_len,
-                          const uint8_t id[OPQ_DIRECT_ID_LEN], const char *tls_host, int quic_v2);
 opq *opq_accept_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len);
 void opq_set_expected_id(opq *q, const uint8_t id[OPQ_DIRECT_ID_LEN]);
 int opq_is_initial(const uint8_t *packet, size_t length);

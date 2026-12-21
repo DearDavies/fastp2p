@@ -1318,8 +1318,11 @@ int fp_tcp_classify_ports(const uint16_t *ports, size_t n, uint8_t addr_only_dep
             if (!fit && B == 128u) {
                 uint32_t d125_lo = ((uint32_t)min_p / 125u) * 125u;
                 uint32_t d125_hi = d125_lo + 124u;
-                if (d125_lo >= FP_EPHEMERAL_MIN && d125_hi <= FP_EPHEMERAL_MAX && max_p <= d125_hi) {
-                    lo = d125_lo;
+                uint32_t eff_lo = (d125_lo == 1000u && d125_hi >= FP_EPHEMERAL_MIN)
+                                      ? FP_EPHEMERAL_MIN
+                                      : d125_lo;
+                if (eff_lo >= FP_EPHEMERAL_MIN && d125_hi <= FP_EPHEMERAL_MAX && max_p <= d125_hi) {
+                    lo = eff_lo;
                     hi = d125_hi;
                     fit = 1;
                     dec_aligned = 1;
