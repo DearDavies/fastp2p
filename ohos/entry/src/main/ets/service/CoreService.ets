@@ -116,6 +116,7 @@ export class CoreService {
       this.removeFile(LOCK_FILE);
       this.removeFile(CORE_CHECK_REQUEST_FILE);
       this.removeFile(RECONFIGURE_REQUEST_FILE);
+      await SecretStore.clearPendingLaunch(this.context);
 
       const pendingStatus = createEmptyCoreStatus();
       pendingStatus.running = true;
@@ -125,6 +126,15 @@ export class CoreService {
       pendingStatus.requestId = requestId;
       pendingStatus.lifecycleState = 'requested';
       CoreStatusStore.write(this.context, pendingStatus);
+
+      // Persist launch parameters encrypted via HUKS because HarmonyOS can strip
+      // want.parameters on the first startVpnExtensionAbility() consent flow.
+      await SecretStore.savePendingLaunch(this.context, {
+        token,
+        migrate,
+        userInitiated,
+        requestId
+      });
 
       await vpnExtension.startVpnExtensionAbility({
         deviceId: '',
@@ -165,6 +175,7 @@ export class CoreService {
       this.removeFile(LOCK_FILE);
       this.removeFile(CORE_CHECK_REQUEST_FILE);
       this.removeFile(RECONFIGURE_REQUEST_FILE);
+      await SecretStore.clearPendingLaunch(this.context);
 
       const stopped = createEmptyCoreStatus();
       stopped.status = '已停止';

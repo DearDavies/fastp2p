@@ -130,8 +130,21 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
       return;
     }
 
-    const tokenParam = want !== undefined ? this.readStringParam(want, 'token') : '';
-    const migrateParam = want !== undefined ? this.readBooleanParam(want, 'migrate') : false;
+    let tokenParam = want !== undefined ? this.readStringParam(want, 'token') : '';
+    let migrateParam = want !== undefined ? this.readBooleanParam(want, 'migrate') : false;
+    const pendingLaunch = await SecretStore.consumePendingLaunch(this.context);
+    if (pendingLaunch !== undefined) {
+      if (tokenParam.length === 0 && pendingLaunch.token.length > 0) {
+        tokenParam = pendingLaunch.token;
+        migrateParam = pendingLaunch.migrate;
+        this.userInitiated = pendingLaunch.userInitiated;
+      }
+      if (this.readRawRequestId(want) === 0 && pendingLaunch.requestId > 0) {
+        this.requestId = pendingLaunch.requestId;
+        this.statusSnapshot.requestId = this.requestId;
+        this.flushStatus();
+      }
+    }
 
     this.pendingBootstrap = undefined;
     if (tokenParam.length > 0) {
@@ -163,6 +176,9 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
     const gwIdentity = this.pendingBootstrap !== undefined ? this.pendingBootstrap.fingerprint : secret.gatewayIdentity;
 
     const enrollment = JSON.parse(rawConfigStr) as EnrollmentConfigJson;
+    if (!enrollment.network.NodeHint || enrollment.network.NodeHint.toLowerCase() === 'localhost') {
+      enrollment.network.NodeHint = Bootstrap.resolveDeviceNodeHint(enrollment.network.DeviceID);
+    }
     this.enrollmentConfig = enrollment;
     const caPath = enrollment.CACertBuiltin !== undefined && enrollment.CACertBuiltin.length > 0
       ? ''
@@ -758,9 +774,14 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
     }
   }
 
+  private readRawRequestId(want?: Want): number {
+    const raw = want?.parameters?.['requestId'];
+    return typeof raw === 'number' && raw > 0 ? raw : 0;
+  }
+
   private readRequestId(want: Want): number {
-    const raw = want.parameters?.['requestId'];
-    return typeof raw === 'number' ? raw : Date.now();
+    const raw = this.readRawRequestId(want);
+    return raw > 0 ? raw : Date.now();
   }
 
   private readStringParam(want: Want, key: string): string {

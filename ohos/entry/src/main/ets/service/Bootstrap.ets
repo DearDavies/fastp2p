@@ -1,4 +1,5 @@
 import common from '@ohos.app.ability.common';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
@@ -19,6 +20,7 @@ interface BootstrapGateway {
 export interface NetworkConfigJson {
   AutoNode: boolean;
   DeviceID: string;
+  NodeHint?: string;
   ServerHost: string;
   ServerPort: number;
   Token: number;
@@ -62,6 +64,73 @@ export class Bootstrap {
       hex += out.data[i].toString(16).padStart(2, '0');
     }
     return hex;
+  }
+
+  static sanitizeNodeHint(raw: string): string {
+    let out = '';
+    let prevDash = false;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw.charAt(i);
+      const isAlnum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+        (ch >= '0' && ch <= '9') || ch === '_';
+      if (isAlnum) {
+        out += ch;
+        prevDash = false;
+      } else if ((ch === '-' || ch === ' ' || ch === '.') && !prevDash && out.length > 0) {
+        out += '-';
+        prevDash = true;
+      }
+    }
+    while (out.endsWith('-')) {
+      out = out.substring(0, out.length - 1);
+    }
+    return out;
+  }
+
+  static resolveDeviceNodeHint(deviceId: string): string {
+    const candidates: string[] = [];
+    try {
+      const localName = native.getLocalDeviceName().trim();
+      if (localName.length > 0) {
+        candidates.push(localName);
+      }
+    } catch (_) {
+    }
+    if (deviceInfo.marketName && deviceInfo.marketName.trim().length > 0) {
+      candidates.push(deviceInfo.marketName.trim());
+    }
+    if (deviceInfo.productModel && deviceInfo.productModel.trim().length > 0) {
+      candidates.push(deviceInfo.productModel.trim());
+    }
+    candidates.push('HarmonyOS-device');
+
+    let chosen = '';
+    for (const raw of candidates) {
+      const lower = raw.toLowerCase();
+      if (lower === 'default' || lower === 'localhost') {
+        continue;
+      }
+      const clean = Bootstrap.sanitizeNodeHint(raw);
+      const cleanLower = clean.toLowerCase();
+      if (clean.length >= 3 && cleanLower !== 'default' && cleanLower !== 'localhost') {
+        chosen = clean;
+        break;
+      }
+    }
+    if (chosen.length === 0) {
+      chosen = 'HarmonyOS-device';
+    }
+    if (chosen.length > 31) {
+      chosen = chosen.substring(0, 31);
+      while (chosen.endsWith('-')) {
+        chosen = chosen.substring(0, chosen.length - 1);
+      }
+    }
+    if (chosen.length < 8) {
+      const suffix = deviceId.length > 0 ? deviceId : '00000000';
+      chosen = `${chosen}-${suffix}`.substring(0, Math.min(31, Math.max(8, chosen.length + 5)));
+    }
+    return chosen;
   }
 
   static resolveSystemCa(customCa: string): string {
@@ -123,6 +192,7 @@ export class Bootstrap {
     const network: NetworkConfigJson = {
       AutoNode: true,
       DeviceID: identity,
+      NodeHint: Bootstrap.resolveDeviceNodeHint(identity),
       ServerHost: host,
       ServerPort: port,
       Token: 0

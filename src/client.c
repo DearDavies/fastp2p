@@ -32058,7 +32058,7 @@ static void connect_gateway(fastp2p_client *c) {
              c->tcp_nat.family[OP_FAM_V4].type, c->families_wanted);
     if (c->automatic_node) {
         char hostname[32];
-        node_base(hostname, c->hostname);
+        node_base(hostname, c->node_hint[0] ? c->node_hint : c->hostname);
         size_t used = strlen(c->path);
         snprintf(c->path + used, sizeof(c->path) - used, "&autonode=1&deviceid=%s&hostname=%s",
                  c->device_id, hostname);

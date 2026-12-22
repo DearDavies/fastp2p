@@ -9,7 +9,15 @@ const IV_BYTES = 12;
 const TAG_BYTES = 16;
 const CONFIG_DIR = 'fastp2p';
 const CONFIG_FILE = 'config.conf';
+const PENDING_LAUNCH_FILE = 'pending_launch.conf';
 const PREFS_FILE = 'fp_prefs.json';
+
+export interface PendingLaunch {
+  token: string;
+  migrate: boolean;
+  userInitiated: boolean;
+  requestId: number;
+}
 
 export interface SecretPayload {
   token: string;
@@ -38,6 +46,10 @@ export class SecretStore {
 
   private static configPath(filesDir: string): string {
     return `${filesDir}/${CONFIG_DIR}/${CONFIG_FILE}`;
+  }
+
+  private static pendingLaunchPath(filesDir: string): string {
+    return `${filesDir}/${CONFIG_DIR}/${PENDING_LAUNCH_FILE}`;
   }
 
   private static prefsPath(filesDir: string): string {
@@ -312,6 +324,82 @@ export class SecretStore {
       const current = await SecretStore.readAllUnsafe(context);
       current.sdwan = sdwan;
       await SecretStore.writeAllUnsafe(context, current);
+    });
+  }
+
+  static savePendingLaunch(context: common.Context, launch: PendingLaunch): Promise<void> {
+    return SecretStore.runSerialized<void>(async (): Promise<void> => {
+      const dir = `${context.filesDir}/${CONFIG_DIR}`;
+      if (!fileIo.accessSync(dir)) {
+        fileIo.mkdirSync(dir);
+      }
+      const plain = SecretStore.encoder.encodeInto(JSON.stringify(launch));
+      let encrypted: Uint8Array;
+      try {
+        encrypted = await SecretStore.encryptBytes(plain);
+      } finally {
+        plain.fill(0);
+      }
+      const path = SecretStore.pendingLaunchPath(context.filesDir);
+      const tmp = `${path}.tmp`;
+      const file = fileIo.openSync(tmp,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(file.fd, encrypted.buffer);
+      } finally {
+        fileIo.closeSync(file.fd);
+      }
+      fileIo.renameSync(tmp, path);
+    });
+  }
+
+  static consumePendingLaunch(context: common.Context): Promise<PendingLaunch | undefined> {
+    return SecretStore.runSerialized<PendingLaunch | undefined>(async (): Promise<PendingLaunch | undefined> => {
+      const path = SecretStore.pendingLaunchPath(context.filesDir);
+      if (!fileIo.accessSync(path)) {
+        return undefined;
+      }
+      try {
+        const stat = fileIo.statSync(path);
+        const buf = new ArrayBuffer(stat.size);
+        const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+        try {
+          fileIo.readSync(file.fd, buf);
+        } finally {
+          fileIo.closeSync(file.fd);
+        }
+        const plain = await SecretStore.decryptBytes(new Uint8Array(buf));
+        const text = SecretStore.decoder.decodeToString(plain);
+        plain.fill(0);
+        const parsed = JSON.parse(text) as Partial<PendingLaunch>;
+        return {
+          token: typeof parsed.token === 'string' ? parsed.token : '',
+          migrate: parsed.migrate === true,
+          userInitiated: parsed.userInitiated === true,
+          requestId: typeof parsed.requestId === 'number' ? parsed.requestId : 0
+        };
+      } catch (_) {
+        return undefined;
+      } finally {
+        try {
+          if (fileIo.accessSync(path)) {
+            fileIo.unlinkSync(path);
+          }
+        } catch (_) {
+        }
+      }
+    });
+  }
+
+  static clearPendingLaunch(context: common.Context): Promise<void> {
+    return SecretStore.runSerialized<void>(async (): Promise<void> => {
+      const path = SecretStore.pendingLaunchPath(context.filesDir);
+      try {
+        if (fileIo.accessSync(path)) {
+          fileIo.unlinkSync(path);
+        }
+      } catch (_) {
+      }
     });
   }
 }
