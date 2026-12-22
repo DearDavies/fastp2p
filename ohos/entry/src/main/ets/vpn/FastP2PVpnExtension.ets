@@ -494,7 +494,6 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
       mtu: 1280,
       isIPv4Accepted: true,
       isIPv6Accepted: true,
-      isMetered: false,
       isBlocking: false,
       blockedApplications: [this.context.extensionAbilityInfo.bundleName]
     };
