@@ -1,8 +1,7 @@
 name: fastp2p C clients
 on:
-  push:
-    tags: ['fastp2p-client-v*']
-    branches: ['**']
+  # Push/tag triggers disabled while HarmonyOS client is being iterated in harmonyos.yml;
+  # manual dispatch remains available.
   workflow_dispatch:
 permissions:
   contents: read

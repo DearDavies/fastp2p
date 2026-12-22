@@ -107,6 +107,11 @@ function handleGatewayConfig(handle: number, fieldsJson: string, revision: numbe
       return managedRejected ? -1 : (managedReady ? 0 : 1);
     }
 
+    if (filesDir.length > 0) {
+      AppLog.infoByDir(filesDir,
+        `gateway config push rev=${revision} keys=${Object.keys(patch).join(',')} managedReady=${managedReady}`);
+    }
+
     const candidateObj = applyManaged(baseConfigObj, desired);
     const candidateJson = serializeConfig(candidateObj);
     const currentApplied = applyManaged(baseConfigObj, effectiveManagedObj);
@@ -136,6 +141,9 @@ function handleGatewayConfig(handle: number, fieldsJson: string, revision: numbe
     const noopEvent = (_t: number, _s: number, _c: number, _i: string, _m: string): void => {};
     const testHandle = native.create(candidateJson, configToken, configCa, noopEvent);
     if (testHandle === 0) {
+      if (filesDir.length > 0) {
+        AppLog.warningByDir(filesDir, `gateway config rev=${revision} failed native validation`);
+      }
       return -1;
     }
     native.destroy(testHandle);
@@ -145,6 +153,9 @@ function handleGatewayConfig(handle: number, fieldsJson: string, revision: numbe
       type: 'saveManaged',
       managedJson: JSON.stringify(record)
     });
+    if (filesDir.length > 0) {
+      AppLog.infoByDir(filesDir, `gateway config rev=${revision} saved; scheduling SD-WAN reload`);
+    }
     managedReloadAt = Date.now() + 200;
     return 1;
   } catch (error) {

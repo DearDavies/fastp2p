@@ -71,6 +71,7 @@ struct Index {
   @State private exportNotice: string = '';
   @State private nowMs: number = Date.now();
   @State private dark: boolean = false;
+  @State private p: Palette = getPalette(false);
 
   @State private showLogModal: boolean = false;
   @State private logLinesText: string = '暂无运行日志';
@@ -91,6 +92,7 @@ struct Index {
     const storedService = AppStorage.get<CoreService>('coreService');
     this.coreService = storedService ?? new CoreService(this.uiAbilityContext);
     this.dark = this.uiAbilityContext.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    this.p = getPalette(this.dark);
 
     this.keepAliveContinuous = this.coreService.isBackgroundKeepAliveEnabled();
     this.keepAliveLocation = this.coreService.isSimulatedLocationEnabled();
@@ -125,7 +127,11 @@ struct Index {
     if (this.uiAbilityContext === undefined || this.coreService === undefined) {
       return;
     }
-    this.dark = this.uiAbilityContext.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    const nextDark = this.uiAbilityContext.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    if (nextDark !== this.dark) {
+      this.dark = nextDark;
+      this.p = getPalette(nextDark);
+    }
     this.status = this.coreService.readStatus();
     this.nowMs = Date.now();
     const latest = AppLog.latestLine(this.uiAbilityContext);
@@ -303,40 +309,17 @@ struct Index {
   }
 
   @Builder
-  private MetricTile(label: string, value: string, mono: boolean, p: Palette) {
-    Column({ space: 3 }) {
-      Text(label)
-        .fontSize(12)
-        .fontColor(p.sub)
-        .width('100%')
-      Text(value)
-        .fontSize(14)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(p.text)
-        .fontFamily(mono ? 'monospace' : 'HarmonyOS Sans')
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
-    }
-    .layoutWeight(1)
-    .backgroundColor(p.card2)
-    .borderRadius(12)
-    .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-    .alignItems(HorizontalAlign.Start)
-  }
-
-  @Builder
-  private KeepAliveSheet(p: Palette) {
+  private KeepAliveSheet() {
     Column({ space: 14 }) {
       Text('后台保活策略')
         .fontSize(18)
         .fontWeight(FontWeight.Bold)
-        .fontColor(p.text)
+        .fontColor(this.p.text)
         .width('100%')
 
       Text('鸿蒙系统对后台网络进程管控较严格，建议开启长时任务保活；锁屏或无 VPN 转发场景可按需叠加以下增强项。')
         .fontSize(12)
-        .fontColor(p.sub)
+        .fontColor(this.p.sub)
         .width('100%')
 
       Row() {
@@ -344,52 +327,52 @@ struct Index {
           Text('长时任务 + 实况窗保活')
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .fontColor(p.text)
+            .fontColor(this.p.text)
           Text('申请 dataTransfer 长时任务并每 10 秒刷新实况窗')
             .fontSize(12)
-            .fontColor(p.sub)
+            .fontColor(this.p.sub)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
         Toggle({ type: ToggleType.Switch, isOn: this.keepAliveContinuous })
-          .selectedColor(p.brand)
+          .selectedColor(this.p.brand)
           .onChange((isOn: boolean): void => {
             this.keepAliveContinuous = isOn;
             this.coreService?.setBackgroundKeepAliveEnabled(isOn);
           })
-      }.width('100%').padding(12).backgroundColor(p.card2).borderRadius(12)
+      }.width('100%').padding(12).backgroundColor(this.p.card2).borderRadius(12)
 
       Row() {
         Column({ space: 2 }) {
           Text('低功耗后台定位保活')
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .fontColor(p.text)
+            .fontColor(this.p.text)
           Text('每 2 小时超低功耗位置心跳，需授予「始终允许」')
             .fontSize(12)
-            .fontColor(p.sub)
+            .fontColor(this.p.sub)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
         Toggle({ type: ToggleType.Switch, isOn: this.keepAliveLocation })
-          .selectedColor(p.brand)
+          .selectedColor(this.p.brand)
           .onChange((isOn: boolean): void => {
             this.keepAliveLocation = isOn;
             this.coreService?.setSimulatedLocationEnabled(isOn);
           })
-      }.width('100%').padding(12).backgroundColor(p.card2).borderRadius(12)
+      }.width('100%').padding(12).backgroundColor(this.p.card2).borderRadius(12)
 
       Row() {
         Column({ space: 2 }) {
           Text('退后台画中画（PiP）小窗')
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .fontColor(p.text)
+            .fontColor(this.p.text)
           Text('退回桌面时自动弹出轻量状态小窗，防止被系统冻结')
             .fontSize(12)
-            .fontColor(p.sub)
+            .fontColor(this.p.sub)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
         Toggle({ type: ToggleType.Switch, isOn: this.keepAlivePiP })
-          .selectedColor(p.brand)
+          .selectedColor(this.p.brand)
           .onChange((isOn: boolean): void => {
             this.keepAlivePiP = isOn;
             const uiCtx = AppStorage.get<UIContext>('mainUIContext');
@@ -397,7 +380,7 @@ struct Index {
               this.coreService?.setPictureInPictureEnabled(isOn, uiCtx);
             }
           })
-      }.width('100%').padding(12).backgroundColor(p.card2).borderRadius(12)
+      }.width('100%').padding(12).backgroundColor(this.p.card2).borderRadius(12)
 
       Button('完成')
         .width('100%')
@@ -405,7 +388,7 @@ struct Index {
         .fontSize(15)
         .fontWeight(FontWeight.Bold)
         .fontColor(Color.White)
-        .backgroundColor(p.brand)
+        .backgroundColor(this.p.brand)
         .borderRadius(12)
         .onClick((): void => {
           this.showKeepAliveModal = false;
@@ -413,22 +396,22 @@ struct Index {
     }
     .width('100%')
     .padding(20)
-    .backgroundColor(p.card)
+    .backgroundColor(this.p.card)
   }
 
   @Builder
-  private LogViewerSheet(p: Palette) {
+  private LogViewerSheet() {
     Column({ space: 12 }) {
       Row() {
         Text('运行日志')
           .fontSize(18)
           .fontWeight(FontWeight.Bold)
-          .fontColor(p.text)
+          .fontColor(this.p.text)
           .layoutWeight(1)
         Text('清空')
           .fontSize(13)
           .fontWeight(FontWeight.Bold)
-          .fontColor(p.red)
+          .fontColor(this.p.red)
           .padding({ left: 10, right: 10, top: 6, bottom: 6 })
           .onClick((): void => {
             if (this.uiAbilityContext !== undefined) {
@@ -440,7 +423,7 @@ struct Index {
         Text('导出')
           .fontSize(13)
           .fontWeight(FontWeight.Bold)
-          .fontColor(p.brand)
+          .fontColor(this.p.brand)
           .padding({ left: 10, right: 10, top: 6, bottom: 6 })
           .onClick((): void => {
             this.showLogModal = false;
@@ -451,14 +434,14 @@ struct Index {
       Scroll() {
         Text(this.logLinesText)
           .fontSize(12)
-          .fontColor(p.text)
+          .fontColor(this.p.text)
           .fontFamily('monospace')
           .copyOption(CopyOptions.LocalDevice)
           .width('100%')
       }
       .layoutWeight(1)
       .width('100%')
-      .backgroundColor(p.card2)
+      .backgroundColor(this.p.card2)
       .borderRadius(12)
       .padding(12)
       .align(Alignment.TopStart)
@@ -468,8 +451,8 @@ struct Index {
         .height(42)
         .fontSize(14)
         .fontWeight(FontWeight.Bold)
-        .fontColor(p.text)
-        .backgroundColor(p.field)
+        .fontColor(this.p.text)
+        .backgroundColor(this.p.field)
         .borderRadius(12)
         .onClick((): void => {
           this.showLogModal = false;
@@ -478,19 +461,10 @@ struct Index {
     .width('100%')
     .height('75%')
     .padding(20)
-    .backgroundColor(p.card)
+    .backgroundColor(this.p.card)
   }
 
   build() {
-    Column() {
-      this.BuildRoot(getPalette(this.dark))
-    }
-    .width('100%')
-    .height('100%')
-  }
-
-  @Builder
-  private BuildRoot(p: Palette) {
     Scroll() {
       Column({ space: 14 }) {
         // 1. Header
@@ -505,10 +479,10 @@ struct Index {
             Text('FastP2P')
               .fontSize(21)
               .fontWeight(FontWeight.Bold)
-              .fontColor(p.text)
+              .fontColor(this.p.text)
             Text(this.headerSubtitle())
               .fontSize(12)
-              .fontColor(p.sub)
+              .fontColor(this.p.sub)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
@@ -518,18 +492,18 @@ struct Index {
           Text(this.keepAliveActiveCount() > 0 ? `保活 · ${this.keepAliveActiveCount()}` : '保活设置')
             .fontSize(12)
             .fontWeight(FontWeight.Bold)
-            .fontColor(this.keepAliveActiveCount() > 0 ? p.brand : p.sub)
-            .backgroundColor(this.keepAliveActiveCount() > 0 ? p.brandSoft : p.card)
+            .fontColor(this.keepAliveActiveCount() > 0 ? this.p.brand : this.p.sub)
+            .backgroundColor(this.keepAliveActiveCount() > 0 ? this.p.brandSoft : this.p.card)
             .borderRadius(12)
             .padding({ left: 11, right: 11, top: 6, bottom: 6 })
             .onClick((): void => {
               this.showLogModal = false;
               this.showKeepAliveModal = true;
             })
-            .bindSheet($$this.showKeepAliveModal, this.KeepAliveSheet(p), {
+            .bindSheet($$this.showKeepAliveModal, this.KeepAliveSheet(), {
               height: SheetSize.FIT_CONTENT,
               dragBar: true,
-              backgroundColor: p.card
+              backgroundColor: this.p.card
             })
         }
         .width('100%')
@@ -543,31 +517,31 @@ struct Index {
                 LoadingProgress()
                   .width(26)
                   .height(26)
-                  .color(p.orange)
+                  .color(this.p.orange)
               } else if (this.isGwOnline()) {
                 Text('✓')
                   .fontSize(20)
                   .fontWeight(FontWeight.Bold)
-                  .fontColor(p.brand)
+                  .fontColor(this.p.brand)
               } else if (this.status.lastError.length > 0) {
                 Text('!')
                   .fontSize(20)
                   .fontWeight(FontWeight.Bold)
-                  .fontColor(p.red)
+                  .fontColor(this.p.red)
               } else {
                 Text('○')
                   .fontSize(20)
                   .fontWeight(FontWeight.Bold)
-                  .fontColor(p.sub)
+                  .fontColor(this.p.sub)
               }
             }
             .width(52)
             .height(52)
             .borderRadius(26)
             .backgroundColor(
-              this.isGwOnline() ? p.brandSoft
-                : (this.isGwConnecting() || this.isGwReconnecting()) ? p.orangeSoft
-                : this.status.lastError.length > 0 ? p.redSoft : p.field
+              this.isGwOnline() ? this.p.brandSoft
+                : (this.isGwConnecting() || this.isGwReconnecting()) ? this.p.orangeSoft
+                : this.status.lastError.length > 0 ? this.p.redSoft : this.p.field
             )
             .margin({ right: 14 })
 
@@ -579,7 +553,7 @@ struct Index {
               )
                 .fontSize(20)
                 .fontWeight(FontWeight.Bold)
-                .fontColor(p.text)
+                .fontColor(this.p.text)
 
               Text(
                 this.isGwOnline()
@@ -590,7 +564,7 @@ struct Index {
                   : Bootstrap.isValidToken(this.tokenInput) ? '尚未连接网关，点击下方按钮开始连接' : '输入 16 位 Token 后点击连接'
               )
                 .fontSize(12)
-                .fontColor(p.sub)
+                .fontColor(this.p.sub)
             }
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
@@ -602,8 +576,8 @@ struct Index {
             Text(this.status.lastError)
               .width('100%')
               .fontSize(12)
-              .fontColor(p.red)
-              .backgroundColor(p.redSoft)
+              .fontColor(this.p.red)
+              .backgroundColor(this.p.redSoft)
               .borderRadius(12)
               .padding({ left: 12, right: 12, top: 10, bottom: 10 })
           }
@@ -615,7 +589,7 @@ struct Index {
               .fontSize(14)
               .fontWeight(FontWeight.Bold)
               .fontColor(Color.White)
-              .backgroundColor(p.orange)
+              .backgroundColor(this.p.orange)
               .borderRadius(12)
               .onClick((): void => {
                 this.reauthorizeVpn();
@@ -623,23 +597,84 @@ struct Index {
           }
 
           if (this.isGwOnline()) {
-            Divider().color(p.divider).strokeWidth(1)
+            Divider().color(this.p.divider).strokeWidth(1)
 
             Column({ space: 10 }) {
               Row({ space: 10 }) {
-                this.MetricTile('节点名称', this.status.nodeName.length > 0 ? this.status.nodeName : '-', false, p)
-                this.MetricTile('在线时长', this.uptimeText(), true, p)
+                Column({ space: 3 }) {
+                  Text('节点名称').fontSize(12).fontColor(this.p.sub).width('100%')
+                  Text(this.status.nodeName.length > 0 ? this.status.nodeName : '-')
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.p.text)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width('100%')
+                }
+                .layoutWeight(1)
+                .backgroundColor(this.p.card2)
+                .borderRadius(12)
+                .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+                .alignItems(HorizontalAlign.Start)
+
+                Column({ space: 3 }) {
+                  Text('在线时长').fontSize(12).fontColor(this.p.sub).width('100%')
+                  Text(this.uptimeText())
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.p.text)
+                    .fontFamily('monospace')
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width('100%')
+                }
+                .layoutWeight(1)
+                .backgroundColor(this.p.card2)
+                .borderRadius(12)
+                .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+                .alignItems(HorizontalAlign.Start)
               }.width('100%')
 
               Row({ space: 10 }) {
-                this.MetricTile('SD-WAN 地址', this.sdwanMetricText(), true, p)
-                this.MetricTile('业务端口', this.status.publicPort > 0 ? String(this.status.publicPort) : '-', true, p)
+                Column({ space: 3 }) {
+                  Text('SD-WAN 地址').fontSize(12).fontColor(this.p.sub).width('100%')
+                  Text(this.sdwanMetricText())
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.p.text)
+                    .fontFamily('monospace')
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width('100%')
+                }
+                .layoutWeight(1)
+                .backgroundColor(this.p.card2)
+                .borderRadius(12)
+                .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+                .alignItems(HorizontalAlign.Start)
+
+                Column({ space: 3 }) {
+                  Text('业务端口').fontSize(12).fontColor(this.p.sub).width('100%')
+                  Text(this.status.publicPort > 0 ? String(this.status.publicPort) : '-')
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.p.text)
+                    .fontFamily('monospace')
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width('100%')
+                }
+                .layoutWeight(1)
+                .backgroundColor(this.p.card2)
+                .borderRadius(12)
+                .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+                .alignItems(HorizontalAlign.Start)
               }.width('100%')
             }.width('100%')
           }
         }
         .width('100%')
-        .backgroundColor(p.card)
+        .backgroundColor(this.p.card)
         .borderRadius(18)
         .padding(18)
 
@@ -649,12 +684,12 @@ struct Index {
             Text('安装 Token')
               .fontSize(12)
               .fontWeight(FontWeight.Bold)
-              .fontColor(p.sub)
+              .fontColor(this.p.sub)
               .layoutWeight(1)
             Text(`${this.tokenInput.length} / 16`)
               .fontSize(12)
               .fontFamily('monospace')
-              .fontColor(Bootstrap.isValidToken(this.tokenInput) ? p.brand : p.sub)
+              .fontColor(Bootstrap.isValidToken(this.tokenInput) ? this.p.brand : this.p.sub)
           }.width('100%')
 
           Row() {
@@ -664,8 +699,8 @@ struct Index {
               .maxLength(16)
               .fontSize(15)
               .fontFamily('monospace')
-              .fontColor(p.text)
-              .placeholderColor(p.sub)
+              .fontColor(this.p.text)
+              .placeholderColor(this.p.sub)
               .backgroundColor(Color.Transparent)
               .enabled(!this.status.running)
               .opacity(this.status.running ? 0.65 : 1.0)
@@ -681,14 +716,14 @@ struct Index {
               Text('已锁定')
                 .fontSize(12)
                 .fontWeight(FontWeight.Bold)
-                .fontColor(p.sub)
+                .fontColor(this.p.sub)
                 .padding({ left: 10, right: 10, top: 7, bottom: 7 })
             } else if (this.tokenInput.length > 0) {
               Text('清空')
                 .fontSize(12)
                 .fontWeight(FontWeight.Bold)
-                .fontColor(p.red)
-                .backgroundColor(p.redSoft)
+                .fontColor(this.p.red)
+                .backgroundColor(this.p.redSoft)
                 .borderRadius(8)
                 .padding({ left: 10, right: 10, top: 7, bottom: 7 })
                 .onClick((): void => {
@@ -697,8 +732,8 @@ struct Index {
             } else {
               PasteButton({ text: PasteDescription.PASTE, buttonType: ButtonType.Normal })
                 .fontSize(12)
-                .fontColor(p.brand)
-                .backgroundColor(p.brandSoft)
+                .fontColor(this.p.brand)
+                .backgroundColor(this.p.brandSoft)
                 .borderRadius(8)
                 .padding({ left: 10, right: 10, top: 7, bottom: 7 })
                 .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
@@ -711,7 +746,7 @@ struct Index {
             }
           }
           .width('100%')
-          .backgroundColor(p.field)
+          .backgroundColor(this.p.field)
           .borderRadius(12)
           .padding({ left: 10, right: 8, top: 4, bottom: 4 })
 
@@ -723,13 +758,13 @@ struct Index {
           )
             .fontSize(12)
             .fontColor(
-              this.status.running || this.tokenInput.length === 0 ? p.sub
-                : Bootstrap.isValidToken(this.tokenInput) ? p.brand : p.orange
+              this.status.running || this.tokenInput.length === 0 ? this.p.sub
+                : Bootstrap.isValidToken(this.tokenInput) ? this.p.brand : this.p.orange
             )
             .width('100%')
         }
         .width('100%')
-        .backgroundColor(p.card)
+        .backgroundColor(this.p.card)
         .borderRadius(18)
         .padding(16)
 
@@ -742,8 +777,8 @@ struct Index {
           .fontColor(Color.White)
           .backgroundColor(
             this.status.running
-              ? (this.isGwOnline() ? p.red : p.orange)
-              : p.brand
+              ? (this.isGwOnline() ? this.p.red : this.p.orange)
+              : this.p.brand
           )
           .opacity(!this.busy && (this.status.running || Bootstrap.isValidToken(this.tokenInput)) ? 1.0 : 0.45)
           .enabled(!this.busy && (this.status.running || Bootstrap.isValidToken(this.tokenInput)))
@@ -762,8 +797,8 @@ struct Index {
               .fontSize(12)
               .fontWeight(FontWeight.Bold)
               .fontFamily('monospace')
-              .fontColor(p.sub)
-              .backgroundColor(p.field)
+              .fontColor(this.p.sub)
+              .backgroundColor(this.p.field)
               .borderRadius(8)
               .margin({ right: 10 })
 
@@ -771,10 +806,10 @@ struct Index {
               Text('运行日志')
                 .fontSize(14)
                 .fontWeight(FontWeight.Bold)
-                .fontColor(p.text)
+                .fontColor(this.p.text)
               Text(this.latestLog)
                 .fontSize(12)
-                .fontColor(p.sub)
+                .fontColor(this.p.sub)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
@@ -789,8 +824,8 @@ struct Index {
           Text('导出')
             .fontSize(12)
             .fontWeight(FontWeight.Bold)
-            .fontColor(p.brand)
-            .backgroundColor(p.brandSoft)
+            .fontColor(this.p.brand)
+            .backgroundColor(this.p.brandSoft)
             .borderRadius(8)
             .padding({ left: 12, right: 12, top: 7, bottom: 7 })
             .margin({ left: 10 })
@@ -799,14 +834,14 @@ struct Index {
             })
         }
         .width('100%')
-        .backgroundColor(p.card)
+        .backgroundColor(this.p.card)
         .borderRadius(18)
         .padding({ left: 16, right: 16, top: 14, bottom: 14 })
         .alignItems(VerticalAlign.Center)
-        .bindSheet($$this.showLogModal, this.LogViewerSheet(p), {
+        .bindSheet($$this.showLogModal, this.LogViewerSheet(), {
           height: SheetSize.LARGE,
           dragBar: true,
-          backgroundColor: p.card
+          backgroundColor: this.p.card
         })
 
         // 6. Export Notice
@@ -816,8 +851,8 @@ struct Index {
             .textAlign(TextAlign.Center)
             .fontSize(12)
             .fontWeight(FontWeight.Bold)
-            .fontColor(p.brand)
-            .backgroundColor(p.brandSoft)
+            .fontColor(this.p.brand)
+            .backgroundColor(this.p.brandSoft)
             .borderRadius(12)
             .padding({ left: 14, right: 14, top: 10, bottom: 10 })
         }
@@ -827,7 +862,7 @@ struct Index {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(p.bg)
+    .backgroundColor(this.p.bg)
     .align(Alignment.Top)
   }
 }
