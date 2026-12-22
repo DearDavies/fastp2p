@@ -73,6 +73,7 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
   private watchdogTimer: number = 0;
   private restartTimer: number = 0;
   private recoveryTimestamps: number[] = [];
+  private workerStopResolver?: () => void;
 
   onCreate(want: Want): void {
     this.stopping = false;
@@ -98,25 +99,28 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
   onDestroy(): void {
     this.stopping = true;
     this.stopIpcPollers();
-    this.stopWorker();
+    this.stopWorkerImmediate();
     this.destroyVpn();
     this.removeFile(LOCK_FILE);
     this.removeFile(CORE_CHECK_REQUEST_FILE);
     this.removeFile(RECONFIGURE_REQUEST_FILE);
 
-    this.statusSnapshot.running = false;
-    this.statusSnapshot.state = 0;
-    this.statusSnapshot.status = '已停止';
-    this.statusSnapshot.connectedAtMs = 0;
-    this.statusSnapshot.nodeName = '';
-    this.statusSnapshot.sdwanIp = '';
-    this.statusSnapshot.publicPort = 0;
-    this.statusSnapshot.dnsMountedLive = false;
-    this.statusSnapshot.tunMode = '';
-    this.statusSnapshot.vpnPermissionPending = false;
-    this.statusSnapshot.lifecycleState = 'stopped';
-    this.flushStatus();
-    AppLog.info(this.context, 'VPN extension destroyed');
+    const latest = CoreStatusStore.read(this.context);
+    if (latest.requestId === 0 || latest.requestId === this.requestId) {
+      this.statusSnapshot.running = false;
+      this.statusSnapshot.state = 0;
+      this.statusSnapshot.status = '已停止';
+      this.statusSnapshot.connectedAtMs = 0;
+      this.statusSnapshot.nodeName = '';
+      this.statusSnapshot.sdwanIp = '';
+      this.statusSnapshot.publicPort = 0;
+      this.statusSnapshot.dnsMountedLive = false;
+      this.statusSnapshot.tunMode = '';
+      this.statusSnapshot.vpnPermissionPending = false;
+      this.statusSnapshot.lifecycleState = 'stopped';
+      this.flushStatus();
+    }
+    AppLog.info(this.context, `VPN extension destroyed (requestId=${this.requestId})`);
   }
 
   private async bootSession(want?: Want): Promise<void> {
@@ -141,7 +145,7 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
     if (this.stopping) {
       return;
     }
-    this.stopWorker();
+    await this.stopWorkerGracefully();
     this.destroyVpn();
     this.currentPlan = undefined;
     this.dnsMounted = false;
@@ -371,6 +375,12 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
       this.handleStartFailure().catch((error: Object): void => {
         this.handleFatalFailure(error instanceof Error ? error.message : String(error));
       });
+    } else if (msg.type === 'stopped') {
+      if (this.workerStopResolver !== undefined) {
+        const resolve = this.workerStopResolver;
+        this.workerStopResolver = undefined;
+        resolve();
+      }
     } else if (msg.type === 'error') {
       const errMsg = msg.message ?? '核心连接异常';
       AppLog.warning(this.context, `CoreWorker reported error: ${errMsg}`);
@@ -521,15 +531,53 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
     }
   }
 
-  private stopWorker(): void {
+  private stopWorkerImmediate(): void {
     const w = this.coreWorker;
     this.coreWorker = undefined;
+    if (this.workerStopResolver !== undefined) {
+      const resolve = this.workerStopResolver;
+      this.workerStopResolver = undefined;
+      resolve();
+    }
     if (w !== undefined) {
       try {
         w.postMessage({ cmd: 'stop' });
         w.terminate();
       } catch (_) {
       }
+    }
+  }
+
+  private async stopWorkerGracefully(): Promise<void> {
+    const w = this.coreWorker;
+    this.coreWorker = undefined;
+    if (w === undefined) {
+      return;
+    }
+    await new Promise<void>((resolve: () => void): void => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.workerStopResolver = undefined;
+        resolve();
+      };
+      this.workerStopResolver = done;
+      const timer = setTimeout((): void => {
+        done();
+      }, 600);
+      try {
+        w.postMessage({ cmd: 'stop' });
+      } catch (_) {
+        clearTimeout(timer);
+        done();
+      }
+    });
+    try {
+      w.terminate();
+    } catch (_) {
     }
   }
 
@@ -558,7 +606,9 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
 
   private handleFatalFailure(detail: string): void {
     AppLog.warning(this.context, `client stopped: ${detail}`);
-    this.stopWorker();
+    this.stopping = true;
+    this.stopIpcPollers();
+    this.stopWorkerImmediate();
     this.destroyVpn();
     this.removeFile(LOCK_FILE);
     this.statusSnapshot.running = false;
@@ -568,6 +618,9 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
     this.statusSnapshot.connectedAtMs = 0;
     this.statusSnapshot.lifecycleState = 'failed';
     this.flushStatus();
+    this.context.terminateSelf().catch((error: Object): void => {
+      hilog.warn(DOMAIN, TAG, 'Failed to terminateSelf after fatal failure: %{public}s', String(error));
+    });
   }
 
   private startIpcPollers(): void {

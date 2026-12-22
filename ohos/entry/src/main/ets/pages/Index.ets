@@ -79,6 +79,7 @@ struct Index {
   @State private keepAliveContinuous: boolean = true;
   @State private keepAliveLocation: boolean = false;
   @State private keepAlivePiP: boolean = false;
+  @State private busy: boolean = false;
 
   private pollTimer: number = 0;
   private noticeTimer: number = 0;
@@ -153,12 +154,8 @@ struct Index {
     }, 3500);
   }
 
-  private async handleTokenQuickAction(): Promise<void> {
+  private async readClipboardIntoToken(): Promise<void> {
     if (this.status.running) {
-      return;
-    }
-    if (this.tokenInput.length > 0) {
-      this.tokenInput = '';
       return;
     }
     try {
@@ -177,20 +174,21 @@ struct Index {
   }
 
   private async handleConnectToggle(): Promise<void> {
-    if (this.coreService === undefined || this.uiAbilityContext === undefined) {
+    if (this.busy || this.coreService === undefined || this.uiAbilityContext === undefined) {
       return;
     }
-    if (this.status.running) {
-      await this.coreService.stop();
-      this.refreshState();
-      return;
-    }
-    const token = this.tokenInput.trim();
-    if (!Bootstrap.isValidToken(token)) {
-      promptAction.showToast({ message: '请输入 16 位非零开头的数字 Token' });
-      return;
-    }
+    this.busy = true;
     try {
+      if (this.status.running) {
+        await this.coreService.stop();
+        this.refreshState();
+        return;
+      }
+      const token = this.tokenInput.trim();
+      if (!Bootstrap.isValidToken(token)) {
+        promptAction.showToast({ message: '请输入 16 位非零开头的数字 Token' });
+        return;
+      }
       const enrolled = SecretStore.enrolled(this.uiAbilityContext);
       let existing = '';
       if (enrolled) {
@@ -206,6 +204,8 @@ struct Index {
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       promptAction.showToast({ message: `启动失败：${msg}` });
+    } finally {
+      this.busy = false;
     }
   }
 
@@ -230,6 +230,7 @@ struct Index {
     }
     const lines = AppLog.readLines(this.uiAbilityContext, 200);
     this.logLinesText = lines.length === 0 ? '暂无运行日志' : lines.join('\n');
+    this.showKeepAliveModal = false;
     this.showLogModal = true;
   }
 
@@ -460,6 +461,8 @@ struct Index {
     Column() {
       this.BuildRoot(getPalette(this.dark))
     }
+    .width('100%')
+    .height('100%')
   }
 
   @Builder
@@ -496,7 +499,13 @@ struct Index {
             .borderRadius(12)
             .padding({ left: 11, right: 11, top: 6, bottom: 6 })
             .onClick((): void => {
+              this.showLogModal = false;
               this.showKeepAliveModal = true;
+            })
+            .bindSheet($$this.showKeepAliveModal, this.KeepAliveSheet(p), {
+              height: SheetSize.FIT_CONTENT,
+              dragBar: true,
+              backgroundColor: p.card
             })
         }
         .width('100%')
@@ -643,22 +652,38 @@ struct Index {
                 }
               })
 
-            Text(this.status.running ? '已锁定' : (this.tokenInput.length > 0 ? '清空' : '粘贴'))
-              .fontSize(12)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(
-                this.status.running ? p.sub
-                  : (this.tokenInput.length > 0 ? p.red : p.brand)
-              )
-              .backgroundColor(
-                this.status.running ? Color.Transparent
-                  : (this.tokenInput.length > 0 ? p.redSoft : p.brandSoft)
-              )
-              .borderRadius(8)
-              .padding({ left: 10, right: 10, top: 7, bottom: 7 })
-              .onClick((): void => {
-                this.handleTokenQuickAction();
-              })
+            if (this.status.running) {
+              Text('已锁定')
+                .fontSize(12)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(p.sub)
+                .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+            } else if (this.tokenInput.length > 0) {
+              Text('清空')
+                .fontSize(12)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(p.red)
+                .backgroundColor(p.redSoft)
+                .borderRadius(8)
+                .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+                .onClick((): void => {
+                  this.tokenInput = '';
+                })
+            } else {
+              PasteButton({ text: PasteDescription.PASTE, buttonType: ButtonType.Normal })
+                .fontSize(12)
+                .fontColor(p.brand)
+                .backgroundColor(p.brandSoft)
+                .borderRadius(8)
+                .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+                .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
+                  if (result === PasteButtonOnClickResult.SUCCESS) {
+                    this.readClipboardIntoToken();
+                  } else {
+                    promptAction.showToast({ message: '剪贴板访问未授权' });
+                  }
+                })
+            }
           }
           .width('100%')
           .backgroundColor(p.field)
@@ -684,7 +709,7 @@ struct Index {
         .padding(16)
 
         // 4. Connect Button
-        Button(this.status.running ? '断开连接' : '连接')
+        Button(this.busy ? (this.status.running ? '正在断开…' : '正在启动…') : (this.status.running ? '断开连接' : '连接'))
           .width('100%')
           .height(52)
           .fontSize(16)
@@ -695,8 +720,8 @@ struct Index {
               ? (this.isGwOnline() ? p.red : p.orange)
               : p.brand
           )
-          .opacity(this.status.running || Bootstrap.isValidToken(this.tokenInput) ? 1.0 : 0.45)
-          .enabled(this.status.running || Bootstrap.isValidToken(this.tokenInput))
+          .opacity(!this.busy && (this.status.running || Bootstrap.isValidToken(this.tokenInput)) ? 1.0 : 0.45)
+          .enabled(!this.busy && (this.status.running || Bootstrap.isValidToken(this.tokenInput)))
           .borderRadius(16)
           .onClick((): void => {
             this.handleConnectToggle();
@@ -753,6 +778,11 @@ struct Index {
         .borderRadius(18)
         .padding({ left: 16, right: 16, top: 14, bottom: 14 })
         .alignItems(VerticalAlign.Center)
+        .bindSheet($$this.showLogModal, this.LogViewerSheet(p), {
+          height: SheetSize.LARGE,
+          dragBar: true,
+          backgroundColor: p.card
+        })
 
         // 6. Export Notice
         if (this.exportNotice.length > 0) {
@@ -774,15 +804,5 @@ struct Index {
     .height('100%')
     .backgroundColor(p.bg)
     .align(Alignment.Top)
-    .bindSheet($$this.showKeepAliveModal, this.KeepAliveSheet(p), {
-      height: SheetSize.FIT_CONTENT,
-      dragBar: true,
-      backgroundColor: p.card
-    })
-    .bindSheet($$this.showLogModal, this.LogViewerSheet(p), {
-      height: SheetSize.LARGE,
-      dragBar: true,
-      backgroundColor: p.card
-    })
   }
 }

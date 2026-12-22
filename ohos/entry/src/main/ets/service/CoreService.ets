@@ -24,6 +24,7 @@ export class CoreService {
   private backgroundKeepAlive: BackgroundKeepAliveService;
   private backgroundLocation: BackgroundLocationService;
   private pictureInPicture: PictureInPictureKeepAliveService = PictureInPictureKeepAliveService.getInstance();
+  private operationInFlight: boolean = false;
 
   constructor(context: common.UIAbilityContext) {
     this.context = context;
@@ -85,66 +86,98 @@ export class CoreService {
   }
 
   async start(token: string, migrate: boolean = false, userInitiated: boolean = true): Promise<void> {
-    if (this.runtimeStateStore.isBackgroundKeepAliveEnabled()) {
-      await this.backgroundKeepAlive.requestNotificationPermission();
+    if (this.operationInFlight) {
+      return;
     }
-    this.runtimeStateStore.setDesiredRunning(true);
-    SecretStore.setEnabled(this.context, true);
-
-    const requestId = Date.now();
-    this.removeFile(LOCK_FILE);
-    this.removeFile(CORE_CHECK_REQUEST_FILE);
-    this.removeFile(RECONFIGURE_REQUEST_FILE);
-
-    const pendingStatus = createEmptyCoreStatus();
-    pendingStatus.running = true;
-    pendingStatus.state = 1;
-    pendingStatus.status = '正在连接网关';
-    pendingStatus.timestamp = Date.now();
-    pendingStatus.requestId = requestId;
-    pendingStatus.lifecycleState = 'requested';
-    CoreStatusStore.write(this.context, pendingStatus);
-
-    await vpnExtension.startVpnExtensionAbility({
-      deviceId: '',
-      bundleName: this.context.abilityInfo.bundleName,
-      abilityName: VPN_ABILITY,
-      parameters: {
-        token,
-        migrate,
-        userInitiated,
-        requestId
+    this.operationInFlight = true;
+    try {
+      // Request notification permission before setting desiredRunning so any
+      // system permission dialog does not trigger foreground/background recovery.
+      if (this.runtimeStateStore.isBackgroundKeepAliveEnabled()) {
+        await this.backgroundKeepAlive.requestNotificationPermission();
       }
-    });
 
-    await this.applyBackgroundStrategies();
+      // Always stop any lingering or failed VPN extension instance first so
+      // startVpnExtensionAbility is guaranteed to invoke onCreate(want).
+      try {
+        await vpnExtension.stopVpnExtensionAbility({
+          deviceId: '',
+          bundleName: this.context.abilityInfo.bundleName,
+          abilityName: VPN_ABILITY
+        });
+        await this.sleep(200);
+      } catch (_) {
+      }
+
+      this.runtimeStateStore.setDesiredRunning(true);
+      SecretStore.setEnabled(this.context, true);
+
+      const requestId = Date.now();
+      this.removeFile(LOCK_FILE);
+      this.removeFile(CORE_CHECK_REQUEST_FILE);
+      this.removeFile(RECONFIGURE_REQUEST_FILE);
+
+      const pendingStatus = createEmptyCoreStatus();
+      pendingStatus.running = true;
+      pendingStatus.state = 1;
+      pendingStatus.status = '正在连接网关';
+      pendingStatus.timestamp = Date.now();
+      pendingStatus.requestId = requestId;
+      pendingStatus.lifecycleState = 'requested';
+      CoreStatusStore.write(this.context, pendingStatus);
+
+      await vpnExtension.startVpnExtensionAbility({
+        deviceId: '',
+        bundleName: this.context.abilityInfo.bundleName,
+        abilityName: VPN_ABILITY,
+        parameters: {
+          token,
+          migrate,
+          userInitiated,
+          requestId
+        }
+      });
+
+      await this.waitForExtensionReady(requestId);
+      await this.applyBackgroundStrategies();
+    } finally {
+      this.operationInFlight = false;
+    }
   }
 
   async stop(): Promise<void> {
-    this.runtimeStateStore.setDesiredRunning(false);
-    SecretStore.setEnabled(this.context, false);
-    try {
-      await vpnExtension.stopVpnExtensionAbility({
-        deviceId: '',
-        bundleName: this.context.abilityInfo.bundleName,
-        abilityName: VPN_ABILITY
-      });
-    } catch (error) {
-      hilog.warn(DOMAIN, TAG, 'VPN extension already stopped: %{public}s', String(error));
+    if (this.operationInFlight) {
+      return;
     }
-    this.removeFile(LOCK_FILE);
-    this.removeFile(CORE_CHECK_REQUEST_FILE);
-    this.removeFile(RECONFIGURE_REQUEST_FILE);
+    this.operationInFlight = true;
+    try {
+      this.runtimeStateStore.setDesiredRunning(false);
+      SecretStore.setEnabled(this.context, false);
+      try {
+        await vpnExtension.stopVpnExtensionAbility({
+          deviceId: '',
+          bundleName: this.context.abilityInfo.bundleName,
+          abilityName: VPN_ABILITY
+        });
+      } catch (error) {
+        hilog.warn(DOMAIN, TAG, 'VPN extension already stopped: %{public}s', String(error));
+      }
+      this.removeFile(LOCK_FILE);
+      this.removeFile(CORE_CHECK_REQUEST_FILE);
+      this.removeFile(RECONFIGURE_REQUEST_FILE);
 
-    const stopped = createEmptyCoreStatus();
-    stopped.status = '已停止';
-    stopped.timestamp = Date.now();
-    stopped.lifecycleState = 'stopped';
-    CoreStatusStore.write(this.context, stopped);
+      const stopped = createEmptyCoreStatus();
+      stopped.status = '已停止';
+      stopped.timestamp = Date.now();
+      stopped.lifecycleState = 'stopped';
+      CoreStatusStore.write(this.context, stopped);
 
-    this.backgroundLocation.stop();
-    this.pictureInPicture.setEnabled(false);
-    await this.backgroundKeepAlive.stop();
+      this.backgroundLocation.stop();
+      this.pictureInPicture.setEnabled(false);
+      await this.backgroundKeepAlive.stop();
+    } finally {
+      this.operationInFlight = false;
+    }
   }
 
   requestReconfigure(): void {
@@ -153,6 +186,9 @@ export class CoreService {
 
   async onAppForeground(): Promise<void> {
     await this.pictureInPicture.stopForForeground();
+    if (this.operationInFlight) {
+      return;
+    }
     if (!this.runtimeStateStore.isDesiredRunning()) {
       this.backgroundLocation.stop();
       await this.backgroundKeepAlive.stop();
@@ -181,7 +217,7 @@ export class CoreService {
   }
 
   async recoverIfNeeded(force: boolean = false): Promise<boolean> {
-    if (!this.runtimeStateStore.isDesiredRunning()) {
+    if (this.operationInFlight || !this.runtimeStateStore.isDesiredRunning()) {
       return false;
     }
     const status = this.readStatus();
@@ -229,6 +265,35 @@ export class CoreService {
       this.backgroundLocation.stop();
     }
     return continuousTaskAvailable && locationAvailable;
+  }
+
+  private async waitForExtensionReady(requestId: number): Promise<boolean> {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (this.hasHandshake(requestId)) {
+        return true;
+      }
+      const status = this.readStatus();
+      if (status.requestId === requestId &&
+        (status.lifecycleState === 'failed' || status.lifecycleState === 'stopped')) {
+        return false;
+      }
+      await this.sleep(150);
+    }
+    return false;
+  }
+
+  private hasHandshake(requestId: number): boolean {
+    try {
+      const path = `${this.context.filesDir}/${LOCK_FILE}`;
+      if (!fileIo.accessSync(path)) {
+        return false;
+      }
+      const value = fileIo.readTextSync(path).trim();
+      return value.length > 0 && value === String(requestId);
+    } catch (_) {
+      return false;
+    }
   }
 
   private fileExists(name: string): boolean {
