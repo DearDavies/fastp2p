@@ -503,6 +503,7 @@ struct Index {
             .bindSheet($$this.showKeepAliveModal, this.KeepAliveSheet(), {
               height: SheetSize.FIT_CONTENT,
               dragBar: true,
+              showClose: false,
               backgroundColor: this.p.card
             })
         }
@@ -841,6 +842,7 @@ struct Index {
         .bindSheet($$this.showLogModal, this.LogViewerSheet(), {
           height: SheetSize.LARGE,
           dragBar: true,
+          showClose: false,
           backgroundColor: this.p.card
         })
 
