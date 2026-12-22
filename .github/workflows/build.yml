@@ -1,7 +1,8 @@
 name: fastp2p C clients
 on:
-  # Push/tag triggers disabled while the HarmonyOS CI is being tested
-  # separately in harmonyos.yml; manual dispatch still available.
+  push:
+    tags: ['fastp2p-client-v*']
+    branches: ['**']
   workflow_dispatch:
 permissions:
   contents: read
@@ -246,14 +247,11 @@ jobs:
             -DBUILD_TESTING=OFF \
             -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/ohos-arm64"
           cmake --build build/ohos --target fastp2p --parallel 4
-          set -x
-          ls -la build/ohos/libfastp2p.so*
           SO=build/ohos/libfastp2p.so
           test -s "$SO"
           readelf -h "$SO" | grep -q 'Machine:.*AArch64'
           ! readelf -d "$SO" | grep -Eq 'libc\.so\.6|ld-linux-aarch64'
           nm -D --defined-only "$SO" > build/ohos/exported-symbols.txt
-          cat build/ohos/exported-symbols.txt
           for symbol in fastp2p_client_create_json fastp2p_client_start fastp2p_client_step fastp2p_client_attach_sdwan_tun fastp2p_client_replace_sdwan_tun fastp2p_version fastp2p_default_gateway fp_client_rules_prepare; do
             grep -Eq " T ${symbol}(@@.*)?$" build/ohos/exported-symbols.txt
           done
