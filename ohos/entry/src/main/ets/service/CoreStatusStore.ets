@@ -99,4 +99,15 @@ export class CoreStatusStore {
     ];
     CoreStatusStore.getStore(context).putSync('snapshot', value);
   }
+
+  static clearLastError(context: common.Context): void {
+    try {
+      const current = CoreStatusStore.read(context);
+      if (!current.running && current.lastError.length > 0) {
+        current.lastError = '';
+        CoreStatusStore.write(context, current);
+      }
+    } catch (_) {
+    }
+  }
 }

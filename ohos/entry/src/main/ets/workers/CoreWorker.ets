@@ -156,6 +156,9 @@ function handleGatewayConfig(handle: number, fieldsJson: string, revision: numbe
 }
 
 function handleNativeEvent(type: number, newState: number, code: number, id: string, message: string): void {
+  if (stopping) {
+    return;
+  }
   lastState = newState;
   workerPort.postMessage({
     type: 'event',

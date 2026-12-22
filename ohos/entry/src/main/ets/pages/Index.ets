@@ -5,7 +5,7 @@ import { promptAction } from '@kit.ArkUI';
 import { AppLog } from '../service/AppLog';
 import { Bootstrap } from '../service/Bootstrap';
 import { CoreService } from '../service/CoreService';
-import { CoreStatus, createEmptyCoreStatus } from '../service/CoreStatusStore';
+import { CoreStatus, CoreStatusStore, createEmptyCoreStatus } from '../service/CoreStatusStore';
 import { LogExportService } from '../service/LogExportService';
 import { SecretStore } from '../service/SecretStore';
 
@@ -154,6 +154,13 @@ struct Index {
     }, 3500);
   }
 
+  private clearIdleError(): void {
+    if (!this.status.running && this.status.lastError.length > 0 && this.uiAbilityContext !== undefined) {
+      CoreStatusStore.clearLastError(this.uiAbilityContext);
+      this.status.lastError = '';
+    }
+  }
+
   private async readClipboardIntoToken(): Promise<void> {
     if (this.status.running) {
       return;
@@ -168,8 +175,25 @@ struct Index {
         return;
       }
       this.tokenInput = cleaned;
+      this.clearIdleError();
     } catch (_) {
       promptAction.showToast({ message: '无法读取剪贴板' });
+    }
+  }
+
+  private async reauthorizeVpn(): Promise<void> {
+    if (this.busy || this.coreService === undefined) {
+      return;
+    }
+    this.busy = true;
+    try {
+      await this.coreService.start('', false, true);
+      this.refreshState();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      promptAction.showToast({ message: `重新授权失败：${msg}` });
+    } finally {
+      this.busy = false;
     }
   }
 
@@ -594,7 +618,7 @@ struct Index {
               .backgroundColor(p.orange)
               .borderRadius(12)
               .onClick((): void => {
-                this.coreService?.requestReconfigure();
+                this.reauthorizeVpn();
               })
           }
 
@@ -649,6 +673,7 @@ struct Index {
                 const cleaned = digitsOnly(val);
                 if (cleaned !== this.tokenInput) {
                   this.tokenInput = cleaned;
+                  this.clearIdleError();
                 }
               })
 

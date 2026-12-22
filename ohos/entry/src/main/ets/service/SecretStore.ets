@@ -28,6 +28,13 @@ interface LocalPrefs {
 export class SecretStore {
   private static encoder: util.TextEncoder = new util.TextEncoder();
   private static decoder: util.TextDecoder = new util.TextDecoder();
+  private static ioQueue: Promise<void> = Promise.resolve();
+
+  private static runSerialized<T>(task: () => Promise<T>): Promise<T> {
+    const next = SecretStore.ioQueue.then(task, task);
+    SecretStore.ioQueue = next.then((): void => {}, (): void => {});
+    return next;
+  }
 
   private static configPath(filesDir: string): string {
     return `${filesDir}/${CONFIG_DIR}/${CONFIG_FILE}`;
@@ -136,10 +143,19 @@ export class SecretStore {
     ];
     const initRes = await huks.initSession(KEY_ALIAS, { properties: props });
     const handle = initRes.handle;
-    const finishRes = await huks.finishSession(handle, {
-      properties: props,
-      inData: plaintext
-    });
+    let finishRes: huks.HuksReturnResult;
+    try {
+      finishRes = await huks.finishSession(handle, {
+        properties: props,
+        inData: plaintext
+      });
+    } catch (error) {
+      try {
+        await huks.abortSession(handle, { properties: props });
+      } catch (_) {
+      }
+      throw new Error(`HUKS encrypt failed: ${String(error)}`);
+    }
     const cipher = finishRes.outData ?? new Uint8Array(0);
     const out = new Uint8Array(1 + IV_BYTES + cipher.length);
     out[0] = 1;
@@ -170,10 +186,19 @@ export class SecretStore {
     ];
     const initRes = await huks.initSession(KEY_ALIAS, { properties: props });
     const handle = initRes.handle;
-    const finishRes = await huks.finishSession(handle, {
-      properties: props,
-      inData: cipherText
-    });
+    let finishRes: huks.HuksReturnResult;
+    try {
+      finishRes = await huks.finishSession(handle, {
+        properties: props,
+        inData: cipherText
+      });
+    } catch (error) {
+      try {
+        await huks.abortSession(handle, { properties: props });
+      } catch (_) {
+      }
+      throw new Error(`HUKS decrypt failed: ${String(error)}`);
+    }
     return finishRes.outData ?? new Uint8Array(0);
   }
 
@@ -188,7 +213,7 @@ export class SecretStore {
     };
   }
 
-  static async readAll(context: common.Context): Promise<SecretPayload> {
+  private static async readAllUnsafe(context: common.Context): Promise<SecretPayload> {
     const path = SecretStore.configPath(context.filesDir);
     if (!fileIo.accessSync(path)) {
       return SecretStore.emptyPayload();
@@ -215,7 +240,7 @@ export class SecretStore {
     };
   }
 
-  static async writeAll(context: common.Context, payload: SecretPayload): Promise<void> {
+  private static async writeAllUnsafe(context: common.Context, payload: SecretPayload): Promise<void> {
     const dir = `${context.filesDir}/${CONFIG_DIR}`;
     if (!fileIo.accessSync(dir)) {
       fileIo.mkdirSync(dir);
@@ -239,36 +264,54 @@ export class SecretStore {
     fileIo.renameSync(tmp, path);
   }
 
-  static async saveEnrollment(
+  static readAll(context: common.Context): Promise<SecretPayload> {
+    return SecretStore.runSerialized<SecretPayload>((): Promise<SecretPayload> =>
+      SecretStore.readAllUnsafe(context));
+  }
+
+  static writeAll(context: common.Context, payload: SecretPayload): Promise<void> {
+    return SecretStore.runSerialized<void>((): Promise<void> =>
+      SecretStore.writeAllUnsafe(context, payload));
+  }
+
+  static saveEnrollment(
     context: common.Context,
     token: string,
     config: string,
     ca: string,
     identity: string
   ): Promise<void> {
-    const current = await SecretStore.readAll(context);
-    current.token = token;
-    current.config = config;
-    current.ca = ca;
-    current.gatewayIdentity = identity;
-    await SecretStore.writeAll(context, current);
+    return SecretStore.runSerialized<void>(async (): Promise<void> => {
+      const current = await SecretStore.readAllUnsafe(context);
+      current.token = token;
+      current.config = config;
+      current.ca = ca;
+      current.gatewayIdentity = identity;
+      await SecretStore.writeAllUnsafe(context, current);
+    });
   }
 
-  static async saveConfig(context: common.Context, config: string): Promise<void> {
-    const current = await SecretStore.readAll(context);
-    current.config = config;
-    await SecretStore.writeAll(context, current);
+  static saveConfig(context: common.Context, config: string): Promise<void> {
+    return SecretStore.runSerialized<void>(async (): Promise<void> => {
+      const current = await SecretStore.readAllUnsafe(context);
+      current.config = config;
+      await SecretStore.writeAllUnsafe(context, current);
+    });
   }
 
-  static async saveManaged(context: common.Context, managed: string): Promise<void> {
-    const current = await SecretStore.readAll(context);
-    current.managed = managed;
-    await SecretStore.writeAll(context, current);
+  static saveManaged(context: common.Context, managed: string): Promise<void> {
+    return SecretStore.runSerialized<void>(async (): Promise<void> => {
+      const current = await SecretStore.readAllUnsafe(context);
+      current.managed = managed;
+      await SecretStore.writeAllUnsafe(context, current);
+    });
   }
 
-  static async saveSdwan(context: common.Context, sdwan: string): Promise<void> {
-    const current = await SecretStore.readAll(context);
-    current.sdwan = sdwan;
-    await SecretStore.writeAll(context, current);
+  static saveSdwan(context: common.Context, sdwan: string): Promise<void> {
+    return SecretStore.runSerialized<void>(async (): Promise<void> => {
+      const current = await SecretStore.readAllUnsafe(context);
+      current.sdwan = sdwan;
+      await SecretStore.writeAllUnsafe(context, current);
+    });
   }
 }

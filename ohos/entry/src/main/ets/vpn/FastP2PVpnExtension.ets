@@ -74,6 +74,8 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
   private restartTimer: number = 0;
   private recoveryTimestamps: number[] = [];
   private workerStopResolver?: () => void;
+  private replaceTunResolver?: (ok: boolean) => void;
+  private pendingManagedSave: Promise<void> = Promise.resolve();
 
   onCreate(want: Want): void {
     this.stopping = false;
@@ -146,7 +148,8 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
       return;
     }
     await this.stopWorkerGracefully();
-    this.destroyVpn();
+    await this.destroyVpn();
+    await this.pendingManagedSave;
     this.currentPlan = undefined;
     this.dnsMounted = false;
     this.dnsTransitionSince = 0;
@@ -363,9 +366,20 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
       this.handleDnsStateTransition(msg.sdwanDnsReady === true);
       this.flushStatus();
     } else if (msg.type === 'saveManaged' && msg.managedJson !== undefined) {
-      SecretStore.saveManaged(this.context, msg.managedJson).catch((error: Object): void => {
-        AppLog.warning(this.context, 'Failed to persist managed config', error);
+      const payload = msg.managedJson;
+      this.pendingManagedSave = this.pendingManagedSave.then(async (): Promise<void> => {
+        try {
+          await SecretStore.saveManaged(this.context, payload);
+        } catch (error) {
+          AppLog.warning(this.context, 'Failed to persist managed config', error);
+        }
       });
+    } else if (msg.type === 'replaceTunResult') {
+      if (this.replaceTunResolver !== undefined) {
+        const resolve = this.replaceTunResolver;
+        this.replaceTunResolver = undefined;
+        resolve(msg.ok === true);
+      }
     } else if (msg.type === 'restartRequested') {
       AppLog.info(this.context, `client restart triggered: ${msg.reason ?? 'restart'}`);
       this.startNativeSession().catch((error: Object): void => {
@@ -463,14 +477,19 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
 
   private async switchVpnDns(plan: SdwanPlan, wantDns: boolean): Promise<void> {
     try {
-      this.destroyVpn();
+      await this.destroyVpn();
       const newFd = await this.createVpnInterface(plan, wantDns);
       if (newFd >= 0 && this.coreWorker !== undefined) {
-        this.coreWorker.postMessage({ cmd: 'replaceTun', tunFd: newFd });
-        this.dnsMounted = wantDns;
-        this.statusSnapshot.dnsMountedLive = wantDns;
-        AppLog.info(this.context, wantDns ? `SD-WAN DNS mounted (${plan.dns})` : 'SD-WAN DNS withdrawn');
-        this.flushStatus();
+        const replaced = await this.sendReplaceTun(newFd);
+        if (replaced) {
+          this.dnsMounted = wantDns;
+          this.statusSnapshot.dnsMountedLive = wantDns;
+          AppLog.info(this.context, wantDns ? `SD-WAN DNS mounted (${plan.dns})` : 'SD-WAN DNS withdrawn');
+          this.flushStatus();
+        } else {
+          this.dnsRetryAfter = Date.now() + 10000;
+          AppLog.warning(this.context, 'replaceSdwanTun rejected new TUN fd');
+        }
       } else {
         this.dnsRetryAfter = Date.now() + 10000;
       }
@@ -478,6 +497,34 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
       this.dnsRetryAfter = Date.now() + 10000;
       AppLog.warning(this.context, 'could not update VPN DNS state', error);
     }
+  }
+
+  private sendReplaceTun(newFd: number): Promise<boolean> {
+    const w = this.coreWorker;
+    if (w === undefined) {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve: (ok: boolean) => void): void => {
+      let settled = false;
+      const done = (ok: boolean): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.replaceTunResolver = undefined;
+        resolve(ok);
+      };
+      this.replaceTunResolver = done;
+      const timer = setTimeout((): void => {
+        done(false);
+      }, 2000);
+      try {
+        w.postMessage({ cmd: 'replaceTun', tunFd: newFd });
+      } catch (_) {
+        clearTimeout(timer);
+        done(false);
+      }
+    });
   }
 
   private async createVpnInterface(plan: SdwanPlan, withDns: boolean): Promise<number> {
@@ -520,14 +567,16 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
     return fd;
   }
 
-  private destroyVpn(): void {
+  private async destroyVpn(): Promise<void> {
     const conn = this.connection;
     this.connection = undefined;
     this.tunFd = -1;
     if (conn !== undefined) {
-      conn.destroy().catch((error: Object): void => {
+      try {
+        await conn.destroy();
+      } catch (error) {
         hilog.warn(DOMAIN, TAG, 'Failed to destroy VPN connection: %{public}s', String(error));
-      });
+      }
     }
   }
 
@@ -618,8 +667,12 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
     this.statusSnapshot.connectedAtMs = 0;
     this.statusSnapshot.lifecycleState = 'failed';
     this.flushStatus();
-    this.context.terminateSelf().catch((error: Object): void => {
-      hilog.warn(DOMAIN, TAG, 'Failed to terminateSelf after fatal failure: %{public}s', String(error));
+    vpnExtension.stopVpnExtensionAbility({
+      deviceId: '',
+      bundleName: this.context.extensionAbilityInfo.bundleName,
+      abilityName: this.context.extensionAbilityInfo.name
+    }).catch((error: Object): void => {
+      hilog.warn(DOMAIN, TAG, 'Failed to stop VPN extension after fatal failure: %{public}s', String(error));
     });
   }
 
