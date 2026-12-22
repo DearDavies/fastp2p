@@ -73,6 +73,8 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
   private watchdogTimer: number = 0;
   private restartTimer: number = 0;
   private recoveryTimestamps: number[] = [];
+  private vpnRecoveryTimestamps: number[] = [];
+  private vpnRecoveryInProgress: boolean = false;
   private workerStopResolver?: () => void;
   private replaceTunResolver?: (ok: boolean) => void;
   private pendingManagedSave: Promise<void> = Promise.resolve();
@@ -354,6 +356,11 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
         : newState === 1 ? '正在连接网关' : '未连接';
       if (eventType === 1 && message.length > 0) {
         this.statusSnapshot.lastError = message;
+        if (message.includes('SD-WAN TUN read failed') && this.currentPlan !== undefined) {
+          this.recoverVpnInterface().catch((error: Object): void => {
+            AppLog.warning(this.context, 'VPN interface recovery failed', error);
+          });
+        }
       }
       this.flushStatus();
     } else if (msg.type === 'metrics') {
@@ -566,12 +573,17 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
       routes,
       mtu: 1280,
       isIPv4Accepted: true,
-      isIPv6Accepted: true,
+      isIPv6Accepted: false,
       isBlocking: false,
       blockedApplications: [this.context.extensionAbilityInfo.bundleName]
     };
     if (withDns && plan.dns.length > 0 && plan.dnsRouted) {
       config.dnsAddresses = [plan.dns];
+    }
+    try {
+      await conn.protectProcessNet();
+    } catch (error) {
+      AppLog.warning(this.context, 'protectProcessNet unavailable', error);
     }
     const fd = await conn.create(config);
     if (fd < 0) {
@@ -643,6 +655,50 @@ export default class FastP2PVpnExtension extends VpnExtensionAbility {
     try {
       w.terminate();
     } catch (_) {
+    }
+  }
+
+  private async recoverVpnInterface(): Promise<void> {
+    if (this.stopping || this.vpnRecoveryInProgress || this.currentPlan === undefined) {
+      return;
+    }
+    this.vpnRecoveryInProgress = true;
+    const plan = this.currentPlan;
+    try {
+      const now = Date.now();
+      this.vpnRecoveryTimestamps = this.vpnRecoveryTimestamps.filter((ts: number): boolean =>
+        now - ts < RECOVERY_WINDOW_MS);
+      if (this.vpnRecoveryTimestamps.length >= MAX_RECOVERIES_PER_WINDOW) {
+        AppLog.warning(this.context, 'VPN TUN recovery attempts exhausted; restarting native session');
+        this.vpnRecoveryTimestamps = [];
+        await this.startNativeSession();
+        return;
+      }
+      const idx = Math.min(this.vpnRecoveryTimestamps.length, RECOVERY_DELAYS_MS.length - 1);
+      const delay = RECOVERY_DELAYS_MS[idx];
+      this.vpnRecoveryTimestamps.push(now);
+      AppLog.warning(this.context, `SD-WAN TUN lost; rebuilding VPN interface in ${delay}ms`);
+      await this.destroyVpn();
+      await new Promise<void>((resolve: () => void): void => {
+        setTimeout(resolve, delay);
+      });
+      if (this.stopping) {
+        return;
+      }
+      const newFd = await this.createVpnInterface(plan, this.dnsMounted);
+      if (newFd >= 0 && this.coreWorker !== undefined) {
+        const ok = await this.sendReplaceTun(newFd);
+        if (ok) {
+          AppLog.info(this.context, 'SD-WAN VPN interface rebuilt and reattached');
+          this.statusSnapshot.lastError = '';
+          this.statusSnapshot.vpnPermissionPending = false;
+          this.flushStatus();
+          return;
+        }
+      }
+      await this.startNativeSession();
+    } finally {
+      this.vpnRecoveryInProgress = false;
     }
   }
 
