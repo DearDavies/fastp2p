@@ -457,7 +457,9 @@ struct Index {
   }
 
   build() {
-    this.BuildRoot(getPalette(this.dark))
+    Column() {
+      this.BuildRoot(getPalette(this.dark))
+    }
   }
 
   @Builder
