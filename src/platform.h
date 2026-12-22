@@ -107,6 +107,14 @@ typedef struct {
     uint32_t mask;
 } op_ipv4_if;
 unsigned op_local_private_ipv4s(op_ipv4_if *out, unsigned max);
+#define OP_LOCAL_IPV6_MAX 16
+typedef struct {
+    op_addr addr;
+    uint32_t prefered_lft;
+    uint8_t temporary;
+} op_ipv6_gua;
+void op_ipv6_gua_sort(op_ipv6_gua *items, unsigned count);
+unsigned op_local_gua_ipv6s(op_ipv6_gua *out, unsigned max);
 int op_addr_socketname(op_socket fd, op_addr *out);
 int op_addr_peername(op_socket fd, op_addr *out);
 int op_platform_init(void);

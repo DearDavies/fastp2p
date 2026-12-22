@@ -6,12 +6,29 @@
 #ifdef _WIN32
 #include <mstcpip.h>
 #include <mswsock.h>
+#include <iphlpapi.h>
 #endif
 #ifndef _WIN32
 #include <fcntl.h>
 #include <net/if.h>
+#include <stdio.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <netinet/in.h>
+#if !TARGET_OS_IPHONE && defined(__has_include)
+#if __has_include(<netinet6/in6_var.h>)
+#if __has_include(<netinet/in_var.h>)
+#include <netinet/in_var.h>
+#endif
+#include <netinet6/in6_var.h>
+#endif
+#endif
+#endif
 #if !defined(__ANDROID__) || __ANDROID_API__ >= 24
 #include <ifaddrs.h>
 #endif
@@ -757,6 +774,352 @@ unsigned op_local_private_ipv4s(op_ipv4_if *out, unsigned max) {
         freeifaddrs(list);
     }
 #endif
+    return count;
+}
+static int ipv6_gua_better(const op_ipv6_gua *a, const op_ipv6_gua *b) {
+    if (a->temporary != b->temporary)
+        return a->temporary < b->temporary;
+    return a->prefered_lft > b->prefered_lft;
+}
+void op_ipv6_gua_sort(op_ipv6_gua *items, unsigned count) {
+    if (!items || count < 2u)
+        return;
+    for (unsigned i = 1u; i < count; ++i) {
+        op_ipv6_gua cur = items[i];
+        unsigned j = i;
+        while (j > 0u && ipv6_gua_better(&cur, &items[j - 1u])) {
+            items[j] = items[j - 1u];
+            --j;
+        }
+        items[j] = cur;
+    }
+}
+static void ipv6_gua_append(op_ipv6_gua *out, unsigned *count, unsigned max,
+                            const uint8_t bytes[16], uint32_t pref_lft, uint8_t temporary) {
+    if (!bytes || (bytes[0] & 0xE0u) != 0x20u || !pref_lft)
+        return;
+    op_ipv6_gua cand;
+    memset(&cand, 0, sizeof(cand));
+    cand.addr.u.in6.sin6_family = AF_INET6;
+    memcpy(cand.addr.u.in6.sin6_addr.s6_addr, bytes, 16);
+    cand.addr.len = (op_socklen)sizeof(cand.addr.u.in6);
+    cand.prefered_lft = pref_lft;
+    cand.temporary = temporary ? 1u : 0u;
+    for (unsigned i = 0; i < *count; ++i) {
+        if (memcmp(out[i].addr.u.in6.sin6_addr.s6_addr, bytes, 16) == 0) {
+            if (ipv6_gua_better(&cand, &out[i]))
+                out[i] = cand;
+            return;
+        }
+    }
+    if (*count < max) {
+        out[(*count)++] = cand;
+        return;
+    }
+    unsigned worst = 0u;
+    for (unsigned i = 1u; i < *count; ++i)
+        if (ipv6_gua_better(&out[worst], &out[i]))
+            worst = i;
+    if (ipv6_gua_better(&cand, &out[worst]))
+        out[worst] = cand;
+}
+#if defined(__linux__)
+static int linux_if_up_non_lo(int ctl_fd, unsigned ifindex, const char *ifname_in) {
+    if (ctl_fd < 0)
+        return 1;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    if (ifname_in && *ifname_in) {
+        size_t n = strlen(ifname_in);
+        if (n >= sizeof(ifr.ifr_name))
+            return 0;
+        memcpy(ifr.ifr_name, ifname_in, n + 1);
+    } else if (!if_indextoname(ifindex, ifr.ifr_name)) {
+        return 0;
+    }
+    if (ioctl(ctl_fd, SIOCGIFFLAGS, &ifr) != 0)
+        return (errno == EACCES || errno == EPERM) ? 1 : 0;
+    return (ifr.ifr_flags & IFF_UP) && !(ifr.ifr_flags & IFF_LOOPBACK);
+}
+static int linux_gua_via_netlink(op_ipv6_gua *buf, unsigned *count, unsigned cap) {
+    int fd = socket(AF_NETLINK, SOCK_DGRAM, NETLINK_ROUTE);
+    if (fd < 0)
+        return -1;
+    struct timeval tv = {.tv_sec = 0, .tv_usec = 200000};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct {
+        struct nlmsghdr nh;
+        struct ifaddrmsg ifa;
+    } req;
+    memset(&req, 0, sizeof(req));
+    req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifa));
+    req.nh.nlmsg_type = RTM_GETADDR;
+    req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req.nh.nlmsg_seq = 1u;
+    req.ifa.ifa_family = AF_INET6;
+    if (send(fd, &req, req.nh.nlmsg_len, 0) < 0) {
+        close(fd);
+        return -1;
+    }
+    int ctl_fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    union {
+        struct nlmsghdr nh;
+        unsigned char raw[16384];
+    } rbuf;
+    int done = 0, ok = 0;
+    while (!done) {
+        ssize_t n = recv(fd, rbuf.raw, sizeof(rbuf.raw), 0);
+        if (n <= 0 || n > (ssize_t)sizeof(rbuf.raw))
+            break;
+        int rem = (int)n;
+        for (struct nlmsghdr *nh = &rbuf.nh;
+             rem >= (int)sizeof(*nh) && NLMSG_OK(nh, (unsigned)rem);
+             nh = NLMSG_NEXT(nh, rem)) {
+            if (nh->nlmsg_type == NLMSG_DONE) {
+                done = 1;
+                ok = 1;
+                break;
+            }
+            if (nh->nlmsg_type == NLMSG_ERROR) {
+                done = 1;
+                break;
+            }
+            if (nh->nlmsg_type != RTM_NEWADDR ||
+                nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg)))
+                continue;
+            struct ifaddrmsg *ifa = (struct ifaddrmsg *)NLMSG_DATA(nh);
+            if (ifa->ifa_family != AF_INET6 || ifa->ifa_scope != RT_SCOPE_UNIVERSE)
+                continue;
+            uint32_t flags = (uint32_t)ifa->ifa_flags;
+            uint32_t pref_lft = 1u;
+            uint32_t valid_lft = 1u;
+            int has_ci = 0, has_local = 0, has_addr = 0;
+            uint8_t local_b[16], addr_b[16];
+            int rlen = (int)IFA_PAYLOAD(nh);
+            for (struct rtattr *rta = IFA_RTA(ifa);
+                 rlen > 0 && RTA_OK(rta, rlen);
+                 rta = RTA_NEXT(rta, rlen)) {
+                if (rta->rta_type == IFA_LOCAL && RTA_PAYLOAD(rta) == 16) {
+                    memcpy(local_b, RTA_DATA(rta), 16);
+                    has_local = 1;
+                } else if (rta->rta_type == IFA_ADDRESS && RTA_PAYLOAD(rta) == 16) {
+                    memcpy(addr_b, RTA_DATA(rta), 16);
+                    has_addr = 1;
+                } else if (rta->rta_type == IFA_CACHEINFO &&
+                           RTA_PAYLOAD(rta) >= sizeof(struct ifa_cacheinfo)) {
+                    struct ifa_cacheinfo ci;
+                    memcpy(&ci, RTA_DATA(rta), sizeof(ci));
+                    pref_lft = ci.ifa_prefered;
+                    valid_lft = ci.ifa_valid;
+                    has_ci = 1;
+                }
+#ifdef IFA_FLAGS
+                else if (rta->rta_type == IFA_FLAGS && RTA_PAYLOAD(rta) >= sizeof(uint32_t)) {
+                    memcpy(&flags, RTA_DATA(rta), sizeof(flags));
+                }
+#endif
+            }
+            if (!has_local && !has_addr)
+                continue;
+            if (flags & (IFA_F_DEPRECATED | IFA_F_TENTATIVE | IFA_F_DADFAILED))
+                continue;
+            if (has_ci && (valid_lft == 0u || pref_lft == 0u))
+                continue;
+            if (!linux_if_up_non_lo(ctl_fd, ifa->ifa_index, NULL))
+                continue;
+            uint8_t is_temp = (flags & IFA_F_TEMPORARY) ? 1u : 0u;
+            ipv6_gua_append(buf, count, cap, has_local ? local_b : addr_b,
+                            has_ci ? pref_lft : 1u, is_temp);
+        }
+    }
+    if (ctl_fd >= 0)
+        close(ctl_fd);
+    close(fd);
+    return ok ? 0 : -1;
+}
+static int hex_nibble(char ch) {
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+        return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return ch - 'A' + 10;
+    return -1;
+}
+static int linux_gua_via_proc(op_ipv6_gua *buf, unsigned *count, unsigned cap) {
+    FILE *fp = fopen("/proc/net/if_inet6", "r");
+    if (!fp)
+        return -1;
+    int ctl_fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        char hex[40], ifname[64];
+        unsigned ifidx = 0, plen = 0, scope = 0, flags = 0;
+        if (sscanf(line, "%32s %x %x %x %x %63s", hex, &ifidx, &plen, &scope, &flags, ifname) != 6)
+            continue;
+        if (scope != 0u || strlen(hex) != 32u)
+            continue;
+        if (flags & (0x20u | 0x40u | 0x08u))
+            continue;
+        uint8_t bytes[16];
+        int bad = 0;
+        for (unsigned i = 0; i < 16u; ++i) {
+            int hi = hex_nibble(hex[i * 2u]);
+            int lo = hex_nibble(hex[i * 2u + 1u]);
+            if (hi < 0 || lo < 0) {
+                bad = 1;
+                break;
+            }
+            bytes[i] = (uint8_t)((hi << 4) | lo);
+        }
+        if (bad || !linux_if_up_non_lo(ctl_fd, ifidx, ifname))
+            continue;
+        uint8_t is_temp = (flags & 0x01u) ? 1u : 0u;
+        ipv6_gua_append(buf, count, cap, bytes, 1u, is_temp);
+    }
+    if (ctl_fd >= 0)
+        close(ctl_fd);
+    fclose(fp);
+    return 0;
+}
+#endif
+unsigned op_local_gua_ipv6s(op_ipv6_gua *out, unsigned max) {
+    op_ipv6_gua scratch[OP_LOCAL_IPV6_MAX];
+    op_ipv6_gua *buf = (out && max) ? out : scratch;
+    unsigned cap = (out && max) ? max : OP_LOCAL_IPV6_MAX;
+    unsigned count = 0;
+#ifdef _WIN32
+    ULONG blen = 16384u;
+    IP_ADAPTER_ADDRESSES *addrs = NULL;
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG rv = ERROR_BUFFER_OVERFLOW;
+    for (int tr = 0; tr < 4 && rv == ERROR_BUFFER_OVERFLOW; ++tr) {
+        IP_ADAPTER_ADDRESSES *next = realloc(addrs, blen);
+        if (!next) {
+            rv = ERROR_NOT_ENOUGH_MEMORY;
+            break;
+        }
+        addrs = next;
+        rv = GetAdaptersAddresses(AF_INET6, flags, NULL, addrs, &blen);
+    }
+    if (rv == NO_ERROR && addrs) {
+        for (const IP_ADAPTER_ADDRESSES *aa = addrs; aa; aa = aa->Next) {
+            if (aa->OperStatus != IfOperStatusUp || aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
+                continue;
+            for (const IP_ADAPTER_UNICAST_ADDRESS *ua = aa->FirstUnicastAddress; ua; ua = ua->Next) {
+                if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET6)
+                    continue;
+                if (ua->DadState != IpDadStatePreferred ||
+                    ua->ValidLifetime == 0u || ua->PreferredLifetime == 0u)
+                    continue;
+                const struct sockaddr_in6 *sa6 = (const struct sockaddr_in6 *)ua->Address.lpSockaddr;
+                uint8_t is_temp = (ua->SuffixOrigin == IpSuffixOriginRandom) ? 1u : 0u;
+                ipv6_gua_append(buf, &count, cap, sa6->sin6_addr.s6_addr,
+                                (uint32_t)ua->PreferredLifetime, is_temp);
+            }
+        }
+    }
+    free(addrs);
+#elif defined(__linux__)
+    int nl_ok = linux_gua_via_netlink(buf, &count, cap) == 0;
+    if (!nl_ok) {
+        int proc_ok = linux_gua_via_proc(buf, &count, cap) == 0;
+#if !defined(__ANDROID__) || __ANDROID_API__ >= 24
+        if (!proc_ok) {
+            struct ifaddrs *list = NULL;
+            if (getifaddrs(&list) == 0 && list) {
+                for (const struct ifaddrs *ifa = list; ifa; ifa = ifa->ifa_next) {
+                    if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6 ||
+                        !(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
+                        continue;
+                    const struct sockaddr_in6 *sa6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
+                    ipv6_gua_append(buf, &count, cap, sa6->sin6_addr.s6_addr, 1u, 0u);
+                }
+                freeifaddrs(list);
+            }
+        }
+#else
+        (void)proc_ok;
+#endif
+    }
+#elif defined(__APPLE__)
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) == 0 && list) {
+#if defined(SIOCGIFAFLAG_IN6) || defined(SIOCGIFALIFETIME_IN6)
+        int ctl_fd = socket(AF_INET6, SOCK_DGRAM, 0);
+#endif
+#ifdef SIOCGIFALIFETIME_IN6
+        time_t now_t = time(NULL);
+#endif
+        for (const struct ifaddrs *ifa = list; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6 ||
+                !(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
+                continue;
+            const struct sockaddr_in6 *sa6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
+            uint8_t is_temp = 0u;
+            uint32_t pref_lft = 1u;
+#if defined(SIOCGIFAFLAG_IN6) || defined(SIOCGIFALIFETIME_IN6)
+            if (ctl_fd >= 0 && ifa->ifa_name) {
+                struct in6_ifreq ifr6;
+                size_t n = strlen(ifa->ifa_name);
+                if (n < sizeof(ifr6.ifr_name)) {
+#ifdef SIOCGIFAFLAG_IN6
+                    memset(&ifr6, 0, sizeof(ifr6));
+                    memcpy(ifr6.ifr_name, ifa->ifa_name, n + 1);
+                    ifr6.ifr_addr = *sa6;
+                    if (ioctl(ctl_fd, SIOCGIFAFLAG_IN6, &ifr6) == 0) {
+                        int aflags = ifr6.ifr_ifru.ifru_flags6;
+                        if (aflags & (IN6_IFF_DEPRECATED | IN6_IFF_TENTATIVE |
+                                      IN6_IFF_DUPLICATED | IN6_IFF_DETACHED))
+                            continue;
+                        if (aflags & IN6_IFF_TEMPORARY)
+                            is_temp = 1u;
+                    }
+#endif
+#ifdef SIOCGIFALIFETIME_IN6
+                    memset(&ifr6, 0, sizeof(ifr6));
+                    memcpy(ifr6.ifr_name, ifa->ifa_name, n + 1);
+                    ifr6.ifr_addr = *sa6;
+                    if (ioctl(ctl_fd, SIOCGIFALIFETIME_IN6, &ifr6) == 0) {
+                        uint32_t vl = ifr6.ifr_ifru.ifru_lifetime.ia6t_vltime;
+                        uint32_t pl = ifr6.ifr_ifru.ifru_lifetime.ia6t_pltime;
+                        time_t pexp = ifr6.ifr_ifru.ifru_lifetime.ia6t_preferred;
+                        if (vl == 0u || pl == 0u)
+                            continue;
+                        if (pexp > 0) {
+                            if (pexp <= now_t)
+                                continue;
+                            pref_lft = (uint32_t)(pexp - now_t);
+                        } else {
+                            pref_lft = pl;
+                        }
+                    }
+#endif
+                }
+            }
+#endif
+            ipv6_gua_append(buf, &count, cap, sa6->sin6_addr.s6_addr, pref_lft, is_temp);
+        }
+#if defined(SIOCGIFAFLAG_IN6) || defined(SIOCGIFALIFETIME_IN6)
+        if (ctl_fd >= 0)
+            close(ctl_fd);
+#endif
+        freeifaddrs(list);
+    }
+#elif !defined(__ANDROID__) || __ANDROID_API__ >= 24
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) == 0 && list) {
+        for (const struct ifaddrs *ifa = list; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6 ||
+                !(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
+                continue;
+            const struct sockaddr_in6 *sa6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
+            ipv6_gua_append(buf, &count, cap, sa6->sin6_addr.s6_addr, 1u, 0u);
+        }
+        freeifaddrs(list);
+    }
+#endif
+    op_ipv6_gua_sort(buf, count);
     return count;
 }
 static int op_addr_socket(op_socket fd, int peer, op_addr *out) {

@@ -58,6 +58,7 @@ typedef struct {
     op_addr target_used[FP_TCP_PROBE_MAX];
     op_socket fd, held[FP_TCP_PROBE_MAX];
     op_addr source;
+    op_addr bind_addr;
     uint16_t source_port;
     int fresh_source;
     int phase, prepared;
@@ -89,6 +90,7 @@ typedef struct {
     unsigned server_count;
     fp_tcp_family family[OP_FAM_COUNT];
     int gateway_probe_v4;
+    op_addr v6_bind_addr;
     fp_tcp_resolver *resolver;
     fp_tcp_resolve_fn resolve;
     void (*wake_fn)(void *);
@@ -101,6 +103,7 @@ typedef struct {
 void fp_tcp_nat_init(fp_tcp_nat *state);
 int fp_tcp_nat_configure(fp_tcp_nat *state, json_object *servers);
 void fp_tcp_nat_prepare(fp_tcp_nat *state, const op_addr gateway[OP_FAM_COUNT], int families);
+void fp_tcp_nat_prepare_v6(fp_tcp_nat *state, const op_addr *gateway_v6);
 int fp_tcp_nat_step(fp_tcp_nat *state, uint64_t now);
 void fp_tcp_nat_reset_async(fp_tcp_nat *state);
 void fp_tcp_nat_close(fp_tcp_nat *state);

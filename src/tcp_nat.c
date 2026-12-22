@@ -552,6 +552,10 @@ void fp_tcp_nat_prepare(fp_tcp_nat *s, const op_addr gateway[OP_FAM_COUNT], int 
         if (!(families & (1 << f)))
             continue;
         family_begin(k, &gateway[f], f, s->servers, s->server_count, s->resolver != NULL);
+        memset(&k->bind_addr, 0, sizeof(k->bind_addr));
+        if (f == OP_FAM_V6 && s->v6_bind_addr.len &&
+            op_addr_family(&s->v6_bind_addr) == AF_INET6)
+            k->bind_addr = s->v6_bind_addr;
         k->gateway_probe_v4 = s->gateway_probe_v4;
         k->obs_ttl = 0;
         k->init_ttl = 0;
@@ -560,6 +564,20 @@ void fp_tcp_nat_prepare(fp_tcp_nat *s, const op_addr gateway[OP_FAM_COUNT], int 
             k->resolving = 1;
         }
     }
+}
+void fp_tcp_nat_prepare_v6(fp_tcp_nat *s, const op_addr *gateway_v6) {
+    if (!s || !gateway_v6 || !gateway_v6->len || op_addr_family(gateway_v6) != AF_INET6)
+        return;
+    fp_tcp_family *k = &s->family[OP_FAM_V6];
+    if (k->phase || k->resolving || k->awaiting)
+        return;
+    family_close(k);
+    family_begin(k, gateway_v6, OP_FAM_V6, NULL, 0, 0);
+    memset(&k->bind_addr, 0, sizeof(k->bind_addr));
+    if (s->v6_bind_addr.len && op_addr_family(&s->v6_bind_addr) == AF_INET6)
+        k->bind_addr = s->v6_bind_addr;
+    k->obs_ttl = 0;
+    k->init_ttl = 0;
 }
 static int connected(op_socket fd) {
     op_pollfd poll = {.fd = fd, .events = POLLOUT};
@@ -598,8 +616,13 @@ static void slot_launch(fp_tcp_family *k, int family, uint64_t now) {
     memset(&bind_to, 0, sizeof(bind_to));
     s->fd = -1;
     if (k->source.len || (!k->fresh_source && k->source_port) || family != OP_FAM_V4) {
+        int used_v6_bind = 0;
         if (k->source.len) {
             bind_to = k->source;
+        } else if (family == OP_FAM_V6 && k->bind_addr.len) {
+            bind_to = k->bind_addr;
+            op_addr_set_port(&bind_to, (!k->fresh_source && k->source_port) ? k->source_port : 0);
+            used_v6_bind = 1;
         } else if (!k->fresh_source && k->source_port) {
             if (op_addr_from_text(&bind_to, family == OP_FAM_V6 ? "::" : "0.0.0.0", k->source_port))
                 return;
@@ -608,10 +631,24 @@ static void slot_launch(fp_tcp_family *k, int family, uint64_t now) {
         }
         s->fd = op_socket_open(op_index_family(family), SOCK_STREAM, 0);
         v6_only(s->fd, family);
-        if (s->fd < 0 || op_reuse_socket(s->fd) || op_bind(s->fd, &bind_to.u.sa, bind_to.len)) {
-            if (s->fd >= 0) { op_close(s->fd); s->fd = -1; }
-            return;
+        if (s->fd >= 0 && (op_reuse_socket(s->fd) || op_bind(s->fd, &bind_to.u.sa, bind_to.len))) {
+            op_close(s->fd);
+            s->fd = -1;
+            if (used_v6_bind) {
+                uint16_t bp = (!k->fresh_source && k->source_port) ? k->source_port : 0;
+                if (!op_addr_from_text(&bind_to, "::", bp)) {
+                    s->fd = op_socket_open(op_index_family(family), SOCK_STREAM, 0);
+                    v6_only(s->fd, family);
+                    if (s->fd >= 0 &&
+                        (op_reuse_socket(s->fd) || op_bind(s->fd, &bind_to.u.sa, bind_to.len))) {
+                        op_close(s->fd);
+                        s->fd = -1;
+                    }
+                }
+            }
         }
+        if (s->fd < 0)
+            return;
     } else {
         for (unsigned tr = 0; tr < 4u && s->fd < 0; ++tr) {
             uint16_t rraw = 0;
