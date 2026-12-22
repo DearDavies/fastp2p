@@ -247,6 +247,8 @@ jobs:
             -DBUILD_TESTING=OFF \
             -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/ohos-arm64"
           cmake --build build/ohos --target fastp2p --parallel 4
+          set -x
+          ls -la build/ohos/libfastp2p.so*
           SO=build/ohos/libfastp2p.so
           test -s "$SO"
           readelf -h "$SO" | grep -q 'Machine:.*AArch64'

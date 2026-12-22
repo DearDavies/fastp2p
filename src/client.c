@@ -35921,7 +35921,7 @@ fail:
     return rv;
 }
 
-int fp_client_rules_prepare(fastp2p_client *c, const char *json, fp_rule_update **out) {
+FASTP2P_API int fp_client_rules_prepare(fastp2p_client *c, const char *json, fp_rule_update **out) {
     return rules_prepare_sections_ex(c, json, 1, 1, 0, out);
 }
 
