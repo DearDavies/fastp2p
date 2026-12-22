@@ -7,6 +7,8 @@
 #define COBJMACROS
 #include <windows.h>
 #include <netfw.h>
+#elif defined(__OHOS__)
+#define FP_FW_IOS 1
 #elif defined(__APPLE__)
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE

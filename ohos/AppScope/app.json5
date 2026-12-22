@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "top.fastp2p.cclient",
+    "vendor": "FastP2P",
+    "versionCode": 200230,
+    "versionName": "2.0.230",
+    "icon": "$media:layered_image",
+    "label": "$string:app_name"
+  }
+}

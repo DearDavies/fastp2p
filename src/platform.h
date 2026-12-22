@@ -5,6 +5,9 @@
 #include <errno.h>
 #if defined(__ANDROID__)
 #define FASTP2P_PLATFORM_OS "android-c"
+#elif defined(__OHOS__)
+#define FASTP2P_OHOS 1
+#define FASTP2P_PLATFORM_OS "ohos-c"
 #elif defined(_WIN32)
 #define FASTP2P_PLATFORM_OS "windows-c"
 #elif defined(__APPLE__)

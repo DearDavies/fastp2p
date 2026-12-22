@@ -18,7 +18,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
 #include <linux/fs.h>
 #include <sys/syscall.h>
 #endif
@@ -490,11 +490,13 @@ int fp_update_own_path(char *out, size_t length) {
 #endif
 }
 int fp_update_stage_path(char *out, size_t length) {
-#if defined(__ANDROID__) || defined(FP_UPDATE_IOS)
+#if defined(__ANDROID__) || defined(__OHOS__) || defined(FP_UPDATE_IOS)
     if (!*update_stage_dir)
         return -1;
 #ifdef __ANDROID__
     int n = snprintf(out, length, "%s/fastp2p-update.apk", update_stage_dir);
+#elif defined(__OHOS__)
+    int n = snprintf(out, length, "%s/fastp2p-update.hap", update_stage_dir);
 #else
     int n = snprintf(out, length, "%s/fastp2p-update.pkg", update_stage_dir);
 #endif
@@ -782,7 +784,7 @@ int fp_update_run_pending(char *const argv[]) {
 #endif
 }
 void fp_update_cleanup(void) {
-#if !defined(__ANDROID__) && !defined(FP_UPDATE_IOS)
+#if !defined(__ANDROID__) && !defined(__OHOS__) && !defined(FP_UPDATE_IOS)
     if (pending_update.target[0])
         return;
     char own[4096],previous[4200],directory[4096];

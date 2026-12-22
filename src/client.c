@@ -22497,7 +22497,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                 emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
                 failure = "cannot download or verify the update package";
                 fp_update_discard(staged);
-#if defined(__ANDROID__) || defined(FASTP2P_IOS)
+#if defined(__ANDROID__) || defined(__OHOS__) || defined(FASTP2P_IOS)
             } else {
                 char ready[4300];
                 snprintf(ready, sizeof(ready), "update-ready:%s", staged);
@@ -31708,7 +31708,7 @@ static void report_client(fastp2p_client *c) {
     op_ju(j, "publicUDP", has_udp_listener(c));
     report_port_mapping(c, j);
     op_ju(j, "configPush", c->config_handler != NULL);
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
     int android_sdwan = c->config_handler != NULL && c->config_handler != client_config_apply;
     op_ju(j, "sdwanPush", android_sdwan);
     op_ju(j, "sdwanTopology", android_sdwan);
@@ -36344,7 +36344,7 @@ static void sdwan_win_job_poll(fastp2p_client *c, uint64_t now) {
 #endif
 
 static void sdwan_refresh_firewall(fastp2p_client *c) {
-#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__))
     if (!c || c->validate_only || !fp_sdwan_active(c->sdwan))
         return;
     c->fw_applied_set = 0;
@@ -36619,7 +36619,7 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
             return FASTP2P_OK;
         }
     }
-#if defined(__ANDROID__) || defined(FASTP2P_IOS)
+#if defined(__ANDROID__) || defined(__OHOS__) || defined(FASTP2P_IOS)
     if (old && old_active
 #if defined(FASTP2P_IOS)
         && old->external_tun
@@ -36811,7 +36811,7 @@ int fastp2p_client_sdwan_dns_ready(const fastp2p_client *c) {
 }
 
 static void sync_sdwan_dns(fastp2p_client *c, uint64_t now) {
-#if !defined(__ANDROID__)
+#if !defined(__ANDROID__) && !defined(__OHOS__)
     fp_sdwan *state = c->sdwan;
     if (!state || !state->dns || state->ignore_dns)
         return;

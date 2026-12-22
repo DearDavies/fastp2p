@@ -485,7 +485,7 @@ static int sdwan_has_local_routes(const fp_sdwan *state) {
     return 0;
 }
 
-#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
+#if (defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)) || defined(__APPLE__)
 #include <ifaddrs.h>
 #include <net/if.h>
 
@@ -590,7 +590,7 @@ static int posix_route_on_local_lan(uint32_t network, unsigned bits, const char 
 }
 #endif
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/if_tun.h>
@@ -1777,11 +1777,15 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
 void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
     (void)write(state->fd, packet, length);
 }
-#elif defined(__ANDROID__)
+#elif defined(__ANDROID__) || defined(__OHOS__)
 #include <fcntl.h>
 #include <unistd.h>
 const char *fp_sdwan_check(void) {
+#if defined(__OHOS__)
+    return "HarmonyOS SD-WAN requires a TUN supplied by the app";
+#else
     return "Android SD-WAN requires a TUN supplied by the app";
+#endif
 }
 const char *fp_sdwan_check_capability(void) {
     return fp_sdwan_check();
@@ -3027,7 +3031,7 @@ void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
 #endif
 
 int fp_sdwan_attach(fp_sdwan *state, int fd) {
-#if defined(__ANDROID__) || defined(FASTP2P_IOS)
+#if defined(__ANDROID__) || defined(__OHOS__) || defined(FASTP2P_IOS)
     if (!state || state->fd >= 0 || fd < 0)
         return -1;
     int flags = fcntl(fd, F_GETFL);
@@ -3045,7 +3049,7 @@ int fp_sdwan_attach(fp_sdwan *state, int fd) {
 }
 
 int fp_sdwan_replace(fp_sdwan *state, int fd) {
-#if defined(__ANDROID__) || defined(FASTP2P_IOS)
+#if defined(__ANDROID__) || defined(__OHOS__) || defined(FASTP2P_IOS)
     if (!state || fd < 0)
         return -1;
     int flags = fcntl(fd, F_GETFL);
@@ -3067,14 +3071,14 @@ int fp_sdwan_replace(fp_sdwan *state, int fd) {
 #endif
 }
 
-#if !(defined(__linux__) && !defined(__ANDROID__))
+#if !(defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__))
 int fp_sdwan_heal(fp_sdwan *state) {
     (void)state;
     return 0;
 }
 #endif
 
-#if !(defined(__linux__) && !defined(__ANDROID__)) && !defined(__APPLE__) && !defined(_WIN32)
+#if !(defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)) && !defined(__APPLE__) && !defined(_WIN32)
 int fp_sdwan_sync_routes(fp_sdwan *state) {
     (void)state;
     return 0;
@@ -3097,7 +3101,7 @@ int fp_sdwan_bind_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t lo
 int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const char **error_out) {
     if (error_out)
         *error_out = NULL;
-#if defined(__ANDROID__) || defined(FASTP2P_IOS)
+#if defined(__ANDROID__) || defined(__OHOS__) || defined(FASTP2P_IOS)
     if (old_state && new_state && old_state->fd >= 0 &&
 #if defined(FASTP2P_IOS)
         old_state->external_tun &&

@@ -1,0 +1,6 @@
+{
+  "name": "libentry.so",
+  "types": "./Index.d.ts",
+  "version": "2.0.230",
+  "description": "FastP2P HarmonyOS N-API bindings"
+}

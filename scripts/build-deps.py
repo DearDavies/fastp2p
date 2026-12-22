@@ -27,9 +27,11 @@ LINUX_MUSL = {
     'mips64el': ('mips64el-linux-musl', 'linux64-mips64', ''),
 }
 parser.add_argument('target',choices=['linux-x86_64','windows-x86_64','android-arm64-v8a','android-x86_64',
+    'ohos-arm64','ohos-x86_64',
     'macos-arm64','macos-x86_64','ios-arm64','ios-sim-x86_64','ios-sim-arm64']+['linux-'+a+'-musl' for a in LINUX_MUSL])
 parser.add_argument('--work',default=str(Path.home()/'fastp2p-dev/cross'))
 parser.add_argument('--ndk',default=os.environ.get('ANDROID_NDK_HOME',''))
+parser.add_argument('--ohos-sdk',default=os.environ.get('OHOS_NATIVE_ROOT',''))
 parser.add_argument('--jobs',type=int,default=min(4,os.cpu_count() or 2))
 parser.add_argument('--musl-root',default=os.environ.get('MUSL_CROSS_ROOT',str(Path.home()/'musl-cross')),
     help='directory holding <triple>/bin/<triple>-gcc musl cross toolchains')
@@ -125,6 +127,29 @@ elif args.target.startswith('android-'):
     openssl_extra=['-D__ANDROID_API__=26']
     cmake_common+=['-DCMAKE_TOOLCHAIN_FILE='+str(ndk/'build/cmake/android.toolchain.cmake'),
                    '-DANDROID_ABI='+abi,'-DANDROID_PLATFORM=android-26','-DANDROID_STL=none']
+elif args.target.startswith('ohos-'):
+    ohos_sdk=Path(args.ohos_sdk).resolve()
+    if not (ohos_sdk/'build/cmake/ohos.toolchain.cmake').exists():
+        raise SystemExit('Provide --ohos-sdk or OHOS_NATIVE_ROOT')
+    is_arm64=args.target=='ohos-arm64'
+    ohos_arch='arm64-v8a' if is_arm64 else 'x86_64'
+    ohos_triple='aarch64-linux-ohos' if is_arm64 else 'x86_64-linux-ohos'
+    toolbin=ohos_sdk/'llvm/bin'
+    sysroot=ohos_sdk/'sysroot'
+    environment['OHOS_NATIVE_ROOT']=str(ohos_sdk)
+    environment['PATH']=str(toolbin)+os.pathsep+environment['PATH']
+    environment['AR']=str(toolbin/'llvm-ar')
+    environment['RANLIB']=str(toolbin/'llvm-ranlib')
+    cc_wrapper=build/'ohos-clang.sh'
+    cc_wrapper.write_text(
+        f'#!/bin/sh\nexec "{toolbin}/clang" --target={ohos_triple} --sysroot="{sysroot}" "$@"\n',
+        encoding='utf-8')
+    cc_wrapper.chmod(0o755)
+    environment['CC']=str(cc_wrapper)
+    environment['CFLAGS']=f'-Os -g0 -fPIC -ffunction-sections -fdata-sections -D__OHOS__'
+    openssl_target='linux-aarch64' if is_arm64 else 'linux-x86_64'
+    cmake_common+=['-DCMAKE_TOOLCHAIN_FILE='+str(ohos_sdk/'build/cmake/ohos.toolchain.cmake'),
+                   '-DOHOS_ARCH='+ohos_arch,'-DOHOS_STL=c++_static']
 elif args.target.endswith('-musl'):
     arch=args.target.removeprefix('linux-').removesuffix('-musl')
     triple,openssl_target,arch_flags=LINUX_MUSL[arch]
@@ -298,6 +323,7 @@ else:
     if args.target.startswith('macos-'): curl+=['-DCURL_USE_SECTRUST=ON']
     if args.target.startswith('ios-'): curl+=['-DCURL_CA_BUNDLE=none','-DCURL_CA_PATH=none']
     if args.target.startswith('android-'): curl+=['-DCURL_CA_PATH=/system/etc/security/cacerts']
+    if args.target.startswith('ohos-'): curl+=['-DCURL_CA_BUNDLE=/etc/ssl/certs/cacert.pem','-DCURL_CA_PATH=/etc/ssl/certs']
 cmake('curl',curl)
 stamp.write_text(json.dumps(fingerprint,indent=2)+'\n')
 print('Dependency prefix:',prefix,flush=True)
