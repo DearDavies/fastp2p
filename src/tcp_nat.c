@@ -816,7 +816,8 @@ static void cycle_finish(fp_tcp_family *k, uint64_t now) {
         for (unsigned i = 0; i < k->samples; ++i) {
             if (i > 0 && !op_addr_equal(&k->mapped[i], &k->mapped[0]))
                 all_same_ip = 0;
-            if (k->local_ports[i] >= 1024u && op_addr_port(&k->mapped[i]) == k->local_ports[i])
+            uint16_t lpi = k->local_ports[i] >= 1024u ? k->local_ports[i] : k->source_port;
+            if (lpi >= 1024u && op_addr_port(&k->mapped[i]) == lpi)
                 ++exact_local_match;
         }
         if (k->type == FP_NAT_DEPENDENT && all_same_ip &&
@@ -847,13 +848,27 @@ static void cycle_finish(fp_tcp_family *k, uint64_t now) {
     k->measured_at = now;
     k->addr_only_dep = 0;
     if (k->type == FP_NAT_DEPENDENT) {
+        unsigned pres_cnt = 0;
+        for (unsigned i = 0; i < k->collected; ++i) {
+            uint16_t lpi = k->local_ports[i] >= 1024u ? k->local_ports[i] : k->source_port;
+            if (lpi >= 1024u && op_addr_port(&k->mapped[i]) == lpi)
+                ++pres_cnt;
+        }
         for (unsigned i = 0; i < k->collected && !k->addr_only_dep; ++i) {
+            uint16_t lpi = k->local_ports[i] >= 1024u ? k->local_ports[i] : k->source_port;
             for (unsigned j = i + 1; j < k->collected; ++j) {
+                uint16_t lpj = k->local_ports[j] >= 1024u ? k->local_ports[j] : k->source_port;
+                if (lpi && lpj && lpi != lpj)
+                    continue;
                 if (op_addr_equal(&k->target_used[i], &k->target_used[j]) &&
                     op_addr_port(&k->target_used[i]) != op_addr_port(&k->target_used[j])) {
                     if (op_addr_equal(&k->mapped[i], &k->mapped[j]) &&
-                        op_addr_port(&k->mapped[i]) == op_addr_port(&k->mapped[j]))
-                        k->addr_only_dep = 1;
+                        op_addr_port(&k->mapped[i]) == op_addr_port(&k->mapped[j])) {
+                        if (!(k->collected >= 8u && lpi >= 1024u &&
+                              op_addr_port(&k->mapped[i]) == lpi &&
+                              pres_cnt * 4u <= k->collected))
+                            k->addr_only_dep = 1;
+                    }
                     break;
                 }
             }
