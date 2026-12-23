@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "FastP2P HarmonyOS Client"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "FastP2P"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "FastP2P"
+    },
+    {
+      "name": "permission_reason_device_name",
+      "value": "用于读取本机设备名称作为默认节点名"
+    },
+    {
+      "name": "permission_reason_location",
+      "value": "用于可选的后台低功耗保活心跳，降低系统冻结概率"
+    }
+  ]
+}

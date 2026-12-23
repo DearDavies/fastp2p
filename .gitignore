@@ -7,3 +7,10 @@ __pycache__/
 dist/
 /tests/
 ios/FastP2P.xcodeproj/
+ohos/.hvigor/
+ohos/oh_modules/
+ohos/entry/oh_modules/
+ohos/entry/build/
+ohos/entry/.cxx/
+ohos/entry/.preview/
+ohos/entry/libs/

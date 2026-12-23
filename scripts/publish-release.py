@@ -28,6 +28,9 @@ CLIENT_SOURCE_PATHS = (
     'android/build.gradle', 'android/settings.gradle', 'android/gradle.properties', 'android/gradle',
     'ios/App', 'ios/PacketTunnel', 'ios/Shared', 'ios/CoreBridge',
     'ios/project.yml',
+    'ohos/AppScope', 'ohos/entry/src/main', 'ohos/build-profile.json5',
+    'ohos/oh-package.json5', 'ohos/hvigorfile.ts',
+    'ohos/entry/build-profile.json5', 'ohos/entry/oh-package.json5', 'ohos/entry/hvigorfile.ts',
 )
 
 KINDS = {
@@ -36,6 +39,7 @@ KINDS = {
         'fastp2p-macos-arm64.tar.gz', 'fastp2p-macos-x86_64.tar.gz',
         'fastp2p-android.apk',
         'fastp2p-ios-unsigned.ipa', 'fastp2p-ios-trollstore.tipa',
+        'fastp2p-ohos-unsigned.hap',
         *(f'fastp2p-linux-static-{arch}.tar.gz' for arch in CLIENT_MUSL_ARCHES)])
 }
 

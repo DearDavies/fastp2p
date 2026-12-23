@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "2.0.230",
+  "description": "FastP2P HarmonyOS Client",
+  "main": "",
+  "author": "FastP2P",
+  "license": "AGPL-3.0",
+  "dependencies": {
+    "libentry.so": "file:./src/main/cpp/types/libentry"
+  }
+}
