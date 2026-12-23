@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "top.fastp2p.cclient.ohos",
     "vendor": "FastP2P",
-    "versionCode": 200230,
-    "versionName": "2.0.230",
+    "versionCode": 200231,
+    "versionName": "2.0.231",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }

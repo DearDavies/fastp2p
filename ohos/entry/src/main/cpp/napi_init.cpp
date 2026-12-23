@@ -130,6 +130,7 @@ bool EnsureCoreLoaded() {
               LoadSym(h, "fp_client_rules_commit", tmp.rules_commit) &&
               LoadSym(h, "fp_client_rules_abort", tmp.rules_abort);
     if (!ok) {
+        dlclose(h);
         return false;
     }
     g_api = tmp;

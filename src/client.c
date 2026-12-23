@@ -32250,7 +32250,14 @@ static void connect_gateway(fastp2p_client *c) {
              c->tcp_nat.family[OP_FAM_V4].type, c->families_wanted);
     if (c->automatic_node) {
         char hostname[32];
-        node_base(hostname, c->node_hint[0] ? c->node_hint : c->hostname);
+#if defined(__OHOS__)
+        const char *host_src = (!c->hostname[0] || !strcasecmp(c->hostname, "localhost")) && c->node_hint[0]
+                                   ? c->node_hint
+                                   : c->hostname;
+#else
+        const char *host_src = c->hostname;
+#endif
+        node_base(hostname, host_src);
         size_t used = strlen(c->path);
         snprintf(c->path + used, sizeof(c->path) - used, "&autonode=1&deviceid=%s&hostname=%s",
                  c->device_id, hostname);

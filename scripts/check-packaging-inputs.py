@@ -23,6 +23,28 @@ def main():
             for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
                 if old_path.search(line):
                     problems.append(f'{path.relative_to(repo)}:{number} still names the monorepo')
+
+    cmake_text = (repo / 'CMakeLists.txt').read_text(encoding='utf-8')
+    m_ver = re.search(r'project\([^\n]+\bVERSION\s+(\d+)\.(\d+)\.(\d+)', cmake_text)
+    if not m_ver:
+        problems.append('CMakeLists.txt: missing project VERSION')
+    else:
+        major, minor, patch = (int(m_ver.group(1)), int(m_ver.group(2)), int(m_ver.group(3)))
+        version = f'{major}.{minor}.{patch}'
+        code6 = major * 100000 + minor * 1000 + patch
+        checks = [
+            ('include/fastp2p.h', rf'^#define\s+FASTP2P_VERSION\s+"{re.escape(version)}"\s*$'),
+            ('android/app/build.gradle', rf"^\s*versionName\s+'{re.escape(version)}'\s*$"),
+            ('ios/project.yml', rf'^\s*MARKETING_VERSION:\s*"{re.escape(version)}"\s*$'),
+            ('ios/project.yml', rf'^\s*CURRENT_PROJECT_VERSION:\s*"{code6}"\s*$'),
+            ('ohos/AppScope/app.json5', rf'^\s*"versionName"\s*:\s*"{re.escape(version)}"\s*,?\s*$'),
+            ('ohos/AppScope/app.json5', rf'^\s*"versionCode"\s*:\s*{code6}\s*,?\s*$'),
+        ]
+        for rel_path, pattern in checks:
+            txt = (repo / rel_path).read_text(encoding='utf-8')
+            if not re.search(pattern, txt, flags=re.M):
+                problems.append(f'{rel_path}: version out of sync with CMakeLists.txt ({version} / {code6})')
+
     if problems:
         raise SystemExit('Preflight failed:\n  - ' + '\n  - '.join(problems))
 
