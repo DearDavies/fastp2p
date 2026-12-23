@@ -14,7 +14,11 @@
 #endif
 #define FASTP2P_PLATFORM_OS "ohos-c"
 #elif defined(_WIN32)
+#if defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__)
+#define FASTP2P_PLATFORM_OS "windows-arm64-c"
+#else
 #define FASTP2P_PLATFORM_OS "windows-c"
+#endif
 #elif defined(__APPLE__)
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE

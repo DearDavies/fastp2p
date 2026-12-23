@@ -35,7 +35,8 @@ CLIENT_SOURCE_PATHS = (
 
 KINDS = {
     'client': ('fastp2p-client', 'CMakeLists.txt', [
-        'fastp2p-sdk-linux-x86_64.tar.gz', 'fastp2p-windows-x86_64.exe',
+        'fastp2p-sdk-linux-x86_64.tar.gz',
+        'fastp2p-windows-x86_64.exe', 'fastp2p-windows-arm64.exe',
         'fastp2p-macos-arm64.tar.gz', 'fastp2p-macos-x86_64.tar.gz',
         'fastp2p-android.apk',
         'fastp2p-ios-unsigned.ipa', 'fastp2p-ios-trollstore.tipa',
@@ -110,7 +111,7 @@ def publish(kind, files, repository, sha, ref, ref_type, run_id, token, explicit
         if subprocess.run(['git','diff','--quiet',sha,tag_sha,'--',*CLIENT_SOURCE_PATHS]).returncode:
             raise RuntimeError('Tag runtime source differs from the tested build')
     arches = '、'.join(CLIENT_MUSL_ARCHES)
-    notes = f'提供 Linux {arches} 静态包、Linux C SDK、Windows EXE、macOS 双架构包、iOS 未签名 IPA / TrollStore TIPA 和 HarmonyOS 未签名 HAP。'
+    notes = f'提供 Linux {arches} 静态包、Linux C SDK、Windows x86_64 / ARM64 EXE、macOS 双架构包、iOS 未签名 IPA / TrollStore TIPA 和 HarmonyOS 未签名 HAP。'
     if any(file.name == 'fastp2p-android.apk' for file in files):
         notes += '本次发布包含正式签名的 Android APK。'
     else:

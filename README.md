@@ -14,7 +14,7 @@
 
 * **现网 NAT / CGNAT 穿透**：支持 IPv4/IPv6 双栈、UDP/TCP 独立 NAT 映射与过滤探测、多出口 CGNAT 分片采样与梳状扫射、对称 NAT（NAT4）生日悖论与步进交叉打洞及背景端口漂移补偿。
 
-* **全平台覆盖**：官方 Release 提供 Windows、Linux（含 OpenWrt / ImmortalWrt 静态版本）、macOS、Android、iOS 与 HarmonyOS（鸿蒙，未签名 HAP）客户端，同时提供 C SDK（见 `include/fastp2p.h` 与 `examples/embed.c`）。
+* **全平台覆盖**：官方 Release 提供 Windows（`x86_64` / `arm64`）、Linux（含 OpenWrt / ImmortalWrt 静态版本）、macOS、Android、iOS 与 HarmonyOS（鸿蒙，未签名 HAP）客户端，同时提供 C SDK（见 `include/fastp2p.h` 与 `examples/embed.c`）。
 
 ## 安装与运行
 
@@ -51,7 +51,7 @@ SD-WAN 通过虚拟网卡（Linux 下为 TUN 接口 `fastp2p0`）在 FastP2P 的
 | 平台 | 依赖与说明 | 
 | ----- | ----- | 
 | **Linux** | 需要 `root` 权限及内核 `tun` 模块，支持共享子网。安装脚本会自动检测依赖与 TUN 创建权限，缺失时提示并退出。 | 
-| **Windows (x86_64)** | 单文件 EXE 已内置官方签名的 Wintun 驱动；安装为 Windows 服务后，可在网关控制台将设备加入 SD-WAN 并分配虚拟 IPv4。 | 
+| **Windows (x86_64 / arm64)** | 单文件 EXE 已内置对应架构官方签名的 Wintun 驱动；安装为 Windows 服务后，可在网关控制台将设备加入 SD-WAN 并分配虚拟 IPv4。 | 
 | **Android** | 已获取 `root`（`su`）权限时直接使用内核 `tun` 模块；无 `root` 权限时自动调用系统 VPN 接口。 |
 | **macOS** | 使用系统内置 `utun`（自动分配空闲 `utunN`），需要 `root` 权限以创建虚拟网卡并配置 IP / 路由，无需额外驱动。 | 
 | **HarmonyOS** | 通过 `VpnExtensionAbility` 调用系统 VPN 接口（受沙箱限制不支持发布子网 `LocalRoutes`），支持网关下发组网拓扑、本机局域网冲突过滤、动态 DNS 切换及 TUN 失效自动重建。 | 

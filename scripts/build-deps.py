@@ -26,12 +26,13 @@ LINUX_MUSL = {
     'ppc64le': ('powerpc64le-linux-musl', 'linux-ppc64le', ''),
     'mips64el': ('mips64el-linux-musl', 'linux64-mips64', ''),
 }
-parser.add_argument('target',choices=['linux-x86_64','windows-x86_64','android-arm64-v8a','android-x86_64',
+parser.add_argument('target',choices=['linux-x86_64','windows-x86_64','windows-arm64','android-arm64-v8a','android-x86_64',
     'ohos-arm64','ohos-x86_64',
     'macos-arm64','macos-x86_64','ios-arm64','ios-sim-x86_64','ios-sim-arm64']+['linux-'+a+'-musl' for a in LINUX_MUSL])
 parser.add_argument('--work',default=str(Path.home()/'fastp2p-dev/cross'))
 parser.add_argument('--ndk',default=os.environ.get('ANDROID_NDK_HOME',''))
 parser.add_argument('--ohos-sdk',default=os.environ.get('OHOS_NATIVE_ROOT',''))
+parser.add_argument('--llvm-mingw',default=os.environ.get('LLVM_MINGW_ROOT',''))
 parser.add_argument('--jobs',type=int,default=min(4,os.cpu_count() or 2))
 parser.add_argument('--musl-root',default=os.environ.get('MUSL_CROSS_ROOT',str(Path.home()/'musl-cross')),
     help='directory holding <triple>/bin/<triple>-gcc musl cross toolchains')
@@ -111,6 +112,20 @@ if args.target=='windows-x86_64':
     environment['CC']='x86_64-w64-mingw32-gcc'
     environment['AR']='x86_64-w64-mingw32-ar'
     environment['RANLIB']='x86_64-w64-mingw32-ranlib'
+    environment['CFLAGS']='-Os -g0 -ffunction-sections -fdata-sections -D_WIN32_WINNT=0x0A00'
+elif args.target=='windows-arm64':
+    if args.llvm_mingw:
+        toolbin=Path(args.llvm_mingw).resolve()/'bin'
+        environment['PATH']=str(toolbin)+os.pathsep+environment['PATH']
+    if not shutil.which('aarch64-w64-mingw32-clang',path=environment.get('PATH')):
+        raise SystemExit('Provide --llvm-mingw or put aarch64-w64-mingw32-clang on PATH')
+    cmake_common+=['-DCMAKE_TOOLCHAIN_FILE='+str(project/'cmake/windows-arm64.cmake')]
+    openssl_target='mingwarm64'
+    openssl_extra=['--config='+str(project/'cmake/openssl-mingwarm64.conf')]
+    environment['CC']='aarch64-w64-mingw32-clang'
+    environment['AR']='aarch64-w64-mingw32-ar'
+    environment['RANLIB']='aarch64-w64-mingw32-ranlib'
+    environment['RC']='aarch64-w64-mingw32-windres'
     environment['CFLAGS']='-Os -g0 -ffunction-sections -fdata-sections -D_WIN32_WINNT=0x0A00'
 elif args.target.startswith('android-'):
     ndk=Path(args.ndk).resolve()
@@ -242,7 +257,7 @@ openssl_flags=[
     'no-thread-pool','no-tls1','no-tls1_1','no-tls-deprecated-ec',
     'no-ts','no-ui-console','no-whirlpool',
 ]
-if args.target.endswith('-musl') and args.target.split('-')[1] not in ('x86_64','aarch64'):
+if args.target == 'windows-arm64' or (args.target.endswith('-musl') and args.target.split('-')[1] not in ('x86_64','aarch64')):
     openssl_flags.append('no-asm')
 run(['perl',paths['openssl']/'Configure',openssl_target,*openssl_flags,
      '--prefix='+str(prefix),'--libdir=lib',*openssl_extra],openssl_build,'openssl-configure')
@@ -262,7 +277,7 @@ cmake('ngtcp2',ssl+['-DENABLE_LIB_ONLY=ON','-DENABLE_SHARED_LIB=OFF','-DENABLE_S
                   '-DENABLE_GNUTLS=OFF','-DENABLE_OPENSSL=ON'])
 cmake('json-c',['-DDISABLE_WERROR=ON','-DBUILD_APPS=OFF','-DENABLE_THREADING=OFF'])
 igd = ['-DUPNPC_BUILD_SHARED=OFF', '-DUPNPC_BUILD_TESTS=OFF', '-DUPNPC_BUILD_SAMPLE=OFF']
-if args.target == 'windows-x86_64':
+if args.target.startswith('windows-'):
     igd += ['-DMINIUPNPC_TARGET_WINDOWS_VERSION=0x0A00',
             '-DCMAKE_C_FLAGS='+environment['CFLAGS']+' -DMINIUPNPC_SET_SOCKET_TIMEOUT']
 cmake('miniupnpc', igd)
@@ -316,7 +331,7 @@ curl += [f'-DCURL_DISABLE_{item}=ON' for item in (
     'KERBEROS_AUTH', 'LIBCURL_OPTION', 'MIME', 'MQTT', 'NEGOTIATE_AUTH',
     'NETRC', 'OPENSSL_AUTO_LOAD_CONFIG', 'POP3', 'PROGRESS_METER', 'RTSP',
     'SMTP', 'TELNET', 'TFTP')]
-if args.target=='windows-x86_64':
+if args.target.startswith('windows-'):
     curl+=['-DCURL_USE_SCHANNEL=ON','-DCURL_USE_OPENSSL=OFF']
 else:
     curl+=ssl+['-DCURL_USE_OPENSSL=ON']

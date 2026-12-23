@@ -389,6 +389,103 @@ jobs:
             dist/windows-x86_64/
           if-no-files-found: error
 
+  cross-windows-arm64:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      LLVM_MINGW_ARCHIVE: "llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz"
+      LLVM_MINGW_URL: "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz"
+      LLVM_MINGW_SHA256: "7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Ensure ninja-build and xz-utils
+        run: |
+          if ! command -v ninja >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=5 -o Acquire::ForceIPv4=true update -qq
+            sudo apt-get -o Acquire::Retries=5 -o Acquire::ForceIPv4=true install -y ninja-build xz-utils
+          fi
+      - name: Restore cached llvm-mingw toolchain
+        id: llvm-mingw-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
+          key: llvm-mingw-${{ runner.os }}-${{ runner.arch }}-20261215
+      - name: Install llvm-mingw toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="$RUNNER_TEMP/$LLVM_MINGW_ARCHIVE"
+          FROM_RELEASE=false
+          if [[ "${{ steps.llvm-mingw-cache.outputs.cache-hit }}" != "true" ]]; then
+            if gh release download ci-apt-packages-v1 --pattern "$LLVM_MINGW_ARCHIVE" --dir "$RUNNER_TEMP" --clobber >/dev/null 2>&1 &&
+               [[ -s "$ARCHIVE" ]]; then
+              echo "Fetched $LLVM_MINGW_ARCHIVE from internal release ci-apt-packages-v1"
+              FROM_RELEASE=true
+            else
+              curl -fL --retry 5 --retry-all-errors --retry-delay 5 "$LLVM_MINGW_URL" -o "$ARCHIVE"
+            fi
+          fi
+          echo "$LLVM_MINGW_SHA256  $ARCHIVE" | sha256sum -c -
+          if [[ "${{ steps.llvm-mingw-cache.outputs.cache-hit }}" != "true" && "$FROM_RELEASE" != "true" ]]; then
+            gh release upload ci-apt-packages-v1 "$ARCHIVE" --clobber ||
+              gh release create ci-apt-packages-v1 "$ARCHIVE" --prerelease --title "CI cached packages" --notes "Pinned CI build packages" ||
+              true
+          fi
+          DEST="$RUNNER_TEMP/llvm-mingw"
+          mkdir -p "$DEST"
+          tar -xf "$ARCHIVE" -C "$DEST"
+          TC_ROOT="$(find "$DEST" -mindepth 1 -maxdepth 1 -type d -name 'llvm-mingw-*' -print -quit)"
+          test -n "$TC_ROOT" && test -x "$TC_ROOT/bin/aarch64-w64-mingw32-clang"
+          echo "LLVM_MINGW_ROOT=$TC_ROOT" >> "$GITHUB_ENV"
+          echo "$TC_ROOT/bin" >> "$GITHUB_PATH"
+      - name: Save cached llvm-mingw toolchain
+        if: steps.llvm-mingw-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
+          key: llvm-mingw-${{ runner.os }}-${{ runner.arch }}-20261215
+      - uses: actions/cache/restore@v4
+        id: win-arm64-deps
+        with:
+          path: ~/fastp2p-dev/cross
+          key: c-deps-windows-arm64-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py', 'cmake/openssl-mingwarm64.conf') }}
+          restore-keys: c-deps-windows-arm64-
+      - name: Build pinned Windows ARM64 dependencies
+        run: python3 scripts/build-deps.py windows-arm64 --llvm-mingw "$LLVM_MINGW_ROOT"
+      - uses: actions/cache/save@v4
+        if: steps.win-arm64-deps.outputs.cache-hit != 'true'
+        with:
+          path: ~/fastp2p-dev/cross
+          key: c-deps-windows-arm64-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py', 'cmake/openssl-mingwarm64.conf') }}
+      - name: Build and verify Windows ARM64 CLI and SDK
+        run: |
+          cmake -S . -B build/windows-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/windows-arm64.cmake" \
+            -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/windows-arm64"
+          cmake --build build/windows-arm64 --parallel 4
+          cmake --install build/windows-arm64 --prefix "$PWD/dist/windows-arm64" --strip
+          aarch64-w64-mingw32-strip --strip-all build/windows-arm64/fastp2p.exe
+          aarch64-w64-mingw32-strip --strip-unneeded build/windows-arm64/fastp2p.dll
+          python3 scripts/sdk-metadata.py --sdk dist/windows-arm64
+          mkdir -p dist
+          cp build/windows-arm64/fastp2p.exe dist/fastp2p-windows-arm64.exe
+          file dist/fastp2p-windows-arm64.exe | grep -Eiq 'ARM64|Aarch64'
+          ! aarch64-w64-mingw32-objdump -p dist/fastp2p-windows-arm64.exe | grep -Ei 'DLL Name:.*(libwinpthread|libgcc|libc\+\+|libunwind)'
+          strings dist/fastp2p-windows-arm64.exe | grep -Fq 'windows-arm64-c'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fastp2p-windows-arm64
+          path: dist/fastp2p-windows-arm64.exe
+          if-no-files-found: error
+
   cross-android:
     needs: preflight
     permissions:
@@ -772,7 +869,7 @@ jobs:
     # Every job that produces a client artifact has to finish first: the SDK comes
     # from the linux job and the Windows exe from the windows job, so publishing
     # without them would silently ship an incomplete release.
-    needs: [macos, ios, harmonyos, cross-windows, cross-android, linux, windows, musl]
+    needs: [macos, ios, harmonyos, cross-windows, cross-windows-arm64, cross-android, linux, windows, musl]
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/fastp2p-client-v')
     runs-on: ubuntu-24.04
     permissions:
