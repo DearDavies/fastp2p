@@ -8,14 +8,28 @@ import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Handler;
 import android.net.VpnService;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import java.io.File;
 import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONArray;
@@ -38,6 +52,9 @@ public final class FastP2PService extends VpnService {
     static volatile String lastError = "";
     static volatile long connectedAtMs;
     private static final long RECONFIGURE_DEBOUNCE_MS = 300L;
+    private static final long RECOVERY_WAKELOCK_MS = 60000L;
+    private static final long TUNNEL_WAKELOCK_MS = 30000L;
+    private static final long WAKELOCK_REFRESH_GAP_MS = 4000L;
     private final AtomicBoolean stopping = new AtomicBoolean();
     private final AtomicBoolean reconfigure = new AtomicBoolean();
     private final AtomicLong reconfigureAt = new AtomicLong();
@@ -45,6 +62,16 @@ public final class FastP2PService extends VpnService {
     private final AtomicBoolean workerExiting = new AtomicBoolean();
     private static final AtomicBoolean UPDATE_IN_PROGRESS = new AtomicBoolean();
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final Object nativeHandleLock = new Object();
+    private long activeNativeHandle;
+    private final Object networkStateLock = new Object();
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private Network lastDefaultNetwork;
+    private String lastLinkSignature = "";
+    private final Object wakeLockGuard = new Object();
+    private PowerManager.WakeLock recoveryWakeLock;
+    private long lastWakeRefreshMs;
+    private long lastWakeTimeoutMs;
     private Thread worker;
     private Intent pendingStartIntent;
     private boolean explicitStop;
@@ -202,6 +229,172 @@ public final class FastP2PService extends VpnService {
         getSystemService(NotificationManager.class).createNotificationChannel(
             new NotificationChannel(CHANNEL, "fastp2p 连接", NotificationManager.IMPORTANCE_LOW));
     }
+    private void acquireRecoveryWakeLock(long timeoutMs) {
+        if (timeoutMs <= 0L) return;
+        synchronized (wakeLockGuard) {
+            long now = SystemClock.elapsedRealtime();
+            if (recoveryWakeLock != null && recoveryWakeLock.isHeld()
+                    && now - lastWakeRefreshMs < WAKELOCK_REFRESH_GAP_MS
+                    && timeoutMs <= lastWakeTimeoutMs) {
+                return;
+            }
+            try {
+                if (recoveryWakeLock == null) {
+                    PowerManager pm = getSystemService(PowerManager.class);
+                    if (pm == null) return;
+                    recoveryWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FastP2P:Recovery");
+                    recoveryWakeLock.setReferenceCounted(false);
+                }
+                recoveryWakeLock.acquire(timeoutMs);
+                lastWakeRefreshMs = now;
+                lastWakeTimeoutMs = timeoutMs;
+            } catch (RuntimeException ignored) { }
+        }
+    }
+    private void releaseRecoveryWakeLock() {
+        synchronized (wakeLockGuard) {
+            lastWakeRefreshMs = 0L;
+            lastWakeTimeoutMs = 0L;
+            if (recoveryWakeLock != null) {
+                try {
+                    if (recoveryWakeLock.isHeld()) recoveryWakeLock.release();
+                } catch (RuntimeException ignored) { }
+            }
+        }
+    }
+    private static String linkSignature(LinkProperties lp) {
+        if (lp == null) return "";
+        String iface = lp.getInterfaceName();
+        if (iface == null) iface = "";
+        Set<String> items = new HashSet<>();
+        for (LinkAddress la : lp.getLinkAddresses()) {
+            InetAddress addr = la == null ? null : la.getAddress();
+            if (addr == null || addr.isLoopbackAddress() || addr.isLinkLocalAddress()
+                    || addr.isMulticastAddress() || addr.isAnyLocalAddress()) {
+                continue;
+            }
+            if (addr instanceof Inet4Address) {
+                items.add("v4:" + addr.getHostAddress());
+            } else if (addr instanceof Inet6Address) {
+                byte[] b = addr.getAddress();
+                if (b != null && b.length == 16) {
+                    StringBuilder sb = new StringBuilder("v6:");
+                    for (int i = 0; i < 8; ++i) {
+                        int v = b[i] & 0xFF;
+                        sb.append(Character.forDigit(v >>> 4, 16));
+                        sb.append(Character.forDigit(v & 0x0F, 16));
+                    }
+                    items.add(sb.toString());
+                }
+            }
+        }
+        List<String> sorted = new ArrayList<>(items);
+        Collections.sort(sorted);
+        StringBuilder out = new StringBuilder(iface).append('|');
+        for (int i = 0; i < sorted.size(); ++i) {
+            if (i > 0) out.append(',');
+            out.append(sorted.get(i));
+        }
+        return out.toString();
+    }
+    private void notifyNativeNetworkChange(String reason) {
+        acquireRecoveryWakeLock(RECOVERY_WAKELOCK_MS);
+        boolean dispatched = false;
+        synchronized (nativeHandleLock) {
+            if (activeNativeHandle != 0L) {
+                NativeClient.notifyNetworkChange(activeNativeHandle);
+                dispatched = true;
+            }
+        }
+        if (dispatched) AppLog.info(this, "network change notified: " + reason);
+    }
+    private void registerNetworkMonitor() {
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        if (cm == null) return;
+        synchronized (networkStateLock) {
+            if (networkCallback != null) return;
+            lastDefaultNetwork = null;
+            lastLinkSignature = "";
+            try {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                    if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        lastDefaultNetwork = active;
+                        lastLinkSignature = linkSignature(cm.getLinkProperties(active));
+                    }
+                }
+            } catch (RuntimeException ignored) { }
+            ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) {
+                    if (network == null) return;
+                    try {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return;
+                    } catch (RuntimeException ignored) { }
+                    String sig = "";
+                    try { sig = linkSignature(cm.getLinkProperties(network)); }
+                    catch (RuntimeException ignored) { }
+                    boolean changed;
+                    synchronized (networkStateLock) {
+                        changed = !network.equals(lastDefaultNetwork);
+                        lastDefaultNetwork = network;
+                        if (!sig.isEmpty()) lastLinkSignature = sig;
+                    }
+                    if (changed) notifyNativeNetworkChange("default-network-available");
+                }
+                @Override public void onLost(Network network) {
+                    if (network == null) return;
+                    boolean changed;
+                    synchronized (networkStateLock) {
+                        changed = network.equals(lastDefaultNetwork);
+                        if (changed) {
+                            lastDefaultNetwork = null;
+                            lastLinkSignature = "";
+                        }
+                    }
+                    if (changed) notifyNativeNetworkChange("default-network-lost");
+                }
+                @Override public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
+                    if (network == null || lp == null) return;
+                    try {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return;
+                    } catch (RuntimeException ignored) { }
+                    String sig = linkSignature(lp);
+                    if (sig.isEmpty()) return;
+                    boolean changed;
+                    synchronized (networkStateLock) {
+                        boolean switched = lastDefaultNetwork != null && !network.equals(lastDefaultNetwork);
+                        if (switched || lastDefaultNetwork == null) lastDefaultNetwork = network;
+                        changed = switched || !sig.equals(lastLinkSignature);
+                        if (changed) lastLinkSignature = sig;
+                    }
+                    if (changed) notifyNativeNetworkChange("link-properties-changed");
+                }
+            };
+            try {
+                cm.registerDefaultNetworkCallback(cb);
+                networkCallback = cb;
+            } catch (RuntimeException error) {
+                AppLog.warning(this, "could not register default network callback", error);
+            }
+        }
+    }
+    private void unregisterNetworkMonitor() {
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        ConnectivityManager.NetworkCallback cb;
+        synchronized (networkStateLock) {
+            cb = networkCallback;
+            networkCallback = null;
+            lastDefaultNetwork = null;
+            lastLinkSignature = "";
+        }
+        if (cm != null && cb != null) {
+            try { cm.unregisterNetworkCallback(cb); }
+            catch (RuntimeException ignored) { }
+        }
+    }
     private void enterForeground() {
         if (Build.VERSION.SDK_INT >= 34)
             startForeground(1, notification(true), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
@@ -238,6 +431,8 @@ public final class FastP2PService extends VpnService {
         stopping.set(false); reconfigure.set(false); reconfigureAt.set(0L); reconfigureReason = ""; workerExiting.set(false);
         explicitStop = false;
         enterForeground();
+        registerNetworkMonitor();
+        acquireRecoveryWakeLock(RECOVERY_WAKELOCK_MS);
         worker = new Thread(() -> runClient(effectiveEnrollment, migrate, userInitiated), "fastp2p-owner");
         worker.start();
         return START_STICKY;
@@ -408,6 +603,7 @@ public final class FastP2PService extends VpnService {
                     throw new IllegalStateException();
                 }
                 JSONObject network = enrollmentConfig.getJSONObject("network");
+                synchronized (nativeHandleLock) { activeNativeHandle = handle; }
                 int portToSave = network.optInt("PublicIPPort") == 0 ? NativeClient.publicPort(handle) : 0;
                 publicPort = NativeClient.publicPort(handle);
                 long deadline = SystemClock.elapsedRealtime() + 30000;
@@ -514,6 +710,7 @@ public final class FastP2PService extends VpnService {
                     }
                     if (restart) break;
                 }
+                synchronized (nativeHandleLock) { activeNativeHandle = 0L; }
                 NativeClient.destroy(handle);
                 handle = 0;
                 if (tun != null) { tun.close(); tun = null; }
@@ -526,6 +723,7 @@ public final class FastP2PService extends VpnService {
             configurationBase = null;
             configurationToken = null;
             configurationCa = null;
+            synchronized (nativeHandleLock) { activeNativeHandle = 0L; }
             if (handle != 0) NativeClient.destroy(handle);
             if (tun != null) tun.close();
             final String finalStatus = failure == null ? "已停止" : failure;
@@ -546,6 +744,8 @@ public final class FastP2PService extends VpnService {
                     startWorker(next);
                     return;
                 }
+                unregisterNetworkMonitor();
+                releaseRecoveryWakeLock();
                 state = 0; status = finalStatus; running = false;
                 sdwanStatus = ""; vpnPending = false; vpnPermissionPending = false;
                 nodeName = ""; sdwanIp = ""; publicPort = 0; dnsMountedLive = false;
@@ -566,16 +766,25 @@ public final class FastP2PService extends VpnService {
             lastError = "";
         } else {
             connectedAtMs = 0L;
+            if (newState == 1 || newState == 3) acquireRecoveryWakeLock(RECOVERY_WAKELOCK_MS);
         }
         status = newState == 2 ? "已连接" : newState == 3 ? "正在重连网关" : newState == 1 ? "正在连接网关" : "未连接";
         if (type == 1 && message != null && !message.isEmpty()) {
             lastError = message;
+            acquireRecoveryWakeLock(TUNNEL_WAKELOCK_MS);
+        } else if (type == 2 && message != null && !message.isEmpty()) {
+            acquireRecoveryWakeLock(TUNNEL_WAKELOCK_MS);
         }
         if (type == 0 && code == 0 && message != null && message.startsWith("update-ready:"))
             updateReady(message.substring("update-ready:".length()));
         if (type == 0) main.post(() -> { if (running && canNotify()) getSystemService(NotificationManager.class).notify(1, notification(true)); });
     }
-    @Override public void onDestroy() { stopping.set(true); super.onDestroy(); }
+    @Override public void onDestroy() {
+        stopping.set(true);
+        unregisterNetworkMonitor();
+        releaseRecoveryWakeLock();
+        super.onDestroy();
+    }
     @Override public void onRevoke() {
         reconfigureReason = "vpn-revoked";
         reconfigureAt.set(1L);

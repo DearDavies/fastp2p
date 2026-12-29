@@ -316,6 +316,14 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_step(JNIEnv *env, j
         return FASTP2P_EIO;
     return !rv && b->restart_requested ? STEP_RESTART_REQUESTED : rv;
 }
+JNIEXPORT void JNICALL Java_top_fastp2p_cclient_NativeClient_notifyNetworkChange(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    if (b && b->client)
+        fp_client_notify_network_change(b->client);
+}
 JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_publicPort(JNIEnv *env, jclass cls,
                                                                           jlong handle) {
     (void)env;

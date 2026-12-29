@@ -182,7 +182,12 @@ uint64_t op_monotonic_ns(void) {
                       (uint64_t)frequency.QuadPart);
 #else
     struct timespec t;
+#if defined(__ANDROID__) && defined(CLOCK_BOOTTIME)
+    if (clock_gettime(CLOCK_BOOTTIME, &t) != 0)
+        clock_gettime(CLOCK_MONOTONIC, &t);
+#else
     clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
     return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
 #endif
 }

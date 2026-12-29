@@ -661,6 +661,7 @@ typedef struct {
     uint64_t alternate_deadline;
     uint64_t id, peer_id, deadline, at, last_rx, last_hb, punch_next, punch_started;
     uint64_t last_session_push, silent_logged, last_payload, active_since, detached_at;
+    uint64_t liveness_deadline, liveness_rx_snap;
 
     uint64_t release_sent;
     int released;
@@ -898,6 +899,7 @@ struct fastp2p_client {
     char path_local[OP_ADDR_TEXT], path_public[OP_ADDR_TEXT];
     uint64_t path_recheck_at, path_remeasure_at, path_source_check_at;
     int path_source_changed, path_families_changed;
+    uint8_t path_source_initialized, path_v4_shifted, v6_listener_rebind_pending;
     atomic_int path_change_pending;
     uint8_t ipv6_inbound_filtered;
     uint8_t v6_wire_verified;
@@ -1109,6 +1111,7 @@ struct fastp2p_client {
     curl_socket_t ws_socket;
     int ws_connected;
     uint64_t ws_connected_at;
+    uint64_t ws_dial_at, ws_probe_deadline, ws_probe_rx_snap;
     uint64_t upgrade_stop_at;
     int gateway_tcp_probe_v2, gateway_tcp_probe_v3, gateway_tcp_probe_v4;
     size_t ws_remaining;
@@ -2080,15 +2083,23 @@ static void ensure_v6_peer_listeners(fastp2p_client *c, int rebind) {
             ? c->local_ip[OP_FAM_V6]
             : "::";
     int need_u6 = c->udp_listener[OP_FAM_V6] < 0;
-    if (!need_u6 && rebind && !v6_udp_listener_in_use(c)) {
+    if (!need_u6 && rebind) {
         op_addr cur_u6;
         char cur_txt[OP_ADDR_TEXT] = "";
-        if (op_addr_socketname(c->udp_listener[OP_FAM_V6], &cur_u6) ||
-            op_addr_text(&cur_u6, cur_txt, sizeof(cur_txt)) ||
-            strcmp(cur_txt, want_u6) != 0)
-            need_u6 = 1;
+        int mismatch = op_addr_socketname(c->udp_listener[OP_FAM_V6], &cur_u6) ||
+                       op_addr_text(&cur_u6, cur_txt, sizeof(cur_txt)) ||
+                       strcmp(cur_txt, want_u6) != 0;
+        if (mismatch) {
+            if (!v6_udp_listener_in_use(c))
+                need_u6 = 1;
+            else
+                c->v6_listener_rebind_pending = 1;
+        } else {
+            c->v6_listener_rebind_pending = 0;
+        }
     }
     if (need_u6) {
+        c->v6_listener_rebind_pending = 0;
         if (c->udp_listener[OP_FAM_V6] >= 0) {
             op_close(c->udp_listener[OP_FAM_V6]);
             c->udp_listener[OP_FAM_V6] = -1;
@@ -3502,6 +3513,36 @@ static int tunnel_ready(const tunnel *t) {
     return t->keyed && t->key_acked &&
            (t->transport != FASTP2P_TRANSPORT_QUIC || t->cert_checked);
 }
+static int tunnel_send_keepalive_now(fastp2p_client *c, tunnel *t, uint64_t now) {
+    int ka_sent = 0;
+    if (t->quic && opq_max_datagram(t->quic) >= 4u) {
+        uint8_t dg[4];
+        op_put16(dg, 4);
+        op_put16(dg + 2, TUN_KEEPALIVE);
+        if (!opq_write_datagram_ex(t->quic, dg, sizeof(dg), 1))
+            ka_sent = 1;
+    }
+    if (!tframe(t, TUN_KEEPALIVE, NULL, 0))
+        ka_sent = 1;
+    if (ka_sent) {
+        c->tunnel_dirty_tx = 1;
+        t->last_hb = now;
+    }
+    return ka_sent;
+}
+static void tunnel_arm_liveness_probe(fastp2p_client *c, tunnel *t, uint64_t now,
+                                      uint64_t timeout_ns) {
+    if (!c || !t || t->state != T_ACTIVE || t->relay_link >= 0)
+        return;
+    uint64_t dl = now + timeout_ns;
+    if (!t->liveness_deadline) {
+        t->liveness_rx_snap = t->last_rx;
+        t->liveness_deadline = dl;
+        (void)tunnel_send_keepalive_now(c, t, now);
+    } else if (dl < t->liveness_deadline) {
+        t->liveness_deadline = dl;
+    }
+}
 static int tunnel_is_quic_handshake_blackhole(const tunnel *t) {
     return t && !t->lan && !t->udp_direct_port &&
            t->transport == FASTP2P_TRANSPORT_QUIC && t->state == T_QUIC &&
@@ -4139,7 +4180,11 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
             int skip_relay_fail = relay_quic_blackhole && !relay_target_absent &&
                                   c->apps[i].local && !was_synced &&
                                   app_relay_transport(c, &c->apps[i], close_now) == FASTP2P_TRANSPORT_TCP;
-            if (reason && !peer_absent && t->lan && !was_synced) {
+            if (was_state == T_ACTIVE && was_synced && reason &&
+                !strcmp(reason, "peer liveness probe timed out")) {
+                c->apps[i].fail_rounds = 0;
+                c->apps[i].retry = close_now;
+            } else if (reason && !peer_absent && t->lan && !was_synced) {
                 c->apps[i].retry = close_now;
             } else if (skip_relay_fail) {
                 c->apps[i].retry = close_now + 1 * NS;
@@ -4239,6 +4284,8 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
     fp_crypto_clear(&t->crypto);
     OPENSSL_cleanse(t->secret, sizeof(t->secret));
     tunnel_reset_empty(t);
+    if (c->v6_listener_rebind_pending && !v6_udp_listener_in_use(c))
+        ensure_v6_peer_listeners(c, 1);
     if (reason)
         emit(c, FASTP2P_EVENT_ERROR, id, FASTP2P_EIO, reason);
 }
@@ -21916,6 +21963,8 @@ static void learn_cgn_hint(fastp2p_client *c, json_object *j) {
 static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, const uint8_t *data,
                             size_t len) {
     c->last_rx = mono();
+    c->ws_probe_deadline = 0;
+    c->ws_probe_rx_snap = 0;
     if (main == 1) {
         if (len != 8) {
             emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, "invalid gateway heartbeat");
@@ -22968,6 +23017,14 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
         sdwan_note_peer_online(c, on_node);
         if (valid_node(on_node)) {
             uint64_t now_on = mono();
+            for (int ti = 0; ti < NT; ++ti) {
+                tunnel *ot = &c->tunnels[ti];
+                if (ot->state != T_ACTIVE || ot->relay_link >= 0)
+                    continue;
+                const char *tpeer = ot->relay_wait ? ot->relay_peer : ot->peer;
+                if (!strcmp(tpeer, on_node))
+                    tunnel_arm_liveness_probe(c, ot, now_on, 5 * NS);
+            }
             for (int i = 0; i < NA; ++i) {
                 app *a = &c->apps[i];
                 if (!a->used || !a->local || a->synced || strcmp(a->peer, on_node))
@@ -23487,6 +23544,8 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
                            size_t len) {
     tunnel *t = &c->tunnels[ti];
     t->last_rx = mono();
+    t->liveness_deadline = 0;
+    t->liveness_rx_snap = 0;
     if (t->state == T_HANDSHAKE || t->state == T_QUIC) {
         if (sub == TUN_HELLO && len == 8 && op_u64(data) == t->id) {
             tframe(t, TUN_HELLO_ACK, data, len);
@@ -30572,8 +30631,11 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
         drain_quic_oversized_datagrams(c, t);
         if (t->state == T_ACTIVE && t->quic) {
             uint64_t qrx = opq_last_rx_ns(t->quic);
-            if (qrx > t->last_rx)
+            if (qrx > t->last_rx) {
                 t->last_rx = qrx;
+                t->liveness_deadline = 0;
+                t->liveness_rx_snap = 0;
+            }
         }
         if ((opq_ready(t->quic) && fastp2p_env_enabled("FASTP2P_QUIC_MIGRATE", 1)) ||
             (!opq_ready(t->quic) && t->server)) {
@@ -30610,6 +30672,8 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                 if (dlen == 4u && (dsub == TUN_KEEPALIVE || dsub == TUN_KEEPALIVE_ACK)) {
                     if (t->state == T_ACTIVE) {
                         t->last_rx = mono();
+                        t->liveness_deadline = 0;
+                        t->liveness_rx_snap = 0;
                         if (dsub == TUN_KEEPALIVE && opq_max_datagram(t->quic) >= 4u) {
                             uint8_t ack[4];
                             op_put16(ack, 4);
@@ -30627,6 +30691,8 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                     continue;
                 uint64_t rx_ts = mono();
                 t->last_rx = rx_ts;
+                t->liveness_deadline = 0;
+                t->liveness_rx_snap = 0;
                 t->last_payload = rx_ts;
                 t->released = 0;
                 sdwan_receive(c, t, dgram, dgram + 4, dlen - 4u);
@@ -30699,6 +30765,8 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
         } else {
             if (t->state == T_ACTIVE && op_buffer_size(&t->rx) > rx_before) {
                 t->last_rx = mono();
+                t->liveness_deadline = 0;
+                t->liveness_rx_snap = 0;
                 if (tcp_low_latency_enabled())
                     op_tcp_set_quickack(t->fd);
             }
@@ -30739,6 +30807,15 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
             close_tunnel(c, ti, "peer heartbeat timed out");
             return;
         }
+        if (t->liveness_deadline) {
+            if (t->last_rx > t->liveness_rx_snap) {
+                t->liveness_deadline = 0;
+                t->liveness_rx_snap = 0;
+            } else if (now >= t->liveness_deadline) {
+                close_tunnel(c, ti, "peer liveness probe timed out");
+                return;
+            }
+        }
 
         if (t->detached_at && t->relay_wait && t->relay_link < 0 && !tunnel_has_users(c, ti) &&
             now >= t->detached_at && now - t->detached_at >= 3 * NS) {
@@ -30756,21 +30833,10 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
             }
         }
         uint64_t ka_ms = tunnel_keepalive_ms(c, t, now);
+        if (t->liveness_deadline && ka_ms > 1500u)
+            ka_ms = 1500u;
         if (now >= t->last_hb && now - t->last_hb >= ka_ms * MS) {
-            int ka_sent = 0;
-            if (t->quic && opq_max_datagram(t->quic) >= 4u) {
-                uint8_t dg[4];
-                op_put16(dg, 4);
-                op_put16(dg + 2, TUN_KEEPALIVE);
-                if (!opq_write_datagram_ex(t->quic, dg, sizeof(dg), 1))
-                    ka_sent = 1;
-            }
-            if (!tframe(t, TUN_KEEPALIVE, NULL, 0))
-                ka_sent = 1;
-            if (ka_sent) {
-                c->tunnel_dirty_tx = 1;
-                t->last_hb = now;
-            }
+            (void)tunnel_send_keepalive_now(c, t, now);
             if (now >= t->last_rx && now - t->last_rx >= 15 * NS &&
                 (!t->silent_logged || now - t->silent_logged >= 15 * NS)) {
                 char note[96];
@@ -30814,6 +30880,15 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                     push_session(c, t, NULL);
                 }
                 t->last_session_push = now;
+            }
+        }
+        if (t->relay_link < 0 && !tunnel_ready(t) && t->active_since &&
+            now >= t->active_since && now - t->active_since >= 20 * NS) {
+            if (!t->session_owner)
+                bind_pending_key(c, ti);
+            if (t->state == T_ACTIVE && !tunnel_ready(t)) {
+                close_tunnel(c, ti, "tunnel handshake did not complete");
+                return;
             }
         }
         if (t->active_at && now >= t->active_at && now - t->active_at >= 60 * NS) {
@@ -31428,11 +31503,24 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
         }
         if (a->tunnel_index >= 0 && !a->synced && a->link_deadline && now > a->link_deadline) {
             int index = a->tunnel_index;
-            if (c->tunnels[index].state == T_ACTIVE) {
-                a->link_deadline = now + 20 * NS;
+            tunnel *lt = &c->tunnels[index];
+            if (lt->state == T_ACTIVE) {
                 bind_pending_key(c, index);
+                if (!a->synced) {
+                    int stale_unready = !tunnel_ready(lt) && lt->active_since &&
+                                        now >= lt->active_since &&
+                                        now - lt->active_since >= 20 * NS;
+                    if (stale_unready) {
+                        close_tunnel(c, index, "tunnel did not become ready");
+                        a->link_deadline = 0;
+                        a->tunnel_index = -1;
+                        a->retry = now;
+                    } else {
+                        a->link_deadline = now + 20 * NS;
+                    }
+                }
             } else {
-                if (c->tunnels[index].state)
+                if (lt->state)
                     close_tunnel(c, index, "link did not become ready");
                 a->link_deadline = 0;
                 a->tunnel_index = -1;
@@ -32574,6 +32662,19 @@ static void send_heartbeat(fastp2p_client *c) {
     c->heartbeat_at = mono();
     ws_json(c, 1, 0, NULL);
 }
+static void gateway_arm_liveness_probe(fastp2p_client *c, uint64_t now, uint64_t timeout_ns) {
+    if (!c || !c->ws || !c->ws_connected)
+        return;
+    uint64_t dl = now + timeout_ns;
+    if (!c->ws_probe_deadline) {
+        c->ws_probe_rx_snap = c->last_rx;
+        c->ws_probe_deadline = dl;
+        if (c->login_ok)
+            send_heartbeat(c);
+    } else if (dl < c->ws_probe_deadline) {
+        c->ws_probe_deadline = dl;
+    }
+}
 static op_once curl_once = OP_ONCE_INIT;
 static CURLcode curl_initialization;
 static void initialize_curl(void) {
@@ -32605,6 +32706,9 @@ static void close_gateway(fastp2p_client *c) {
     c->path_recheck_at = 0;
     c->ws_connected = 0;
     c->ws_connected_at = 0;
+    c->ws_dial_at = 0;
+    c->ws_probe_deadline = 0;
+    c->ws_probe_rx_snap = 0;
     c->gateway_tcp_probe_v2 = 0;
     c->gateway_tcp_probe_v3 = 0;
     c->gateway_tcp_probe_v4 = 0;
@@ -32688,6 +32792,34 @@ static void close_gateway(fastp2p_client *c) {
         set_state(c, FASTP2P_RECONNECTING, "gateway disconnected; retry scheduled");
         emit_step_context(c);
     }
+}
+static void check_gateway_watchdogs(fastp2p_client *c, uint64_t now) {
+    if (!c || !c->ws)
+        return;
+    if (!c->ws_connected) {
+        if (c->ws_dial_at && now >= c->ws_dial_at && now - c->ws_dial_at > 15 * NS) {
+            emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, "gateway handshake timed out; reconnecting");
+            close_gateway(c);
+        }
+        return;
+    }
+    if (c->ws_probe_deadline) {
+        if (c->last_rx > c->ws_probe_rx_snap) {
+            c->ws_probe_deadline = 0;
+            c->ws_probe_rx_snap = 0;
+        } else if (now >= c->ws_probe_deadline) {
+            emit(c, FASTP2P_EVENT_TUNNEL, 0, 0,
+                 "gateway liveness probe timed out; reconnecting");
+            c->reconnect_attempt = 0;
+            close_gateway(c);
+            return;
+        }
+    }
+    if (c->login_ok && now >= c->last_rx && now - c->last_rx > 45 * NS)
+        close_gateway(c);
+    else if ((!c->login_ok || !c->report_ok) && c->ws_connected_at &&
+             now >= c->ws_connected_at && now - c->ws_connected_at > 20 * NS)
+        close_gateway(c);
 }
 static void emit_step_context(fastp2p_client *c) {
     uint64_t last = 0, max = 0, now = mono();
@@ -32901,6 +33033,8 @@ static void connect_gateway(fastp2p_client *c) {
     SETOPT(CURLOPT_IPRESOLVE, ipresolve);
     SETOPT(CURLOPT_CONNECT_ONLY, 2L);
     SETOPT(CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+    SETOPT(CURLOPT_FRESH_CONNECT, 1L);
+    SETOPT(CURLOPT_FORBID_REUSE, 1L);
     SETOPT(CURLOPT_NOSIGNAL, 1L);
     SETOPT(CURLOPT_PROXY, "");
     SETOPT(CURLOPT_SSL_VERIFYPEER, 1L);
@@ -32916,8 +33050,11 @@ static void connect_gateway(fastp2p_client *c) {
         SETOPT(CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_REVOKE_BEST_EFFORT);
 #endif
 #undef SETOPT
-    if (curl_multi_add_handle(c->multi, c->ws) != CURLM_OK)
+    if (curl_multi_add_handle(c->multi, c->ws) != CURLM_OK) {
         gateway_failed(c);
+        return;
+    }
+    c->ws_dial_at = mono();
 }
 static void service_gateway(fastp2p_client *c) {
     int active = 0;
@@ -32941,6 +33078,9 @@ static void service_gateway(fastp2p_client *c) {
         }
         c->ws_connected = 1;
         c->ws_connected_at = c->last_rx = mono();
+        c->ws_dial_at = 0;
+        c->ws_probe_deadline = 0;
+        c->ws_probe_rx_snap = 0;
         char *ip = NULL;
         if (curl_easy_getinfo(c->ws, CURLINFO_LOCAL_IP, &ip) == CURLE_OK && ip) {
             op_addr local;
@@ -35865,29 +36005,74 @@ static void abort_stale_source_probes(fastp2p_client *c) {
     }
 }
 
+static void probe_stale_source_tunnels(fastp2p_client *c, uint64_t now, int v4_changed,
+                                       int v6_changed, int ext_net_change) {
+    if (!c || (!v4_changed && !v6_changed && !ext_net_change))
+        return;
+    for (int i = 0; i < NT; ++i) {
+        tunnel *t = &c->tunnels[i];
+        if (t->state != T_ACTIVE || t->relay_link >= 0)
+            continue;
+        int fam = (t->family >= 0 && t->family < OP_FAM_COUNT) ? t->family : OP_FAM_V4;
+        if (!ext_net_change) {
+            if (fam == OP_FAM_V4 && !v4_changed)
+                continue;
+            if (fam == OP_FAM_V6 && !v6_changed)
+                continue;
+            if (t->fd >= 0 && c->local_ip[fam][0]) {
+                op_addr bound;
+                char bound_text[OP_ADDR_TEXT] = "";
+                if (!op_addr_socketname(t->fd, &bound) &&
+                    !addr_is_unspecified(&bound) &&
+                    !op_addr_text(&bound, bound_text, sizeof(bound_text)) &&
+                    bound_text[0] && !strcmp(bound_text, c->local_ip[fam]))
+                    continue;
+            }
+        }
+        tunnel_arm_liveness_probe(c, t, now, 5 * NS);
+    }
+}
+
 static void watch_network_path(fastp2p_client *c, uint64_t now) {
-    if (atomic_exchange_explicit(&c->path_change_pending, 0, memory_order_acq_rel)) {
-        if (c->path_source_check_at)
-            c->path_source_check_at = now;
+    int ext_net_change =
+        atomic_exchange_explicit(&c->path_change_pending, 0, memory_order_acq_rel);
+    if (ext_net_change) {
+        c->path_source_check_at = now;
         c->path_source_changed = 1;
+        c->path_v4_shifted = 1;
         c->path_remeasure_at = 0;
         if (!c->ws && c->reconnect_at > now) {
             c->reconnect_attempt = 0;
             c->reconnect_at = now;
+        } else if (c->ws && c->ws_connected) {
+            gateway_arm_liveness_probe(c, now, 3 * NS);
+        } else if (c->ws && !c->ws_connected && c->ws_dial_at &&
+                   now >= c->ws_dial_at && now - c->ws_dial_at >= 2 * NS) {
+            c->reconnect_attempt = 0;
+            close_gateway(c);
+            c->reconnect_attempt = 0;
+            c->reconnect_at = now;
         }
     }
+    int v4_ip_changed = 0;
+    int v6_ip_changed = 0;
     if (now >= c->path_source_check_at) {
         char before[OP_FAM_COUNT][OP_ADDR_TEXT];
-        int first_check = c->path_source_check_at == 0;
+        int first_check = !c->path_source_initialized;
+        c->path_source_initialized = 1;
         for (int family = 0; family < OP_FAM_COUNT; ++family)
             snprintf(before[family], sizeof(before[family]), "%s", c->local_ip[family]);
         int previous_wanted = c->families_wanted;
         int wanted = refresh_families(c);
-        int v6_ip_changed = 0;
         for (int family = 0; family < OP_FAM_COUNT; ++family)
             if (!first_check && strcmp(before[family], c->local_ip[family])) {
                 c->path_source_changed = 1;
-                if (family == OP_FAM_V6) {
+                if (family == OP_FAM_V4) {
+                    v4_ip_changed = 1;
+                    c->path_v4_shifted = 1;
+                    c->ip[OP_FAM_V4][0] = 0;
+                    c->path_public[0] = 0;
+                } else if (family == OP_FAM_V6) {
                     v6_ip_changed = 1;
                     c->ip[OP_FAM_V6][0] = 0;
                     c->v6_wire_verified = 0;
@@ -35905,10 +36090,27 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
         }
         if ((wanted & FAM_V6) && (v6_ip_changed || !(previous_wanted & FAM_V6)))
             ensure_v6_peer_listeners(c, v6_ip_changed);
+        if (c->ws && c->ws_connected && c->control_local.len) {
+            int ctrl_fam = op_family_index(op_addr_family(&c->control_local));
+            int ctrl_changed =
+                (ctrl_fam == OP_FAM_V4 && v4_ip_changed) ||
+                (ctrl_fam == OP_FAM_V6 && v6_ip_changed) ||
+                (ctrl_fam >= 0 && !(wanted & family_bit(ctrl_fam)));
+            if (ctrl_changed) {
+                char ctrl_txt[OP_ADDR_TEXT] = "";
+                if (!op_addr_text(&c->control_local, ctrl_txt, sizeof(ctrl_txt)) &&
+                    ctrl_txt[0] &&
+                    (!c->local_ip[ctrl_fam][0] ||
+                     strcmp(ctrl_txt, c->local_ip[ctrl_fam]) != 0))
+                    gateway_arm_liveness_probe(c, now, 3 * NS);
+            }
+        }
         c->path_source_check_at = now + NAT_PATH_SOURCE_CHECK;
-        if (wanted != previous_wanted && c->nat_settled && !c->ws) {
+        if (c->nat_settled && !c->ws) {
             int gained = wanted & ~previous_wanted;
-            if (gained) {
+            int addr_recovered = (v4_ip_changed || v6_ip_changed) &&
+                                 (c->local_ip[OP_FAM_V4][0] || c->local_ip[OP_FAM_V6][0]);
+            if (gained || addr_recovered) {
                 c->reconnect_attempt = 0;
                 if (!c->reconnect_at || c->reconnect_at > now)
                     c->reconnect_at = now;
@@ -35924,6 +36126,10 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
         if (!(wanted & FAM_V6) && (previous_wanted & FAM_V6))
             c->gateway_v6_fallback = 0;
     }
+    if (c->v6_listener_rebind_pending && !v6_udp_listener_in_use(c))
+        ensure_v6_peer_listeners(c, 1);
+    if (v4_ip_changed || v6_ip_changed || ext_net_change)
+        probe_stale_source_tunnels(c, now, v4_ip_changed, v6_ip_changed, ext_net_change);
     char local[OP_ADDR_TEXT] = "";
     if (c->control_local.len)
         op_addr_text(&c->control_local, local, sizeof(local));
@@ -35986,8 +36192,22 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
     if (report_family_shift && c->ws && c->ws_connected && c->login_ok)
         report_nat(c);
     if (why) {
+        int reset_v4_path = c->path_v4_shifted != 0;
+        c->path_v4_shifted = 0;
         c->relay_neg_cache_until = 0;
         c->relay_neg_cache_streak = 0;
+        if (reset_v4_path) {
+            c->tcp_syn_drain_until = 0;
+            c->tcp_syn_drain_armed = 0;
+            c->tcp_syn_drain_hm_cool = 0;
+            c->tcp_upstream_cap_low = 0;
+            c->tcp_upstream_cap_until = 0;
+            c->udp_s17_until = 0;
+            c->udp_s17_cool_until = 0;
+            c->udp_s17_streak = 0;
+            c->tcp_hb_drop_until = 0;
+            c->tcp_hb_cool_until = 0;
+        }
         for (int i = 0; i < NA; ++i) {
             if (!c->apps[i].used || !c->apps[i].local)
                 continue;
@@ -36003,6 +36223,18 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
             c->apps[i].peer_lookup_deadline = 0;
             c->apps[i].relay_empty_streak = 0;
             c->apps[i].relay_cooldown_until = 0;
+            if (reset_v4_path) {
+                c->apps[i].attempts = 0;
+                c->apps[i].fail_rounds = 0;
+                c->apps[i].peer_absent_streak = 0;
+                c->apps[i].punch_since = 0;
+                c->apps[i].quic_blackhole_streak = 0;
+                c->apps[i].quic_blackhole_until = 0;
+                c->apps[i].quic_blackhole_tcp_rounds = 0;
+                c->apps[i].relay_failed_count = 0;
+                c->apps[i].peer_v6_cap = 0;
+                c->apps[i].peer_v4_cap = 0;
+            }
             if (c->apps[i].tunnel_index < 0 && c->apps[i].retry > now)
                 c->apps[i].retry = now;
         }
@@ -38673,6 +38905,10 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
 
     if (c->heartbeat_at)
         clamp_poll_timer_ms(&cap, now, c->heartbeat_at + 15 * NS);
+    if (c->ws && !c->ws_connected && c->ws_dial_at)
+        clamp_poll_timer_ms(&cap, now, c->ws_dial_at + 15 * NS);
+    if (c->ws && c->ws_connected && c->ws_probe_deadline)
+        clamp_poll_timer_ms(&cap, now, c->ws_probe_deadline);
     if (!c->ws && c->nat_settled)
         clamp_poll_timer_ms(&cap, now, c->reconnect_at);
     if (c->path_recheck_at) {
@@ -38736,6 +38972,10 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
             continue;
         if (t->state != T_ACTIVE && t->state != T_PROBE)
             clamp_poll_timer_ms(&cap, now, t->deadline);
+        if (t->state == T_ACTIVE && t->liveness_deadline)
+            clamp_poll_timer_ms(&cap, now, t->liveness_deadline);
+        if (t->state == T_ACTIVE && t->relay_link < 0 && !tunnel_ready(t) && t->active_since)
+            clamp_poll_timer_ms(&cap, now, t->active_since + 20 * NS);
         if (t->detached_at && t->relay_wait && t->relay_link < 0 && !tunnel_has_users(c, i))
             clamp_poll_timer_ms(&cap, now, t->detached_at + 3 * NS);
     }
@@ -38912,11 +39152,7 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
     }
     if (c->ws && c->ws_connected && c->login_ok && now - c->heartbeat_at >= 15 * NS)
         send_heartbeat(c);
-    if (c->ws && c->ws_connected && c->login_ok && now - c->last_rx > 45 * NS)
-        close_gateway(c);
-    else if (c->ws && c->ws_connected && (!c->login_ok || !c->report_ok) &&
-             c->ws_connected_at && now - c->ws_connected_at > 20 * NS)
-        close_gateway(c);
+    check_gateway_watchdogs(c, now);
     service_gateway(c);
     nat_stun_start(c, now);
     nat_stun_step(c, now);

@@ -14,6 +14,7 @@ final class NativeClient {
     static native int publicPort(long handle);
     static native String nodeName(long handle);
     static native int step(long handle);
+    static native void notifyNetworkChange(long handle);
     static native void destroy(long handle);
     static native String version();
     static native String bootstrap();
