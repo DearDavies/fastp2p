@@ -148,10 +148,11 @@ CURLcode fp_tls_set_ca(CURL *curl, const char *file, const char *pem) {
     return file && *file ? curl_easy_setopt(curl, CURLOPT_CAINFO, file) : CURLE_OK;
 }
 
-int fp_update_download(const char *url, const char *ca, const char *ca_pem,
-                       const struct curl_slist *resolve, const char *dest,
-                       const char *expect_sha, uint64_t expect_size,
-                       char *error, size_t error_length) {
+int fp_update_download_ex(const char *url, const char *ca, const char *ca_pem,
+                          const struct curl_slist *resolve, const char *dest,
+                          const char *expect_sha, uint64_t expect_size,
+                          long connect_timeout_ms, long low_speed_time_sec,
+                          char *error, size_t error_length) {
     if (!url || !*url || !dest || !expect_sha || strlen(expect_sha) != 64) {
         set_error(error, error_length, "invalid update request");
         return -1;
@@ -183,8 +184,13 @@ int fp_update_download(const char *url, const char *ca, const char *ca_pem,
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, sink_write);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, failure);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 15000L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
+                     connect_timeout_ms > 0 ? connect_timeout_ms : 15000L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 300000L);
+    if (low_speed_time_sec > 0) {
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, low_speed_time_sec);
+    }
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(curl, CURLOPT_PROXY, "");
@@ -192,6 +198,10 @@ int fp_update_download(const char *url, const char *ca, const char *ca_pem,
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+#ifdef _WIN32
+    if ((ca && *ca) || ca_pem)
+        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_REVOKE_BEST_EFFORT);
+#endif
     CURLcode result = fp_tls_set_ca(curl, ca, ca_pem);
     if (result == CURLE_OK)
         result = curl_easy_perform(curl);
@@ -209,7 +219,8 @@ int fp_update_download(const char *url, const char *ca, const char *ca_pem,
     if (status != 200) {
         EVP_MD_CTX_free(digest);
         update_remove_file(dest);
-        set_error(error, error_length, "the gateway refused the download");
+        if (error && error_length)
+            snprintf(error, error_length, "the gateway refused the download (HTTP %ld)", status);
         return -1;
     }
     if (close_error) {
@@ -235,6 +246,14 @@ int fp_update_download(const char *url, const char *ca, const char *ca_pem,
         return -1;
     }
     return 0;
+}
+
+int fp_update_download(const char *url, const char *ca, const char *ca_pem,
+                       const struct curl_slist *resolve, const char *dest,
+                       const char *expect_sha, uint64_t expect_size,
+                       char *error, size_t error_length) {
+    return fp_update_download_ex(url, ca, ca_pem, resolve, dest, expect_sha, expect_size,
+                                 15000L, 30L, error, error_length);
 }
 
 #ifndef FP_UPDATE_IOS

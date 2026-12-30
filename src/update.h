@@ -5,6 +5,11 @@
 #include <curl/curl.h>
 
 CURLcode fp_tls_set_ca(CURL *curl, const char *file, const char *pem);
+int fp_update_download_ex(const char *url, const char *ca, const char *ca_pem,
+                          const struct curl_slist *resolve, const char *dest,
+                          const char *expect_sha, uint64_t expect_size,
+                          long connect_timeout_ms, long low_speed_time_sec,
+                          char *error, size_t error_length);
 int fp_update_download(const char *url, const char *ca, const char *ca_pem,
                        const struct curl_slist *resolve, const char *dest,
                        const char *expect_sha, uint64_t expect_size,

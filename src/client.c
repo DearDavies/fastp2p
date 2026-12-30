@@ -23206,6 +23206,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
         }
     } else if (main == 3 && sub == 18) {
         const char *url = op_string(j, "url"), *sha = op_string(j, "sha256");
+        const char *fallback_url = op_string(j, "fallbackUrl");
         const char *version = op_string(j, "version");
         uint64_t size = op_integer(j, "size"), upgrade = op_integer(j, "upgradeId");
         const char *failure = NULL;
@@ -23216,33 +23217,53 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
             emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EINVAL, "invalid upgrade order");
         } else {
             char staged[4200], error[256], message[192];
+            int has_fallback = fallback_url && *fallback_url && strcmp(fallback_url, url) != 0;
             snprintf(staged, sizeof(staged), "%s", "");
             snprintf(message, sizeof(message), "downloading build %s", *version ? version : "update");
             emit(c, FASTP2P_EVENT_STATE, 0, 0, message);
+            int dl_rc = -1;
             if (fp_update_stage_path(staged, sizeof(staged))) {
                 failure = "cannot prepare the download directory";
                 emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, failure);
-            } else if (fp_update_download(url, c->ca, c->ca_pem, c->tls_host ? c->resolve : NULL,
-                                          staged, sha, size, error, sizeof(error))) {
-                emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
-                failure = "cannot download or verify the update package";
-                fp_update_discard(staged);
-#if defined(__ANDROID__) || defined(__OHOS__) || defined(FASTP2P_IOS)
             } else {
+                error[0] = 0;
+                dl_rc = fp_update_download_ex(url, c->ca, c->ca_pem, c->resolve, staged, sha, size,
+                                              has_fallback ? 10000L : 15000L,
+                                              has_fallback ? 15L : 30L,
+                                              error, sizeof(error));
+                if (dl_rc && has_fallback) {
+                    char note[320];
+                    snprintf(note, sizeof(note),
+                             "primary update download failed (%s); falling back to origin",
+                             error[0] ? error : "unknown error");
+                    emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, note);
+                    error[0] = 0;
+                    dl_rc = fp_update_download_ex(fallback_url, c->ca, c->ca_pem, c->resolve,
+                                                  staged, sha, size, 15000L, 30L,
+                                                  error, sizeof(error));
+                }
+                if (dl_rc) {
+                    emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
+                    failure = "cannot download or verify the update package";
+                    fp_update_discard(staged);
+                }
+            }
+            if (!failure) {
+#if defined(__ANDROID__) || defined(__OHOS__) || defined(FASTP2P_IOS)
                 char ready[4300];
                 snprintf(ready, sizeof(ready), "update-ready:%s", staged);
                 emit(c, FASTP2P_EVENT_STATE, 0, 0, ready);
-            }
 #else
-            } else if (fp_update_apply(staged, error, sizeof(error))) {
-                fp_update_discard(staged);
-                emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
-                failure = c->error;
-            } else {
-                emit(c, FASTP2P_EVENT_STATE, 0, 0, "installing the new build");
-                c->upgrade_stop_at = mono() + 500 * MS;
-            }
+                if (fp_update_apply(staged, error, sizeof(error))) {
+                    fp_update_discard(staged);
+                    emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, error);
+                    failure = c->error;
+                } else {
+                    emit(c, FASTP2P_EVENT_STATE, 0, 0, "installing the new build");
+                    c->upgrade_stop_at = mono() + 500 * MS;
+                }
 #endif
+            }
         }
         if (upgrade) {
             json_object *result = json_object_new_object();
