@@ -3958,6 +3958,8 @@ static void close_tcp_candidates(tunnel *t) {
 static void udp_tx_ctx_flush(tunnel *t);
 static void close_udp_candidates(tunnel *t) {
     udp_tx_ctx_flush(t);
+    if (t->transport == FASTP2P_TRANSPORT_QUIC && t->udp_candidate_count + 1u > t->tel_sockets)
+        t->tel_sockets = t->udp_candidate_count + 1u;
     for (unsigned i = 0; i < t->udp_candidate_count; ++i) {
         if (t->udp_candidates[i] >= 0) {
             if (t->udp_candidates[i] != t->fd)
@@ -32879,10 +32881,12 @@ static void send_punch_outcome(fastp2p_client *c, tunnel *t, int ok, const char 
     uint64_t start_ns = t->punch_started ? t->punch_started : t->tel_born_ns;
     uint64_t elapsed_ms = (start_ns && now > start_ns) ? (now - start_ns) / MS : 0u;
     op_ju(j, "elapsedMs", elapsed_ms);
-    uint32_t sockets = t->tel_sockets
-                           ? t->tel_sockets
-                           : (is_tcp ? (t->spray_slots ? t->spray_slots : t->array_width)
-                                     : (t->udp_candidate_count + 1u));
+    uint32_t sockets = is_tcp
+                           ? (t->tel_sockets ? t->tel_sockets
+                                             : (t->spray_slots ? t->spray_slots : t->array_width))
+                           : (t->tel_sockets > t->udp_candidate_count + 1u
+                                  ? t->tel_sockets
+                                  : (t->udp_candidate_count + 1u));
     uint32_t packets = is_tcp ? t->tel_packets : (t->udp_tx_total + t->tel_packets);
     op_ju(j, "sockets", sockets);
     op_ju(j, "packets", packets);
