@@ -39094,7 +39094,8 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
         fast_poll = 1;
 #endif
     for (int f = 0; !fast_poll && f < OP_FAM_COUNT; ++f) {
-        if (c->nat[f].phase || c->tcp_nat.family[f].phase ||
+        /* UDP discovery retains its last phase after closing the probe socket. */
+        if ((c->nat[f].fd >= 0 && c->nat[f].phase) || c->tcp_nat.family[f].phase ||
             c->tcp_nat.family[f].resolving || c->tcp_nat.family[f].awaiting)
             fast_poll = 1;
     }
