@@ -37662,17 +37662,14 @@ static unsigned __stdcall win_firewall_async_worker(void *arg) {
     return 0;
 }
 
-static void client_firewall_join(fastp2p_client *c) {
+static void client_firewall_join(fastp2p_client *c, DWORD timeout_ms) {
     if (!c || !c->fw_thread)
         return;
     HANDLE th = (HANDLE)c->fw_thread;
+    if (WaitForSingleObject(th, timeout_ms) != WAIT_OBJECT_0)
+        return;
     c->fw_thread = 0;
-    WaitForSingleObject(th, INFINITE);
     CloseHandle(th);
-}
-#else
-static void client_firewall_join(fastp2p_client *c) {
-    (void)c;
 }
 #endif
 
@@ -37705,7 +37702,7 @@ static void client_firewall_open(fastp2p_client *c, unsigned port, int udp, cons
             }
             return;
         }
-        client_firewall_join(c);
+        client_firewall_join(c, INFINITE);
         fp_win_fw_job *job = calloc(1, sizeof(*job));
         if (job) {
             job->port = port;
@@ -39851,6 +39848,10 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         if (c->tunnel_dirty_tx)
             flush_dirty_tunnels(c);
     }
+#ifdef _WIN32
+    /* Reap a finished worker before its handle can force another 10 ms poll. */
+    client_firewall_join(c, 0);
+#endif
     uint64_t poll_now = mono();
     wait_ms = client_idle_poll_ms(c, poll_now, low_lat, wait_ms);
     if (low_lat && c->sdwan_more)
@@ -40166,8 +40167,8 @@ int fastp2p_client_stop(fastp2p_client *c) {
     client_sdwan_wakeup(c);
 #ifdef _WIN32
     sdwan_win_job_cancel(c);
+    client_firewall_join(c, INFINITE);
 #endif
-    client_firewall_join(c);
     sdwan_close_lan_probes(c);
     if (c->sdwan)
         fp_sdwan_stop(c->sdwan);
