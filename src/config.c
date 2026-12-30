@@ -193,6 +193,45 @@ static int create_json(const char *text, const char *token_text, const char *ca,
     if (!rv && port_mapping)
         fp_client_set_auto_port_mapping(*out, json_object_get_boolean(port_mapping));
     if (!rv && ca_pem) fp_client_set_ca_pem(*out, ca_pem);
+    if (!rv) {
+        json_object *fb = NULL;
+        int has_fb = network && (json_object_object_get_ex(network, "FallbackHosts", &fb) ||
+                                 json_object_object_get_ex(network, "fallbackHosts", &fb));
+        if (has_fb && fb && !json_object_is_type(fb, json_type_null)) {
+            if (!json_object_is_type(fb, json_type_array)) {
+                rv = FASTP2P_EINVAL;
+            } else {
+                const char *hosts[4];
+                unsigned count = 0;
+                size_t len = json_object_array_length(fb);
+                for (size_t i = 0; i < len && !rv; ++i) {
+                    json_object *item = json_object_array_get_idx(fb, i);
+                    if (!item || !json_object_is_type(item, json_type_string)) {
+                        rv = FASTP2P_EINVAL;
+                        break;
+                    }
+                    const char *s = json_object_get_string(item);
+                    if (!*s || (size_t)json_object_get_string_len(item) != strlen(s)) {
+                        rv = FASTP2P_EINVAL;
+                        break;
+                    }
+                    if (count < 4u)
+                        hosts[count++] = s;
+                }
+                if (!rv && count > 0)
+                    rv = fp_client_set_fallback_hosts(*out, hosts, count);
+            }
+        }
+#ifdef FASTP2P_BUILTIN_TRUST
+        else if (!getenv("FASTP2P_GATEWAY_FALLBACK_HOSTS")) {
+            const char *builtin_fb[4];
+            unsigned fb_n = fastp2p_builtin_fallback_hosts(
+                *host ? host : "127.0.0.1", port ? (unsigned)port : 27183, builtin_fb, 4u);
+            if (fb_n > 0)
+                (void)fp_client_set_fallback_hosts(*out, builtin_fb, fb_n);
+        }
+#endif
+    }
 #ifdef FASTP2P_BUILTIN_TRUST
     if (!rv) {
         unsigned gateway_port = port ? (unsigned)port : 27183;

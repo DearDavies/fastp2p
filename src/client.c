@@ -877,6 +877,11 @@ typedef struct {
 } sdwan_lan_probe;
 struct fastp2p_client {
     char host[256], ca[4096], node[32];
+    char fallback_hosts[4][256];
+    unsigned fallback_host_count;
+    int gateway_host_index;
+    unsigned gateway_host_failures;
+    uint8_t gateway_switched;
     const char *ca_pem, *tls_host;
     char error[192], path[2048], hostname[256], device_id[33];
     int automatic_node;
@@ -22323,6 +22328,12 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
             c->login_ok = 1;
             c->gateway_v4_rst_streak = 0;
             c->gateway_v6_fallback = 0;
+            c->gateway_host_failures = 0;
+            if (c->gateway_switched) {
+                c->gateway_switched = 0;
+                c->path_remeasure_at = 0;
+                c->path_recheck_at = mono();
+            }
             c->gateway_tcp_probe_v2 = op_integer(j, "tcpProbeV2") == 1;
             c->gateway_tcp_probe_v3 = op_integer(j, "tcpProbeV3") == 1;
             c->gateway_tcp_probe_v4 = op_integer(j, "tcpProbeV4") == 1;
@@ -33182,6 +33193,11 @@ static void close_gateway(fastp2p_client *c) {
             c->apps[i].gw_prefer_tcp_tried = 0u;
         }
     if (c->running && !c->stopping) {
+        if (was_online && c->gateway_host_index > 0 && c->fallback_host_count > 0) {
+            c->gateway_host_index = 0;
+            c->gateway_host_failures = 0;
+            c->gateway_switched = 1;
+        }
         if (c->gateway_fast_fallback) {
             c->gateway_fast_fallback = 0;
             c->reconnect_at = mono() + 50 * MS;
@@ -33193,12 +33209,43 @@ static void close_gateway(fastp2p_client *c) {
         emit_step_context(c);
     }
 }
+static const char *active_gateway_host(const fastp2p_client *c) {
+    if (!c)
+        return "";
+    if (c->gateway_host_index > 0 && (unsigned)c->gateway_host_index <= c->fallback_host_count)
+        return c->fallback_hosts[c->gateway_host_index - 1];
+    return c->host;
+}
+static int gateway_advance_fallback_host(fastp2p_client *c, int force_immediate) {
+    if (!c || !c->fallback_host_count || c->login_ok)
+        return 0;
+    ++c->gateway_host_failures;
+    unsigned threshold = force_immediate ? 1u : 2u;
+    if (c->gateway_host_failures < threshold)
+        return 0;
+    int total = 1 + (int)c->fallback_host_count;
+    c->gateway_host_index = (c->gateway_host_index + 1) % total;
+    c->gateway_host_failures = 0;
+    c->gateway_family_mode = 0;
+    c->gateway_prefer_v6 = 0;
+    c->gateway_v6_fallback = 0;
+    c->gateway_v4_rst_streak = 0;
+    c->gateway_fast_fallback = 1;
+    c->gateway_switched = 1;
+    char note[600];
+    const char *tls_host = c->tls_host ? c->tls_host : c->host;
+    snprintf(note, sizeof(note), "gateway failover: switching dial host to %s (tls=%s)",
+             active_gateway_host(c), tls_host);
+    emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, note);
+    return 1;
+}
 static void check_gateway_watchdogs(fastp2p_client *c, uint64_t now) {
     if (!c || !c->ws)
         return;
     if (!c->ws_connected) {
         if (c->ws_dial_at && now >= c->ws_dial_at && now - c->ws_dial_at > 15 * NS) {
             emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, "gateway handshake timed out; reconnecting");
+            (void)gateway_advance_fallback_host(c, 0);
             close_gateway(c);
         }
         return;
@@ -33266,13 +33313,14 @@ static void gateway_retry_next_family(fastp2p_client *c, int allow_fast) {
 }
 static void gateway_failed(fastp2p_client *c) {
     {
-        char detail[320];
-        snprintf(detail, sizeof(detail), "WSS setup failed: host=%s port=%u ca=%s resolve=%s",
-                 c->tls_host ? c->tls_host : c->host, (unsigned)c->port,
+        char detail[384];
+        snprintf(detail, sizeof(detail), "WSS setup failed: host=%s dial=%s port=%u ca=%s resolve=%s",
+                 c->tls_host ? c->tls_host : c->host, active_gateway_host(c), (unsigned)c->port,
                  c->ca[0] || c->ca_pem ? "set" : "builtin", c->resolve ? "pinned" : "none");
         emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, detail);
     }
     gateway_retry_next_family(c, 0);
+    (void)gateway_advance_fallback_host(c, c->resolve == NULL);
     emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO,
          "WSS connection failed: check gateway address, CA, certificate hostname and token");
     close_gateway(c);
@@ -33305,6 +33353,8 @@ static void gateway_failed_curl(fastp2p_client *c, CURLcode rv) {
         c->gateway_fast_fallback = 1;
         fallback = 1;
     }
+    if (!fallback && gateway_advance_fallback_host(c, 0))
+        fallback = 1;
     char message[448];
     if (c->curl_error[0])
         snprintf(message, sizeof(message), "WSS connection failed: %s (curl %d): %s",
@@ -33326,9 +33376,22 @@ static void connect_gateway(fastp2p_client *c) {
         gateway_failed(c);
         return;
     }
-    int resolved = resolve_any_families(c->host, c->port, FAM_BOTH, &c->gateway, c->gateway_addr);
-    if (resolved)
+    const char *dial_host = active_gateway_host(c);
+    op_addr fresh_gw = {0};
+    op_addr fresh_addr[OP_FAM_COUNT];
+    memset(fresh_addr, 0, sizeof(fresh_addr));
+    int resolved = resolve_any_families(dial_host, c->port, FAM_BOTH, &fresh_gw, fresh_addr);
+    if (resolved) {
+        c->gateway = fresh_gw;
+        memcpy(c->gateway_addr, fresh_addr, sizeof(c->gateway_addr));
         c->gateway_families = resolved;
+    } else if (c->fallback_host_count > 0) {
+        memset(&c->gateway, 0, sizeof(c->gateway));
+        memset(c->gateway_addr, 0, sizeof(c->gateway_addr));
+        c->gateway_families = 0;
+        gateway_failed(c);
+        return;
+    }
     refresh_families(c);
     char urlhost[300];
     const char *tls_host = c->tls_host ? c->tls_host : c->host;
@@ -33409,9 +33472,14 @@ static void connect_gateway(fastp2p_client *c) {
             c->resolve = curl_slist_append(NULL, entry);
     {
         char message[640];
-        snprintf(message, sizeof(message), "gateway dial: %s:%u (v4=%s v6=%s)",
-                 urlhost, c->port, use_v4 ? addresses[OP_FAM_V4] : "",
-                 use_v6 ? addresses[OP_FAM_V6] : "");
+        if (strcmp(dial_host, urlhost) != 0)
+            snprintf(message, sizeof(message), "gateway dial: %s:%u via %s (v4=%s v6=%s)",
+                     urlhost, c->port, dial_host, use_v4 ? addresses[OP_FAM_V4] : "",
+                     use_v6 ? addresses[OP_FAM_V6] : "");
+        else
+            snprintf(message, sizeof(message), "gateway dial: %s:%u (v4=%s v6=%s)",
+                     urlhost, c->port, use_v4 ? addresses[OP_FAM_V4] : "",
+                     use_v6 ? addresses[OP_FAM_V6] : "");
         emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, message);
     }
     }
@@ -36571,10 +36639,10 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
         return;
     if (local_changed)
         abort_stale_source_probes(c);
-    if ((c->path_families_changed || local_changed) && c->host[0] &&
+    if ((c->path_families_changed || local_changed) && active_gateway_host(c)[0] &&
         (c->families_wanted & ~c->gateway_families)) {
         op_addr resolved_addrs[OP_FAM_COUNT];
-        int found = resolve_any_families(c->host, c->port,
+        int found = resolve_any_families(active_gateway_host(c), c->port,
                                          c->families_wanted & ~c->gateway_families,
                                          NULL, resolved_addrs);
         for (int family = 0; family < OP_FAM_COUNT; ++family) {
@@ -36770,6 +36838,24 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
         c->sdwan_probes[i].fd = OP_INVALID_SOCKET;
         c->sdwan_probes[i].route_index = -1;
     }
+    const char *env_fb = getenv("FASTP2P_GATEWAY_FALLBACK_HOSTS");
+    if (env_fb && *env_fb) {
+        char copy[1024];
+        snprintf(copy, sizeof(copy), "%s", env_fb);
+        const char *hosts[4];
+        unsigned count = 0;
+        char *p = copy;
+        while (*p && count < 4u) {
+            while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+            if (!*p) break;
+            char *start = p;
+            while (*p && *p != ',' && *p != ' ' && *p != '\t') ++p;
+            if (*p) *p++ = 0;
+            if (*start) hosts[count++] = start;
+        }
+        if (count > 0)
+            (void)fp_client_set_fallback_hosts(c, hosts, count);
+    }
     *out = c;
     return FASTP2P_OK;
 }
@@ -36781,6 +36867,40 @@ void fp_client_set_auto_port_mapping(fastp2p_client *c, int enabled) { c->auto_p
 void fp_client_set_tls_alias(fastp2p_client *c, const char *hostname, const char *pem) {
     c->tls_host = hostname;
     c->ca_pem = pem;
+}
+int fp_client_set_fallback_hosts(fastp2p_client *c, const char *const *hosts, unsigned count) {
+    if (!c)
+        return FASTP2P_EINVAL;
+    c->fallback_host_count = 0;
+    c->gateway_host_index = 0;
+    c->gateway_host_failures = 0;
+    c->gateway_switched = 0;
+    if (!hosts || !count)
+        return FASTP2P_OK;
+    for (unsigned i = 0; i < count && c->fallback_host_count < 4u; ++i) {
+        const char *h = hosts[i];
+        if (!h || !*h || strlen(h) >= sizeof(c->fallback_hosts[0]) || !valid_gateway_host(h))
+            return FASTP2P_EINVAL;
+#ifdef _WIN32
+        if (!_stricmp(h, c->host))
+            continue;
+#else
+        if (!strcasecmp(h, c->host))
+            continue;
+#endif
+        int dup = 0;
+        for (unsigned k = 0; k < c->fallback_host_count; ++k) {
+#ifdef _WIN32
+            if (!_stricmp(h, c->fallback_hosts[k])) { dup = 1; break; }
+#else
+            if (!strcasecmp(h, c->fallback_hosts[k])) { dup = 1; break; }
+#endif
+        }
+        if (dup)
+            continue;
+        strcpy(c->fallback_hosts[c->fallback_host_count++], h);
+    }
+    return FASTP2P_OK;
 }
 int fastp2p_client_set_config_handler(fastp2p_client *c,fastp2p_config_handler handler,void *user) {
     if(!c || c->running || c->in_callback)return FASTP2P_ESTATE;
@@ -39077,7 +39197,23 @@ int fastp2p_client_start(fastp2p_client *c) {
         emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, "libcurl initialization failed");
         return FASTP2P_EIO;
     }
-    int found = resolve_any_families(c->host, c->port, FAM_BOTH, &c->gateway, c->gateway_addr);
+    int found = 0;
+    int total_hosts = 1 + (int)c->fallback_host_count;
+    for (int tries = 0; tries < total_hosts; ++tries) {
+        int idx = (c->gateway_host_index + tries) % total_hosts;
+        const char *cand = idx > 0 ? c->fallback_hosts[idx - 1] : c->host;
+        found = resolve_any_families(cand, c->port, FAM_BOTH, &c->gateway, c->gateway_addr);
+        if (found) {
+            if (idx != c->gateway_host_index) {
+                c->gateway_host_index = idx;
+                char note[600];
+                snprintf(note, sizeof(note), "gateway startup failover: using %s (tls=%s)",
+                         cand, c->tls_host ? c->tls_host : c->host);
+                emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, note);
+            }
+            break;
+        }
+    }
     if (!found) {
         emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, "gateway DNS resolution failed");
         return FASTP2P_EIO;
