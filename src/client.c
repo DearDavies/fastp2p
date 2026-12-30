@@ -774,6 +774,7 @@ typedef struct {
     int relay_peer_transport;
     uint8_t relay_fallback_tcp;
     uint8_t is_relay_leg;
+    uint8_t relay_retry_flags;
     int cert_sent, cert_checked;
     uint8_t fallback_mapped;
     uint64_t spray_saved_deadline;
@@ -1247,9 +1248,16 @@ static uint64_t app_sdwan_retry_delay(unsigned);
 static uint64_t app_absent_retry_delay(unsigned);
 static void remember_known_v4_egress(fastp2p_client *, const op_addr *);
 static void remember_known_v4_egress_text(fastp2p_client *, const char *);
+enum {
+    RELAY_RETRY_NO_LAN = 1u << 0,
+    RELAY_RETRY_FORCE_V4 = 1u << 1,
+    RELAY_RETRY_FORCE_V6 = 1u << 2
+};
 static void release_relay(fastp2p_client *, int);
 static void bind_pending_key(fastp2p_client *, int);
 static void relay_join(fastp2p_client *, int);
+static int relay_tunnel_ex(fastp2p_client *, app *, const char *, const char *, int, int, uint8_t);
+static void start_punch(fastp2p_client *, int);
 static void session_ready(fastp2p_client *, int);
 static void probe_complete(fastp2p_client *, int);
 static void probe_complete_at(fastp2p_client *, int, uint64_t);
@@ -4101,6 +4109,59 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
     int app_peer_absent = (peer_absent && !t->relay_wait) || relay_target_absent;
     int local_probe_failed = was_state == T_PROBE && reason &&
                              !strcmp(reason, "local NAT mapping probe timed out");
+    int want_relay_retry = 0, retry_owner = 0, retry_app_index = -1;
+    int retry_transport = t->transport, retry_prefer_ipv4 = t->prefer_ipv4;
+    uint8_t next_relay_retry_flags = 0;
+    uint64_t retry_session = 0;
+    char retry_relay[32] = "", retry_peer[32] = "";
+    uint8_t retry_secret[FP_SESSION_SECRET];
+    memset(retry_secret, 0, sizeof(retry_secret));
+    if (t->relay_wait && t->initiator && !t->relay_ready && was_state != T_ACTIVE &&
+        !c->stopping && c->state == FASTP2P_ONLINE && c->ws_connected &&
+        reason && !peer_absent && !relay_target_absent && !relay_quic_blackhole) {
+        if (t->lan && !(t->relay_retry_flags & RELAY_RETRY_NO_LAN)) {
+            next_relay_retry_flags = (uint8_t)(t->relay_retry_flags | RELAY_RETRY_NO_LAN);
+        } else if (!t->lan && !t->ipv4_only && !t->ipv6_only &&
+                   !(t->relay_retry_flags & (RELAY_RETRY_FORCE_V4 | RELAY_RETRY_FORCE_V6))) {
+            if (!t->prefer_ipv4 && t->attempted_ipv6 && family_usable(c, t, OP_FAM_V4))
+                next_relay_retry_flags =
+                    (uint8_t)(t->relay_retry_flags | RELAY_RETRY_NO_LAN | RELAY_RETRY_FORCE_V4);
+            else if (t->prefer_ipv4 && t->attempted_ipv4 && family_usable(c, t, OP_FAM_V6))
+                next_relay_retry_flags =
+                    (uint8_t)(t->relay_retry_flags | RELAY_RETRY_NO_LAN | RELAY_RETRY_FORCE_V6);
+        }
+        if (next_relay_retry_flags) {
+            if (t->session_owner) {
+                for (int ai = 0; ai < NA; ++ai) {
+                    if (c->apps[ai].used && c->apps[ai].local &&
+                        c->apps[ai].tunnel_index == index && !c->apps[ai].synced) {
+                        want_relay_retry = 1;
+                        retry_owner = 1;
+                        retry_app_index = ai;
+                        copy_string(retry_relay, sizeof(retry_relay), t->peer);
+                        copy_string(retry_peer, sizeof(retry_peer), t->relay_peer);
+                        break;
+                    }
+                }
+            } else {
+                uint64_t rnow = mono();
+                for (int ki = 0; ki < NPK; ++ki) {
+                    const pending_key *pk = &c->keys[ki];
+                    if (pk->used && pk->session == t->session && pk->transport == t->transport &&
+                        pk->relay[0] && !strcmp(pk->relay, t->peer) &&
+                        pk->peer_id == op_node_id(t->relay_peer) && pk->deadline > rnow) {
+                        want_relay_retry = 1;
+                        retry_owner = 0;
+                        retry_session = t->session;
+                        memcpy(retry_secret, t->secret, FP_SESSION_SECRET);
+                        copy_string(retry_relay, sizeof(retry_relay), t->peer);
+                        copy_string(retry_peer, sizeof(retry_peer), t->relay_peer);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if (was_state != T_ACTIVE && reason && !peer_absent)
         send_punch_outcome(c, t, 0, reason, mono());
     t->state = T_FREE;
@@ -4149,6 +4210,9 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
                     } else if (fallback_v4) {
                         a->ipv4_retry = 1;
                         a->udp_direct_tried = 0;
+                        if (a->sdwan && a->transport == FASTP2P_TRANSPORT_QUIC &&
+                            t->transport == FASTP2P_TRANSPORT_TCP)
+                            a->sdwan_tcp_fallback = 1;
                         emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, "IPv6 direct attempt failed; retrying over IPv4");
                     } else if (fallback_v6) {
                         a->ipv6_retry = 1;
@@ -4191,6 +4255,8 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
                 c->apps[i].retry = close_now;
             } else if (reason && !peer_absent && t->lan && !was_synced) {
                 c->apps[i].retry = close_now;
+            } else if (want_relay_retry && retry_owner && i == retry_app_index) {
+                c->apps[i].retry = close_now + 1 * NS;
             } else if (skip_relay_fail) {
                 c->apps[i].retry = close_now + 1 * NS;
             } else if (reason && !peer_absent && !t->lan && !t->relay_wait && !was_synced &&
@@ -4208,7 +4274,7 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
                                       : app_retry_delay(c->apps[i].fail_rounds);
                 c->apps[i].retry = close_now + rdelay;
             }
-            if (failed_relay[0] && !skip_relay_fail && !relay_target_absent &&
+            if (failed_relay[0] && !skip_relay_fail && !want_relay_retry && !relay_target_absent &&
                 c->apps[i].local && !was_synced) {
                 app *a = &c->apps[i];
                 int k = 0;
@@ -4224,7 +4290,7 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
             if (!c->apps[i].local)
                 memset(&c->apps[i], 0, sizeof(c->apps[i]));
         }
-    if (t->relay_wait && !t->session_owner) {
+    if (t->relay_wait && !t->session_owner && !want_relay_retry) {
         for (int ki = 0; ki < NPK; ++ki) {
             pending_key *pk = &c->keys[ki];
             if (pk->used && pk->session == t->session && pk->transport == t->transport &&
@@ -4293,6 +4359,58 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
         ensure_v6_peer_listeners(c, 1);
     if (reason)
         emit(c, FASTP2P_EVENT_ERROR, id, FASTP2P_EIO, reason);
+    if (want_relay_retry) {
+        if (retry_owner) {
+            app *ra = &c->apps[retry_app_index];
+            if (ra->used && ra->local && ra->tunnel_index < 0 && !ra->synced) {
+                int rti = relay_tunnel_ex(c, ra, retry_relay, retry_peer, 1,
+                                          retry_transport, next_relay_retry_flags);
+                if (rti >= 0) {
+                    ra->tunnel_index = rti;
+                    ra->link_deadline = mono() + 20 * NS;
+                    emit(c, FASTP2P_EVENT_TUNNEL, c->tunnels[rti].id, 0,
+                         (next_relay_retry_flags & RELAY_RETRY_FORCE_V4)
+                             ? "relay leg IPv6 attempt failed; retrying relay over IPv4"
+                         : (next_relay_retry_flags & RELAY_RETRY_FORCE_V6)
+                             ? "relay leg IPv4 attempt failed; retrying relay over IPv6"
+                             : "relay leg LAN attempt failed; retrying relay over WAN");
+                    start_punch(c, rti);
+                }
+            }
+        } else {
+            app probe = {0};
+            probe.transport = retry_transport;
+            probe.session = retry_session;
+            memcpy(probe.secret, retry_secret, FP_SESSION_SECRET);
+            probe.has_session = 1;
+            probe.prefer_ipv4 = (uint8_t)retry_prefer_ipv4;
+            copy_string(probe.peer, sizeof(probe.peer), retry_peer);
+            int rti = relay_tunnel_ex(c, &probe, retry_relay, retry_peer, 0,
+                                      retry_transport, next_relay_retry_flags);
+            OPENSSL_cleanse(probe.secret, sizeof(probe.secret));
+            if (rti >= 0) {
+                emit(c, FASTP2P_EVENT_TUNNEL, c->tunnels[rti].id, 0,
+                     (next_relay_retry_flags & RELAY_RETRY_FORCE_V4)
+                         ? "incoming relay leg IPv6 attempt failed; retrying relay over IPv4"
+                     : (next_relay_retry_flags & RELAY_RETRY_FORCE_V6)
+                         ? "incoming relay leg IPv4 attempt failed; retrying relay over IPv6"
+                         : "incoming relay leg LAN attempt failed; retrying relay over WAN");
+                start_punch(c, rti);
+            } else {
+                for (int ki = 0; ki < NPK; ++ki) {
+                    pending_key *pk = &c->keys[ki];
+                    if (pk->used && pk->session == retry_session &&
+                        pk->transport == retry_transport &&
+                        pk->relay[0] && !strcmp(pk->relay, retry_relay) &&
+                        pk->peer_id == op_node_id(retry_peer)) {
+                        OPENSSL_cleanse(pk->secret, sizeof(pk->secret));
+                        memset(pk, 0, sizeof(*pk));
+                    }
+                }
+            }
+        }
+    }
+    OPENSSL_cleanse(retry_secret, sizeof(retry_secret));
 }
 static int hex_value(char ch) {
     if (ch >= '0' && ch <= '9')
@@ -20604,6 +20722,10 @@ static void session_ready(fastp2p_client *c, int index) {
                 a->direct_probe_at = 0;
                 a->direct_probe_rounds = 0;
                 a->quic_blackhole_tcp_rounds = 0;
+                if (t->family == OP_FAM_V6)
+                    a->ipv4_retry = 0;
+                else if (t->family == OP_FAM_V4)
+                    a->ipv6_retry = 0;
                 if (t->transport == FASTP2P_TRANSPORT_QUIC) {
                     a->quic_blackhole_streak = 0;
                     a->quic_blackhole_until = 0;
@@ -20837,8 +20959,8 @@ static int sdwan_bg_direct_tunnel(fastp2p_client *c, const app *a, int transport
     t->session_owner = 1;
     return ti;
 }
-static int relay_tunnel(fastp2p_client *c, app *a, const char *relay, const char *peer, int owner,
-                        int transport) {
+static int relay_tunnel_ex(fastp2p_client *c, app *a, const char *relay, const char *peer, int owner,
+                           int transport, uint8_t retry_flags) {
     int ti = new_tunnel(c, relay, random_id(), transport, 1);
     if (ti < 0)
         return -1;
@@ -20848,11 +20970,27 @@ static int relay_tunnel(fastp2p_client *c, app *a, const char *relay, const char
     memcpy(t->secret, a->secret, FP_SESSION_SECRET);
     t->session_owner = owner;
     t->prefer_ipv4 = a->prefer_ipv4;
+    t->relay_retry_flags = retry_flags;
+    int allow_lan = !(retry_flags & (RELAY_RETRY_NO_LAN | RELAY_RETRY_FORCE_V4 | RELAY_RETRY_FORCE_V6)) &&
+                    (!c->families_wanted || family_wanted(c, OP_FAM_V4));
     for (int k = 0; k < NA; ++k) {
-        if (c->apps[k].used && !strcmp(c->apps[k].peer, relay) && c->apps[k].peer_v4_cap > 0) {
-            t->peer_known_v4 = 1;
-            break;
+        if (c->apps[k].used && !strcmp(c->apps[k].peer, relay)) {
+            if (c->apps[k].peer_v4_cap > 0)
+                t->peer_known_v4 = 1;
+            if (allow_lan && !t->lan && lan_punch_possible(c, &c->apps[k]) == LAN_SAME_SUBNET) {
+                t->lan = 1;
+                t->lan_cross_subnet = 0;
+            }
         }
+    }
+    if (retry_flags & RELAY_RETRY_FORCE_V4) {
+        t->ipv4_only = 1;
+        t->ipv6_only = 0;
+        t->prefer_ipv4 = 1;
+    } else if (retry_flags & RELAY_RETRY_FORCE_V6) {
+        t->ipv6_only = 1;
+        t->ipv4_only = 0;
+        t->prefer_ipv4 = 0;
     }
     if (owner && a && a->transport != transport) {
         t->relay_peer_transport = a->transport;
@@ -20868,6 +21006,10 @@ static int relay_tunnel(fastp2p_client *c, app *a, const char *relay, const char
     t->keyed = 1;
     t->relay_wait = 1;
     return ti;
+}
+static int relay_tunnel(fastp2p_client *c, app *a, const char *relay, const char *peer, int owner,
+                        int transport) {
+    return relay_tunnel_ex(c, a, relay, peer, owner, transport, 0);
 }
 static void start_punch(fastp2p_client *c, int ti) {
     c->tunnels[ti].inbound_logged = 0;
@@ -31995,7 +32137,8 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                         int switched_sdwan_tcp = 0;
                         int used_kb_prefer_tcp = 0;
                         if (a->sdwan && a->transport == FASTP2P_TRANSPORT_QUIC &&
-                            !a->ipv4_retry && !a->ipv6_retry && !a->udp_reverse6_retry &&
+                            (!a->ipv4_retry || a->attempts > 0 || a->sdwan_tcp_fallback || kb_prefer_tcp) &&
+                            !a->ipv6_retry && !a->udp_reverse6_retry &&
                             ((kb_prefer_tcp && tcp_any_ok) ||
                              (a->attempts == 2 && tcp_stable_ok && !kb_prefer_udp) ||
                              mesh_tcp_slot ||
@@ -32054,9 +32197,11 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                                 if (a->ipv4_retry) {
                                     c->tunnels[ti].ipv4_only = 1;
                                     c->tunnels[ti].ipv6_only = 0;
+                                    c->tunnels[ti].prefer_ipv4 = 1;
                                 } else if (a->ipv6_retry) {
                                     c->tunnels[ti].ipv6_only = 1;
                                     c->tunnels[ti].ipv4_only = 0;
+                                    c->tunnels[ti].prefer_ipv4 = 0;
                                 }
                                 start_punch(c, ti);
                             }
@@ -32116,7 +32261,27 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                             (blackhole_tcp || (a->direct_probe_rounds % 4u) >= 2u) &&
                             fastp2p_env_enabled("FASTP2P_SDWAN_TCP_FALLBACK", 1))
                             dial_transport = FASTP2P_TRANSPORT_TCP;
-                        if (dial_transport == FASTP2P_TRANSPORT_TCP && !lan_kind &&
+                        int bg_force_v4 = 0, bg_force_v6 = 0;
+                        if (!lan_kind && (a->direct_probe_rounds & 1u) == 1u) {
+                            int local_has_v4 = (!c->families_wanted || family_wanted(c, OP_FAM_V4)) &&
+                                               address_of_family(c->local_ip[OP_FAM_V4], OP_FAM_V4) &&
+                                               gateway_has(c, OP_FAM_V4);
+                            int local_has_v6 =
+                                (!c->families_wanted || family_wanted(c, OP_FAM_V6)) &&
+                                address_of_family(c->local_ip[OP_FAM_V6], OP_FAM_V6) &&
+                                (gateway_has(c, OP_FAM_V6) ||
+                                 (local_v6_is_gua(c->local_ip[OP_FAM_V6]) &&
+                                  (c->v6_wire_verified ||
+                                   (c->ip[OP_FAM_V6][0] &&
+                                    address_of_family(c->ip[OP_FAM_V6], OP_FAM_V6)))));
+                            if (!a->prefer_ipv4) {
+                                if (local_has_v4 && a->peer_v4_cap >= 0)
+                                    bg_force_v4 = 1;
+                            } else if (local_has_v6 && a->peer_v6_cap > 0) {
+                                bg_force_v6 = 1;
+                            }
+                        }
+                        if (dial_transport == FASTP2P_TRANSPORT_TCP && !lan_kind && !bg_force_v6 &&
                             c->families_wanted != FAM_V6 &&
                             (tcp_conntrack_needs_drain(c, now) ||
                              peer_tcp_hb_cooling_at(c, a->peer, now))) {
@@ -32127,7 +32292,7 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                                 cool_until = c->tcp_hb_cool_until;
                             a->direct_probe_at = cool_until > now ? cool_until : (now + 10 * NS);
                         } else if (dial_transport == FASTP2P_TRANSPORT_QUIC && !lan_kind &&
-                                   peer_udp_s17_cooling_at(c, a->peer, now)) {
+                                   !bg_force_v6 && peer_udp_s17_cooling_at(c, a->peer, now)) {
                             a->direct_probe_at = c->udp_s17_cool_until;
                         } else if (count_free_tunnels(c) < 12u ||
                                    count_sdwan_bg_direct_probes(c) >= 4u) {
@@ -32135,6 +32300,15 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                         } else {
                             int bg_ti = sdwan_bg_direct_tunnel(c, a, dial_transport, lan_kind);
                             if (bg_ti >= 0) {
+                                if (bg_force_v4 && !c->tunnels[bg_ti].ipv6_only) {
+                                    c->tunnels[bg_ti].ipv4_only = 1;
+                                    c->tunnels[bg_ti].ipv6_only = 0;
+                                    c->tunnels[bg_ti].prefer_ipv4 = 1;
+                                } else if (bg_force_v6 && !c->tunnels[bg_ti].ipv4_only) {
+                                    c->tunnels[bg_ti].ipv6_only = 1;
+                                    c->tunnels[bg_ti].ipv4_only = 0;
+                                    c->tunnels[bg_ti].prefer_ipv4 = 0;
+                                }
                                 if (dial_transport == FASTP2P_TRANSPORT_TCP && blackhole_tcp)
                                     ++a->quic_blackhole_tcp_rounds;
                                 else if (dial_transport == FASTP2P_TRANSPORT_QUIC &&
