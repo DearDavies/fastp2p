@@ -81,7 +81,8 @@ public final class FastP2PService extends VpnService {
     private JSONObject configurationBase, managedFields;
     private JSONObject effectiveManaged;
     private String configurationToken, configurationCa, configurationSource;
-    private long managedRevision, managedReloadAt;
+    private long managedRevision, managedReloadAt, pendingRevision;
+    private JSONObject pendingManaged;
     private boolean managedReady, managedRejected;
 
     private static JSONObject applyManaged(JSONObject base, JSONObject managed) throws Exception {
@@ -121,37 +122,77 @@ public final class FastP2PService extends VpnService {
         public void onNativeEvent(int type, int newState, int code, String id, String message) {}
     }
 
+    // Only policy changes can bypass rebuilding the Android VPN. Native code
+    // also verifies that it can transfer the existing external TUN safely.
+    static boolean policyOnly(JSONObject current, JSONObject candidate) throws Exception {
+        if (!sameJson(current.opt("apps"), candidate.opt("apps")) ||
+                !sameJson(current.opt("socks5"), candidate.opt("socks5"))) return false;
+        JSONObject a = current.optJSONObject("sdwan");
+        JSONObject b = candidate.optJSONObject("sdwan");
+        if (a == null || b == null) return false;
+        JSONObject oldPlan = new JSONObject(a.toString());
+        JSONObject newPlan = new JSONObject(b.toString());
+        for (String field : new String[]{"Transport", "PreferFamily", "Relay"}) {
+            oldPlan.remove(field);
+            newPlan.remove(field);
+        }
+        return sameJson(oldPlan, newPlan);
+    }
+
+    static JSONObject mergeManaged(JSONObject effective, JSONObject pending, JSONObject patch)
+            throws Exception {
+        JSONObject desired = new JSONObject((pending == null ? effective : pending).toString());
+        for (String key : MANAGED_FIELDS) {
+            if (patch.has(key)) desired.put(key, patch.get(key));
+        }
+        return desired;
+    }
+
+    private void managedApplied(JSONObject desired, long revision) {
+        managedFields = effectiveManaged = desired;
+        managedRevision = revision;
+        managedRejected = false;
+        pendingManaged = null;
+        pendingRevision = managedReloadAt = 0;
+    }
+
     public int onGatewayConfig(long handle, byte[] bytes, long revision) {
         if (revision <= 0 || configurationBase == null) return -1;
-        if (managedReloadAt != 0) return 1;
+        if (pendingManaged != null && revision <= pendingRevision) return 1;
         try {
             JSONObject patch = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
-            JSONObject desired = new JSONObject(effectiveManaged.toString());
-            for (String key : MANAGED_FIELDS) {
-                if (patch.has(key)) desired.put(key, patch.get(key));
-            }
+            JSONObject desired = mergeManaged(effectiveManaged, pendingManaged, patch);
             if (sameJson(desired, managedFields) && revision == managedRevision)
                 return managedRejected ? -1 : managedReady ? 0 : 1;
             JSONObject candidate = applyManaged(configurationBase, desired);
             JSONObject record = new JSONObject().put("source", configurationSource)
                     .put("revision", revision).put("fields", desired);
-            if (managedReady && sameJson(candidate.opt("sdwan"),
-                    applyManaged(configurationBase, effectiveManaged).opt("sdwan"))) {
+            JSONObject current = applyManaged(configurationBase, effectiveManaged);
+            if (managedReady && sameJson(candidate.opt("sdwan"), current.opt("sdwan"))) {
                 int result = NativeClient.prepareGatewayRules(handle,
                         candidate.toString().getBytes(StandardCharsets.UTF_8));
                 if (result != 0) return result;
                 SecretStore.saveManaged(this, record.toString());
-                managedFields = effectiveManaged = desired;
-                managedRevision = revision;
-                managedRejected = false;
+                managedApplied(desired, revision);
                 return 0;
             }
             long test = NativeClient.create(candidate.toString().getBytes(StandardCharsets.UTF_8),
                     configurationToken, configurationCa, new NoopListener());
             if (test == 0) return -1;
             NativeClient.destroy(test);
+            boolean hot = managedReady && !sdwanIp.isEmpty() && policyOnly(current, candidate);
             SecretStore.saveManaged(this, record.put("fallback", effectiveManaged).toString());
-            managedReloadAt = SystemClock.elapsedRealtime() + 200;
+            // Merge subsequent partial pushes into this validated revision.
+            // Keep a fixed deadline so continuous updates cannot starve reload.
+            pendingManaged = desired;
+            pendingRevision = revision;
+            if (managedReloadAt == 0) managedReloadAt = SystemClock.elapsedRealtime() + 1000;
+            if (hot && NativeClient.updateLiveSdwan(handle, candidate.getJSONObject("sdwan")
+                    .toString().getBytes(StandardCharsets.UTF_8)) == 0) {
+                managedApplied(desired, revision);
+                AppLog.info(this, "SD-WAN policy applied without restarting the VPN");
+                return 0;
+            }
             return 1;
         } catch (Exception error) {
             AppLog.warning(this, "could not save gateway configuration", null);
@@ -513,7 +554,8 @@ public final class FastP2PService extends VpnService {
                 if (managedFields == null) managedFields = new JSONObject();
                 managedRejected = managedRevision != 0 && saved.optBoolean("rejected");
                 effectiveManaged = managedRejected ? saved.getJSONObject("fallback") : managedFields;
-                managedReloadAt = 0;
+                pendingManaged = null;
+                pendingRevision = managedReloadAt = 0;
                 managedReady = false;
                 JSONObject nativeConfig = applyManaged(configurationBase, effectiveManaged)
                         .put("UpdateDir", getCacheDir().getAbsolutePath());

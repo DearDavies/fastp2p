@@ -8,6 +8,9 @@ typedef struct fp_rule_update fp_rule_update;
 FP_RULE_API int fp_client_rules_prepare(fastp2p_client *client, const char *json, fp_rule_update **out);
 FP_RULE_API void fp_client_rules_commit(fp_rule_update *update);
 FP_RULE_API void fp_client_rules_abort(fp_rule_update *update);
+#ifdef __ANDROID__
+FP_RULE_API int fp_client_update_live_sdwan(fastp2p_client *client, const char *section);
+#endif
 FP_RULE_API void fp_client_notify_network_change(fastp2p_client *client);
 #undef FP_RULE_API
 #endif

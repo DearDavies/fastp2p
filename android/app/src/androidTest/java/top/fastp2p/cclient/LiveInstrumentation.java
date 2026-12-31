@@ -10,10 +10,39 @@ public final class LiveInstrumentation extends Instrumentation {
     private Bundle arguments;
     @Override public void onCreate(Bundle bundle) { arguments = bundle; start(); }
     private static void require(boolean value) { if (!value) throw new AssertionError("fastp2p device validation failed"); }
+    static void checkPolicyUpdates() throws Exception {
+        JSONObject base = new JSONObject("{\"apps\":[],\"sdwan\":{\"Address\":\"10.3.2.2\","
+                + "\"Peers\":[{\"Node\":\"peer-a\",\"Address\":\"10.3.2.3\"}],"
+                + "\"Transport\":\"tcp\",\"Relay\":\"allow\"}}");
+        JSONObject policy = new JSONObject(base.toString());
+        policy.getJSONObject("sdwan").put("Transport", "quic").put("PreferFamily", "ipv4")
+                .put("Relay", "forbid");
+        require(FastP2PService.policyOnly(base, policy));
+        require("tcp".equals(base.getJSONObject("sdwan").getString("Transport")));
+        for (String field : new String[]{"Address", "Peers", "DNS", "LocalRoutes", "MTU", "Unknown"}) {
+            JSONObject changed = new JSONObject(policy.toString());
+            changed.getJSONObject("sdwan").put(field, "changed");
+            require(!FastP2PService.policyOnly(base, changed));
+        }
+        JSONObject pending = FastP2PService.mergeManaged(base, null,
+                new JSONObject().put("sdwan", JSONObject.NULL));
+        JSONObject merged = FastP2PService.mergeManaged(base, pending,
+                new JSONObject().put("apps", new org.json.JSONArray().put("new-rule"))
+                        .put("ignored", true));
+        require(merged.isNull("sdwan") && merged.getJSONArray("apps").length() == 1);
+        require(!merged.has("ignored") && pending.getJSONArray("apps").length() == 0);
+        require(!base.isNull("sdwan"));
+        for (String field : new String[]{"apps", "socks5", "sdwan"}) {
+            JSONObject changed = new JSONObject(policy.toString()).put(field, JSONObject.NULL);
+            require(!FastP2PService.policyOnly(base, changed));
+        }
+    }
     @Override public void onStart() {
         Bundle result = new Bundle();
         Context context = getTargetContext();
         try {
+            checkPolicyUpdates();
+            result.putBoolean("policy_update_guard", true);
             String token = arguments.getString("token", "");
             require(token.matches("[1-9][0-9]{15}") && NativeClient.version().equals(
                 context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName));

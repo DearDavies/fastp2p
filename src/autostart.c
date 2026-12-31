@@ -252,8 +252,12 @@ static int prepare_log_directory(const char **chosen_dir) {
             *chosen_dir = dir;
             return fd;
         }
+        /* Never replace a symlink or file in the shared temporary directory.
+         * Only an empty directory may be repaired. Keep O_NOFOLLOW on reopen. */
+        struct stat entry;
+        if (lstat(dir, &entry) || !S_ISDIR(entry.st_mode))
+            return -1;
         if (geteuid() == 0) {
-            (void)unlink(dir);
             (void)rmdir(dir);
             if (!mkdir(dir, 0700)) {
                 fd = open_log_directory_at(dir);

@@ -284,9 +284,7 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_enableConfigPush(
     return result < 0 ? result : fastp2p_client_config_push_supported(b->client) ? FASTP2P_OK
                                                                                  : FASTP2P_ESTATE;
 }
-JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_prepareGatewayRules(
-    JNIEnv *env, jclass cls, jlong handle, jbyteArray json) {
-    (void)cls;
+static jint update_gateway_section(JNIEnv *env, jlong handle, jbyteArray json, int sdwan) {
     binding *b = (binding *)(intptr_t)handle;
     if (!b || !b->receiving_config || b->rule_update || !json)
         return FASTP2P_ESTATE;
@@ -300,9 +298,20 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_prepareGatewayRules
     text[length] = 0;
     int result = FASTP2P_EINVAL;
     if (!(*env)->ExceptionCheck(env) && !memchr(text, 0, (size_t)length))
-        result = fp_client_rules_prepare(b->client, text, &b->rule_update);
+        result = sdwan ? fp_client_update_live_sdwan(b->client, text)
+                       : fp_client_rules_prepare(b->client, text, &b->rule_update);
     free(text);
     return result;
+}
+JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_prepareGatewayRules(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray json) {
+    (void)cls;
+    return update_gateway_section(env, handle, json, 0);
+}
+JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_updateLiveSdwan(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray json) {
+    (void)cls;
+    return update_gateway_section(env, handle, json, 1);
 }
 JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_step(JNIEnv *env, jclass cls,
                                                                      jlong handle) {

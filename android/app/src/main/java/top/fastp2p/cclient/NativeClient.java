@@ -10,6 +10,7 @@ final class NativeClient {
     static native int replaceSdwanTun(long handle, int fd);
     static native int sdwanDnsReady(long handle);
     static native int enableConfigPush(long handle);
+    static native int updateLiveSdwan(long handle, byte[] jsonUtf8);
     static native int prepareGatewayRules(long handle, byte[] jsonUtf8);
     static native int publicPort(long handle);
     static native String nodeName(long handle);
