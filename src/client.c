@@ -34470,13 +34470,22 @@ static void nat_stun_finish(fastp2p_client *c, uint64_t now) {
         emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, message);
     }
 }
+static int nat_stun_can_scan(const fastp2p_client *c) {
+    return !c->stun.phase && c->stun_count && c->ws && c->login_ok &&
+           (c->nat[OP_FAM_V4].type == NAT_CONE || c->nat[OP_FAM_V4].type == NAT_UNKNOWN ||
+            c->udp_multi_egress_preserved);
+}
 static void nat_stun_start(fastp2p_client *c, uint64_t now) {
     nat_stun *s = &c->stun;
-    if (s->phase || !c->stun_count || !c->ws || !c->login_ok ||
-        now < c->udp_filter.next_at)
+    /* DNS answers are shared with discovery and can arrive after a NAT reclassification. */
+    if (c->stun_resolve_pending)
+        udp_stun_resolve_drain(c);
+    if (!nat_stun_can_scan(c)) {
+        if (!s->phase && s->scanning)
+            *s = (nat_stun){.fd = -1};
         return;
-    if (c->nat[OP_FAM_V4].type != NAT_CONE && c->nat[OP_FAM_V4].type != NAT_UNKNOWN &&
-        !c->udp_multi_egress_preserved)
+    }
+    if (now < c->udp_filter.next_at)
         return;
     if (!s->scanning && !s->scan_done) {
         *s = (nat_stun){.fd = -1, .mapped_same = 1, .mapped_port_same = 1};
@@ -34484,7 +34493,6 @@ static void nat_stun_start(fastp2p_client *c, uint64_t now) {
     }
     if (s->scanning) {
         udp_stun_resolve_start(c);
-        udp_stun_resolve_drain(c);
         if (c->udp_resolver) {
             if (c->stun_resolve_pending > 0)
                 return;
@@ -36372,8 +36380,8 @@ static int nat_remeasure_ex(fastp2p_client *c, int path_changed) {
     udp_pool_probe_close(c);
     udp_stun_resolve_reset(c, 0);
     udp_stun_resolve_start(c);
-    if (c->stun.fd >= 0) {
-        if (!c->stun.shared)
+    if (c->stun.fd >= 0 || c->stun.scanning) {
+        if (c->stun.fd >= 0 && !c->stun.shared)
             op_close(c->stun.fd);
         c->stun = (nat_stun){.fd = -1};
     }
@@ -36811,6 +36819,7 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
     fp_tcp_nat_init(&c->tcp_nat);
     fp_tcp_nat_set_wake(&c->tcp_nat, client_sdwan_wakeup, c);
     c->stun.fd = -1;
+    c->udp_pool_probe_fd = -1;
     c->near_nat_fd = -1;
     c->tcp_level.listener = c->tcp_level.dialer = -1;
     for (unsigned i = 0; i < TCP_CARD_ORACLE_BATCH; ++i)
@@ -39082,6 +39091,8 @@ static void tick_sdwan(fastp2p_client *c) {
         return;
     uint64_t now = mono();
     if (!fp_sdwan_active(state)) {
+        /* No LAN probe can be serviced while the interface is down. */
+        sdwan_close_lan_probes(c);
 #ifdef _WIN32
         if (!sdwan_start_hook) {
             sdwan_win_job_poll(c, now);
@@ -39157,6 +39168,7 @@ static void tick_sdwan(fastp2p_client *c) {
                              strerror(errno));
                     emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, note);
                     state->read_errors = 0;
+                    sdwan_close_lan_probes(c);
                     fp_sdwan_stop(state);
                     c->sdwan_retry_delay = 30 * NS;
                     c->sdwan_retry_at = mono() + c->sdwan_retry_delay;
@@ -39396,8 +39408,7 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
     int fast_poll = !low_lat || !c->ws || !c->ws_connected || !c->login_ok || !c->report_ok ||
                     !c->nat_settled || c->restart_remeasure ||
                     atomic_load_explicit(&c->path_change_pending, memory_order_acquire) != 0 ||
-                    c->stun.phase || c->stun.scanning ||
-                    c->stun_resolve_pending || c->tcp_level.phase || c->tcp_relisten ||
+                    c->stun.phase || c->tcp_level.phase || c->tcp_relisten ||
                     c->udp_pool_probe_active || c->near_nat_active || c->tcp_card_oracle_sent ||
                     c->fw_thread || (c->port_mapping_wait_until && now < c->port_mapping_wait_until);
 #ifdef _WIN32
@@ -39489,10 +39500,13 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
         clamp_poll_timer_ms(&cap, now, c->tcp_level_resolve_deadline);
     else if (c->tcp_relisten)
         clamp_poll_timer_ms(&cap, now, c->tcp_relisten_at);
-    if (!c->stun.phase && c->stun_count && c->ws && c->login_ok &&
-        (c->nat[OP_FAM_V4].type == NAT_CONE || c->nat[OP_FAM_V4].type == NAT_UNKNOWN ||
-         c->udp_multi_egress_preserved))
-        clamp_poll_timer_ms(&cap, now, c->udp_filter.next_at);
+    if (nat_stun_can_scan(c)) {
+        /* The resolver wakes the poll on completion. Only inline scans need a timer. */
+        if (!c->stun.scanning)
+            clamp_poll_timer_ms(&cap, now, c->udp_filter.next_at);
+        else if (!c->udp_resolver)
+            clamp_poll_timer_ms(&cap, now, c->stun.scan_at);
+    }
     if (c->tcp_nat_reprepare)
         clamp_poll_timer_ms(&cap, now, c->tcp_nat_reprepare_at);
     clamp_poll_timer_ms(&cap, now, c->upgrade_stop_at);
@@ -39985,7 +39999,7 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
             };
             ++count;
         }
-        if (c->udp_pool_probe_fd >= 0 && count < POLL_EXTRA_CAP)
+        if (c->udp_pool_probe_active && c->udp_pool_probe_fd >= 0 && count < POLL_EXTRA_CAP)
             extra[count++] = (struct curl_waitfd){.fd = (curl_socket_t)c->udp_pool_probe_fd,
                                                   .events = CURL_WAIT_POLLIN};
         if (c->sdwan && c->sdwan->fd >= 0 && count < POLL_EXTRA_CAP)
@@ -40128,14 +40142,21 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
             }
         }
         }
-        int events;
+        int events = 0;
         int poll_ms = (int)wait_ms;
 #if defined(_WIN32)
         int win_spin_subburst = (!poll_ms && subburst_sleep_ns > 0 && subburst_sleep_ns <= 1000000ull);
         if (!poll_ms && subburst_sleep_ns > 1000000ull)
             poll_ms = (int)(subburst_sleep_ns / 1000000ull);
 #endif
-        curl_multi_poll(c->multi, extra, extra ? count : 0u, poll_ms, &events);
+        if (curl_multi_poll(c->multi, extra, extra ? count : 0u, poll_ms, &events) != CURLM_OK) {
+            /* A persistent poll error must not turn an idle client into a busy loop. */
+            events = 0;
+            unsigned backoff_ms = poll_ms > 10 ? 10u : (unsigned)poll_ms;
+            uint64_t elapsed_ms = (mono() - poll_now) / MS;
+            if (elapsed_ms < backoff_ms)
+                op_sleep_ms(backoff_ms - (unsigned)elapsed_ms);
+        }
 #if defined(_WIN32)
         if (win_spin_subburst && !events) {
             uint64_t wake_at = mono() + subburst_sleep_ns;
