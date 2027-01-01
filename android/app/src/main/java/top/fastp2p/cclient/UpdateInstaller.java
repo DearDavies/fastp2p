@@ -7,15 +7,19 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 final class UpdateInstaller {
     static final String ACTION_INSTALLED = "top.fastp2p.cclient.UPDATE_INSTALLED";
     private static final String TAG = "fastp2p";
+    private static final AtomicBoolean preparing = new AtomicBoolean();
     private UpdateInstaller() {}
 
     static File stagedPackage(Context context, String path) {
@@ -33,7 +37,26 @@ final class UpdateInstaller {
         return Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
     }
 
-    static void install(Context context, String path) {
+    static void install(Context context, String path, Runnable onPrepared) {
+        Handler main = new Handler(Looper.getMainLooper());
+        if (!preparing.compareAndSet(false, true)) {
+            main.post(onPrepared);
+            return;
+        }
+        Context app = context.getApplicationContext();
+        new Thread(() -> {
+            try {
+                prepareSession(app, path);
+            } catch (RuntimeException error) {
+                android.util.Log.w(TAG, "unable to prepare update", error);
+            } finally {
+                preparing.set(false);
+                main.post(onPrepared);
+            }
+        }, "fastp2p-prepare-update").start();
+    }
+
+    private static void prepareSession(Context context, String path) {
         File packageFile = stagedPackage(context, path);
         if (packageFile == null) return;
         if (!context.getPackageManager().canRequestPackageInstalls()) {

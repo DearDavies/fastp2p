@@ -110,6 +110,11 @@ final class SdwanTun implements AutoCloseable {
             dns = parsedDns;
             dnsRouted = routed;
         }
+        boolean sameNetworkPolicy(Plan other) {
+            return address.equals(other.address) && routes.equals(other.routes)
+                    && exportingSubnet == other.exportingSubnet && dnsRouted == other.dnsRouted
+                    && java.util.Objects.equals(dns, other.dns);
+        }
     }
 
     static long ipv4Bits(String text) {

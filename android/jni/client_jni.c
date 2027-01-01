@@ -224,7 +224,15 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_start(JNIEnv *env, 
     if (!b)
         return FASTP2P_EINVAL;
     (void)bind_config(env, b);
-    return fastp2p_client_start(b->client);
+    return fp_android_start(b->client);
+}
+
+JNIEXPORT jboolean JNICALL Java_top_fastp2p_cclient_NativeClient_connecting(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    return b && fp_android_connecting(b->client) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_attachSdwanTun(

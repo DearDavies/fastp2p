@@ -54,10 +54,14 @@ public final class InstallActivity extends Activity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Runnable pollTask = new Runnable() {
         @Override public void run() {
-            refreshUi();
+            refreshUi(true);
             mainHandler.postDelayed(this, 1000L);
         }
     };
+    private boolean renderedRunning, renderedVpnPending, renderedRootUpdate;
+    private int renderedState;
+    private String renderedMode, renderedError;
+    private boolean readingLog;
 
     private boolean dark;
     private int cBg, cCard, cCard2, cField, cText, cSub, cBrand, cBrandSoft, cOrange, cOrangeSoft, cRed, cRedSoft;
@@ -198,8 +202,19 @@ public final class InstallActivity extends Activity {
                     Uri.parse("package:" + getPackageName())), REQUEST_UNKNOWN_SOURCES);
             return;
         }
-        UpdateInstaller.install(this, installPath);
-        finish();
+        prepareInstallation();
+    }
+
+    private void prepareInstallation() {
+        if (tokenEdit == null) {
+            TextView progress = new TextView(this);
+            progress.setText("正在准备安装包…");
+            progress.setGravity(Gravity.CENTER);
+            setContentView(progress);
+        }
+        UpdateInstaller.install(this, installPath, () -> {
+            if (!isDestroyed()) finish();
+        });
     }
 
     private void startHeadlessAutomation() {
@@ -800,18 +815,19 @@ public final class InstallActivity extends Activity {
     };
 
     private void showLogDialog() {
-        List<String> lines = AppLog.readLines(this, 200);
-        String body;
-        if (lines.isEmpty()) {
-            body = "暂无运行日志";
-        } else {
-            StringBuilder sb = new StringBuilder();
-            for (String line : lines) {
-                if (sb.length() > 0) sb.append('\n');
-                sb.append(line);
-            }
-            body = sb.toString();
-        }
+        if (readingLog) return;
+        readingLog = true;
+        new Thread(() -> {
+            List<String> lines = AppLog.readLines(getApplicationContext(), 200);
+            String body = lines.isEmpty() ? "暂无运行日志" : String.join("\n", lines);
+            runOnUiThread(() -> {
+                readingLog = false;
+                if (!isFinishing() && !isDestroyed()) displayLogDialog(body);
+            });
+        }, "fastp2p-read-log").start();
+    }
+
+    private void displayLogDialog(String body) {
         ScrollView sv = new ScrollView(this);
         TextView tv = new TextView(this);
         tv.setText(body);
@@ -835,6 +851,14 @@ public final class InstallActivity extends Activity {
     }
 
     private void refreshUi() {
+        refreshUi(false);
+    }
+
+    private static void updateText(TextView view, String text) {
+        if (!TextUtils.equals(view.getText(), text)) view.setText(text);
+    }
+
+    private void refreshUi(boolean periodic) {
         if (tokenEdit == null) return;
 
         boolean running = FastP2PService.running;
@@ -851,6 +875,35 @@ public final class InstallActivity extends Activity {
             requestVpnAuthorization();
         }
 
+        String latest = AppLog.latestLine(this);
+        updateText(logPreviewView, latest.isEmpty() ? "暂无日志" : latest);
+        if (gwOnline) {
+            String node = FastP2PService.nodeName;
+            updateText(metricNodeVal, TextUtils.isEmpty(node) ? "-" : node);
+            long since = FastP2PService.connectedAtMs;
+            long sec = since > 0 ? Math.max(0L, (SystemClock.elapsedRealtime() - since) / 1000L) : 0L;
+            updateText(metricUptimeVal, formatDuration(sec));
+            String sdIp = FastP2PService.sdwanIp;
+            updateText(metricSdwanVal, TextUtils.isEmpty(sdIp) ? "未下发"
+                    : FastP2PService.dnsMountedLive ? sdIp + " · DNS" : sdIp);
+            int port = FastP2PService.publicPort;
+            updateText(metricPortVal, port > 0 ? String.valueOf(port) : "-");
+            err = ""; // Tunnel failures do not change the gateway's online banner.
+        }
+
+        // Only live metrics and the log normally change on a timer tick. Token
+        // edits, lifecycle and permission callbacks always request a full render.
+        boolean rootUpdateOn = RootUpdateInstaller.enabled(this);
+        if (periodic && running == renderedRunning && gwState == renderedState
+                && vpnPending == renderedVpnPending && rootUpdateOn == renderedRootUpdate
+                && tunMode.equals(renderedMode) && err.equals(renderedError)) return;
+        renderedRunning = running;
+        renderedState = gwState;
+        renderedVpnPending = vpnPending;
+        renderedRootUpdate = rootUpdateOn;
+        renderedMode = tunMode;
+        renderedError = err;
+
         String headerMode;
         if (!tunMode.isEmpty()) {
             headerMode = tunMode;
@@ -860,7 +913,6 @@ public final class InstallActivity extends Activity {
             headerMode = "端口转发 / SOCKS5 · 按需 Root / VPN";
         }
         modeSubtitleView.setText(headerMode);
-        boolean rootUpdateOn = RootUpdateInstaller.enabled(this);
         rootUpdateBtn.setText(rootUpdateOn ? "Root 更新 · 开" : "Root 更新");
         rootUpdateBtn.setTextColor(rootUpdateOn ? cBrand : cSub);
         rootUpdateBtn.setBackground(rounded(rootUpdateOn ? cBrandSoft : cCard, 12));
@@ -910,20 +962,6 @@ public final class InstallActivity extends Activity {
 
             metricsDivider.setVisibility(View.VISIBLE);
             metricsContainer.setVisibility(View.VISIBLE);
-            String node = FastP2PService.nodeName;
-            metricNodeVal.setText(node == null || node.isEmpty() ? "-" : node);
-            long since = FastP2PService.connectedAtMs;
-            long sec = since > 0 ? Math.max(0L, (SystemClock.elapsedRealtime() - since) / 1000L) : 0L;
-            metricUptimeVal.setText(formatDuration(sec));
-            String sdIp = FastP2PService.sdwanIp;
-            if (sdIp == null || sdIp.isEmpty()) {
-                metricSdwanVal.setText("未下发");
-            } else {
-                String sdLabel = FastP2PService.dnsMountedLive ? sdIp + " · DNS" : sdIp;
-                metricSdwanVal.setText(sdLabel);
-            }
-            int port = FastP2PService.publicPort;
-            metricPortVal.setText(port > 0 ? String.valueOf(port) : "-");
         } else if (gwConnecting || gwReconnecting) {
             statusTitleView.setText(gwReconnecting ? "未连接（重连中）" : "正在连接…");
             statusSubtitleView.setText(gwReconnecting
@@ -974,8 +1012,6 @@ public final class InstallActivity extends Activity {
             connectBtn.setBackground(rounded(cBrand, 16));
         }
 
-        String latest = AppLog.latestLine(this);
-        logPreviewView.setText(latest.isEmpty() ? "暂无日志" : latest);
     }
 
     private static String formatDuration(long totalSeconds) {
@@ -996,9 +1032,8 @@ public final class InstallActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (request == REQUEST_UNKNOWN_SOURCES) {
             if (installPath != null && !installPath.isEmpty() && getPackageManager().canRequestPackageInstalls()) {
-                UpdateInstaller.install(this, installPath);
-            }
-            finish();
+                prepareInstallation();
+            } else finish();
             return;
         }
         if (request == REQUEST_VPN_PERMISSION) {

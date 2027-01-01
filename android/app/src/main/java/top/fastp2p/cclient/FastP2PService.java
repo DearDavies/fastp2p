@@ -54,7 +54,7 @@ public final class FastP2PService extends VpnService {
     private static final long RECONFIGURE_DEBOUNCE_MS = 300L;
     private static final long RECOVERY_WAKELOCK_MS = 60000L;
     private static final long TUNNEL_WAKELOCK_MS = 30000L;
-    private static final long WAKELOCK_REFRESH_GAP_MS = 4000L;
+    private static final long ROUTE_SETTLE_MS = 1500L;
     private final AtomicBoolean stopping = new AtomicBoolean();
     private final AtomicBoolean reconfigure = new AtomicBoolean();
     private final AtomicLong reconfigureAt = new AtomicLong();
@@ -70,8 +70,10 @@ public final class FastP2PService extends VpnService {
     private String lastLinkSignature = "";
     private final Object wakeLockGuard = new Object();
     private PowerManager.WakeLock recoveryWakeLock;
-    private long lastWakeRefreshMs;
-    private long lastWakeTimeoutMs;
+    private boolean wakeRequested;
+    private final AtomicLong routeCheckAt = new AtomicLong();
+    private final AtomicLong networkGeneration = new AtomicLong();
+    private final Object retrySignal = new Object();
     private Thread worker;
     private Intent pendingStartIntent;
     private boolean explicitStop;
@@ -248,18 +250,13 @@ public final class FastP2PService extends VpnService {
             notifyUpdate(path);
             return;
         }
-        final File snapshot;
-        try {
-            snapshot = RootUpdateInstaller.snapshot(this, path);
-        } catch (IOException error) {
-            UPDATE_IN_PROGRESS.set(false);
-            AppLog.warning(this, "cannot prepare the silent update", error);
-            notifyUpdate(path);
-            return;
-        }
         new Thread(() -> {
             try {
+                File snapshot = RootUpdateInstaller.snapshot(this, path);
                 if (!RootUpdateInstaller.install(this, snapshot)) notifyUpdate(path);
+            } catch (IOException | SecurityException error) {
+                AppLog.warning(this, "cannot prepare the silent update", error);
+                notifyUpdate(path);
             } finally {
                 UPDATE_IN_PROGRESS.set(false);
             }
@@ -273,12 +270,9 @@ public final class FastP2PService extends VpnService {
     private void acquireRecoveryWakeLock(long timeoutMs) {
         if (timeoutMs <= 0L) return;
         synchronized (wakeLockGuard) {
-            long now = SystemClock.elapsedRealtime();
-            if (recoveryWakeLock != null && recoveryWakeLock.isHeld()
-                    && now - lastWakeRefreshMs < WAKELOCK_REFRESH_GAP_MS
-                    && timeoutMs <= lastWakeTimeoutMs) {
-                return;
-            }
+            // One bounded lease per continuous burst. Diagnostic events
+            // and a busy network loop must never extend the timeout.
+            if (wakeRequested || stopping.get()) return;
             try {
                 if (recoveryWakeLock == null) {
                     PowerManager pm = getSystemService(PowerManager.class);
@@ -287,15 +281,14 @@ public final class FastP2PService extends VpnService {
                     recoveryWakeLock.setReferenceCounted(false);
                 }
                 recoveryWakeLock.acquire(timeoutMs);
-                lastWakeRefreshMs = now;
-                lastWakeTimeoutMs = timeoutMs;
+                wakeRequested = true;
             } catch (RuntimeException ignored) { }
         }
     }
     private void releaseRecoveryWakeLock() {
         synchronized (wakeLockGuard) {
-            lastWakeRefreshMs = 0L;
-            lastWakeTimeoutMs = 0L;
+            if (!wakeRequested) return;
+            wakeRequested = false;
             if (recoveryWakeLock != null) {
                 try {
                     if (recoveryWakeLock.isHeld()) recoveryWakeLock.release();
@@ -315,7 +308,7 @@ public final class FastP2PService extends VpnService {
                 continue;
             }
             if (addr instanceof Inet4Address) {
-                items.add("v4:" + addr.getHostAddress());
+                items.add("v4:" + addr.getHostAddress() + "/" + la.getPrefixLength());
             } else if (addr instanceof Inet6Address) {
                 byte[] b = addr.getAddress();
                 if (b != null && b.length == 16) {
@@ -338,11 +331,17 @@ public final class FastP2PService extends VpnService {
         }
         return out.toString();
     }
+    private void wakeRetry() {
+        synchronized (retrySignal) { retrySignal.notifyAll(); }
+    }
     private void notifyNativeNetworkChange(String reason) {
-        acquireRecoveryWakeLock(RECOVERY_WAKELOCK_MS);
+        networkGeneration.incrementAndGet();
+        wakeRetry();
+        routeCheckAt.set(SystemClock.elapsedRealtime() + ROUTE_SETTLE_MS);
         boolean dispatched = false;
         synchronized (nativeHandleLock) {
             if (activeNativeHandle != 0L) {
+                acquireRecoveryWakeLock(RECOVERY_WAKELOCK_MS);
                 NativeClient.notifyNetworkChange(activeNativeHandle);
                 dispatched = true;
             }
@@ -485,6 +484,7 @@ public final class FastP2PService extends VpnService {
             pendingStartIntent = null;
             explicitStop = true;
             stopping.set(true);
+            wakeRetry();
             if (worker == null) stopSelf();
             return START_NOT_STICKY;
         }
@@ -498,6 +498,7 @@ public final class FastP2PService extends VpnService {
                     reconfigureReason = "reconfigure";
                     reconfigureAt.set(Math.max(1L, SystemClock.elapsedRealtime() + RECONFIGURE_DEBOUNCE_MS));
                     reconfigure.set(true);
+                    wakeRetry();
                 }
                 return START_STICKY;
             }
@@ -509,6 +510,7 @@ public final class FastP2PService extends VpnService {
                 pendingStartIntent = new Intent(intent);
                 explicitStop = false;
                 stopping.set(true);
+                wakeRetry();
                 return START_STICKY;
             }
             if (stopping.get() || workerExiting.get()) {
@@ -532,8 +534,10 @@ public final class FastP2PService extends VpnService {
                 }
             }
             boolean restart;
+            long dnsBackoff = 1000L;
             do {
                 restart = false;
+                acquireRecoveryWakeLock(RECOVERY_WAKELOCK_MS);
                 String config = pending == null ? SecretStore.config(this) : pending.config;
                 String token = pending == null ? SecretStore.token(this) : pending.token;
                 String ca = pending == null ? SecretStore.ca(this) : pending.ca;
@@ -624,8 +628,44 @@ public final class FastP2PService extends VpnService {
                 managedReady = !effectiveManaged.has("sdwan") || sdwan == null ||
                         (tun != null && (!exportingSubnet || tun.root));
                 if (NativeClient.enableConfigPush(handle) != 0) throw new IllegalStateException();
-                if ((tun != null && NativeClient.attachSdwanTun(handle, tun.device.getFd()) != 0) ||
-                        NativeClient.start(handle) != 0) {
+                long generation = networkGeneration.get();
+                int startResult = tun == null ? 0 : NativeClient.attachSdwanTun(handle, tun.device.getFd());
+                if (startResult == 0) startResult = NativeClient.start(handle);
+                if (startResult == NativeClient.START_WAIT_NETWORK) {
+                    // No network at boot is not a rejected config. Withdraw
+                    // the TUN while offline so it cannot swallow local traffic.
+                    NativeClient.destroy(handle);
+                    handle = 0;
+                    if (tun != null) { tun.close(); tun = null; }
+                    tunMode = sdwanIp = sdwanStatus = "";
+                    if (pending != null && !userInitiated && SecretStore.enrolled(this)) {
+                        pending = null;
+                        restart = true;
+                        continue;
+                    }
+                    state = 3;
+                    status = "等待网络恢复";
+                    connectedAtMs = 0;
+                    releaseRecoveryWakeLock();
+                    if (dnsBackoff == 1000L) main.post(() -> {
+                        if (running && state == 3 && canNotify())
+                            getSystemService(NotificationManager.class).notify(1, notification(true));
+                    });
+                    long retryAt = SystemClock.elapsedRealtime() + dnsBackoff;
+                    synchronized (retrySignal) {
+                        while (!stopping.get() && !reconfigure.get() && generation == networkGeneration.get()) {
+                            long delay = retryAt - SystemClock.elapsedRealtime();
+                            if (delay <= 0) break;
+                            retrySignal.wait(delay);
+                        }
+                    }
+                    // The next iteration reads the updated config itself.
+                    reconfigure.getAndSet(false);
+                    dnsBackoff = generation == networkGeneration.get() ? Math.min(32000L, dnsBackoff * 2) : 1000L;
+                    restart = true;
+                    continue;
+                }
+                if (startResult != 0) {
                     if (rejectManaged(saved)) {
                         NativeClient.destroy(handle);
                         handle = 0;
@@ -644,6 +684,7 @@ public final class FastP2PService extends VpnService {
                     }
                     throw new IllegalStateException();
                 }
+                dnsBackoff = 1000L;
                 JSONObject network = enrollmentConfig.getJSONObject("network");
                 synchronized (nativeHandleLock) { activeNativeHandle = handle; }
                 int portToSave = network.optInt("PublicIPPort") == 0 ? NativeClient.publicPort(handle) : 0;
@@ -656,6 +697,16 @@ public final class FastP2PService extends VpnService {
                 int lastSyncedState = -1;
                 while (!stopping.get()) {
                     long loopNow = SystemClock.elapsedRealtime();
+                    long checkAt = routeCheckAt.get();
+                    if (checkAt != 0 && loopNow >= checkAt && routeCheckAt.compareAndSet(checkAt, 0)
+                            && tun != null && plan != null) {
+                        SdwanTun.Plan nextPlan = new SdwanTun.Plan(sdwan);
+                        if (!plan.sameNetworkPolicy(nextPlan)) {
+                            AppLog.info(this, "physical network changed SD-WAN routes or DNS");
+                            restart = true;
+                            break;
+                        }
+                    }
                     long dueReconfigure = 0L;
                     boolean doReconfigure = false;
                     if (reconfigure.get()) {
@@ -680,6 +731,10 @@ public final class FastP2PService extends VpnService {
                         break;
                     }
                     int step = NativeClient.step(handle);
+                    if (NativeClient.connecting(handle))
+                        acquireRecoveryWakeLock(state == 2 ? TUNNEL_WAKELOCK_MS : RECOVERY_WAKELOCK_MS);
+                    else
+                        releaseRecoveryWakeLock();
                     restart = step == NativeClient.STEP_RESTART_REQUESTED;
                     if (restart)
                         AppLog.info(this, "client restart triggered: native-restart");
@@ -808,14 +863,10 @@ public final class FastP2PService extends VpnService {
             lastError = "";
         } else {
             connectedAtMs = 0L;
-            if (newState == 1 || newState == 3) acquireRecoveryWakeLock(RECOVERY_WAKELOCK_MS);
         }
         status = newState == 2 ? "已连接" : newState == 3 ? "正在重连网关" : newState == 1 ? "正在连接网关" : "未连接";
         if (type == 1 && message != null && !message.isEmpty()) {
             lastError = message;
-            acquireRecoveryWakeLock(TUNNEL_WAKELOCK_MS);
-        } else if (type == 2 && message != null && !message.isEmpty()) {
-            acquireRecoveryWakeLock(TUNNEL_WAKELOCK_MS);
         }
         if (type == 0 && code == 0 && message != null && message.startsWith("update-ready:"))
             updateReady(message.substring("update-ready:".length()));
@@ -823,6 +874,7 @@ public final class FastP2PService extends VpnService {
     }
     @Override public void onDestroy() {
         stopping.set(true);
+        wakeRetry();
         unregisterNetworkMonitor();
         releaseRecoveryWakeLock();
         super.onDestroy();
@@ -831,5 +883,6 @@ public final class FastP2PService extends VpnService {
         reconfigureReason = "vpn-revoked";
         reconfigureAt.set(1L);
         reconfigure.set(true);
+        wakeRetry();
     }
 }

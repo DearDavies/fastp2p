@@ -183,6 +183,7 @@ enum { TCP_PUNCH_AUTO, TCP_PUNCH_OPENER, TCP_PUNCH_DIALER };
 #define NAT_PATH_RECHECK (3600 * NS)
 #define NAT_PATH_SETTLE (10 * NS)
 #define NAT_PATH_SOURCE_CHECK (1 * NS)
+#define ANDROID_STABLE_SOURCE_CHECK (10 * NS)
 #define LOCAL_PROBE_FREE_RETRIES 2u
 #define SYM_WINDOW_HARD 128
 #define UDP_MAPPING_PROBE_PORT 27180
@@ -836,6 +837,7 @@ typedef struct {
     int8_t peer_v4_cap;
     int peer_lookup_state;
     uint64_t peer_lookup_deadline;
+    uint64_t peer_lookup_id;
     uint64_t session;
     uint8_t secret[FP_SESSION_SECRET];
     int has_session;
@@ -920,6 +922,7 @@ struct fastp2p_client {
     uint64_t path_recheck_at, path_remeasure_at, path_source_check_at;
     int path_source_changed, path_families_changed;
     uint8_t path_source_initialized, path_v4_shifted, v6_listener_rebind_pending;
+    uint8_t android_client, ct_access_denied;
     atomic_int path_change_pending;
     uint8_t ipv6_inbound_filtered;
     uint8_t v6_wire_verified;
@@ -4307,6 +4310,8 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
                 c->apps[i].punch_since = close_now;
                 c->apps[i].retry = close_now + 8 * NS;
             } else if (app_peer_absent && c->apps[i].local && !was_synced) {
+                c->apps[i].peer_lookup_state = 0;
+                c->apps[i].peer_lookup_deadline = 0;
                 ++c->apps[i].fail_rounds;
                 c->apps[i].retry = close_now + app_absent_retry_delay(c->apps[i].peer_absent_streak);
             } else {
@@ -4596,7 +4601,10 @@ static unsigned count_sdwan_bg_direct_probes(const fastp2p_client *c) {
     }
     return inflight;
 }
-static int sdwan_peer_lookup_busy(const fastp2p_client *c, const char *peer_node, uint64_t now) {
+static int peer_lookup_pending(const fastp2p_client *c, const char *peer_node, uint64_t now,
+                               uint64_t *lookup_id) {
+    if (lookup_id)
+        *lookup_id = 0;
     if (!c || !peer_node || !*peer_node)
         return 0;
     if (c->sdwan) {
@@ -4607,9 +4615,15 @@ static int sdwan_peer_lookup_busy(const fastp2p_client *c, const char *peer_node
     }
     for (int i = 0; i < NA; ++i)
         if (c->apps[i].used && c->apps[i].peer_lookup_state == 1 &&
-            now < c->apps[i].peer_lookup_deadline && !strcmp(c->apps[i].peer, peer_node))
+            now < c->apps[i].peer_lookup_deadline && !strcmp(c->apps[i].peer, peer_node)) {
+            if (lookup_id)
+                *lookup_id = c->apps[i].peer_lookup_id;
             return 1;
+        }
     return 0;
+}
+static int sdwan_peer_lookup_busy(const fastp2p_client *c, const char *peer_node, uint64_t now) {
+    return peer_lookup_pending(c, peer_node, now, NULL);
 }
 static uint16_t punch_port_get(fastp2p_client *c, const char *peer) {
     for (int i = 0; i < PUNCH_PORT_SLOTS; ++i)
@@ -9364,12 +9378,22 @@ static uint16_t udp_dq_remember_and_alt(fastp2p_client *c, tunnel *t, int rate_u
     return seq_alt;
 }
 #if defined(__linux__)
-static unsigned linux_read_proc_u32(const char *path) {
+static void conntrack_read_error(fastp2p_client *c, int error) {
+    /* Android's sandbox policy stays fixed for this client. Do not repeat
+     * denied reads on every punch. Transient failures remain retryable. */
+    if (c->android_client && (error == EACCES || error == EPERM))
+        c->ct_access_denied = 1;
+}
+static unsigned linux_read_proc_u32(fastp2p_client *c, const char *path) {
     FILE *fp = fopen(path, "re");
-    if (!fp)
+    if (!fp) {
+        conntrack_read_error(c, errno);
         return 0;
+    }
     char buf[48];
     size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    if (!n && ferror(fp))
+        conntrack_read_error(c, errno);
     fclose(fp);
     if (!n)
         return 0;
@@ -9378,15 +9402,15 @@ static unsigned linux_read_proc_u32(const char *path) {
     return v > UINT32_MAX ? UINT32_MAX : (unsigned)v;
 }
 static void linux_conntrack_refresh(fastp2p_client *c, uint64_t now) {
-    if (!c || !c->running)
+    if (!c || !c->running || c->ct_access_denied)
         return;
     if (c->ct_cache_at && now >= c->ct_cache_at && now - c->ct_cache_at < 250 * MS)
         return;
     c->ct_cache_at = now ? now : 1u;
-    unsigned mx = linux_read_proc_u32("/proc/sys/net/netfilter/nf_conntrack_max");
+    unsigned mx = linux_read_proc_u32(c, "/proc/sys/net/netfilter/nf_conntrack_max");
     if (mx >= 4096u) {
         c->ct_cache_max = mx;
-        c->ct_cache_count = linux_read_proc_u32("/proc/sys/net/netfilter/nf_conntrack_count");
+        c->ct_cache_count = linux_read_proc_u32(c, "/proc/sys/net/netfilter/nf_conntrack_count");
     } else {
         c->ct_cache_max = 0;
         c->ct_cache_count = 0;
@@ -22745,10 +22769,9 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
             const char *peer = op_string(j, "peer");
             uint64_t peer_id = op_integer(j, "peerId");
             uint64_t tid = op_integer(j, "tunnelId");
-            emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO,
-                 *detail ? detail : "gateway rejected a push");
+            int matched = 0;
             if (detail && (!strcmp(detail, "peer offline") || !strcmp(detail, "unknown peer"))) {
-                int matched = 0, single_reply = -1, reply_count = 0;
+                int single_reply = -1, reply_count = 0;
                 int has_target = (*peer != 0) || (peer_id != 0);
                 if (tid) {
                     int k = tunnel_by_id(c, tid);
@@ -22781,8 +22804,10 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                             ++reply_count;
                         }
                     }
-                    if (!has_target && reply_count == 1 && single_reply >= 0)
+                    if (!has_target && reply_count == 1 && single_reply >= 0) {
                         close_tunnel(c, single_reply, detail);
+                        matched = 1;
+                    }
                 }
                 for (int k = 0; k < NT; ++k) {
                     tunnel *ex = &c->tunnels[k];
@@ -22797,6 +22822,10 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                     }
                 }
             }
+            /* close_tunnel already emitted the error with its tunnel ID. */
+            if (!matched)
+                emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO,
+                     *detail ? detail : "gateway rejected a push");
         }
     } else if (main == 6 && sub == 7) {
         c->report_ok = 1;
@@ -23390,6 +23419,8 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                 a->punch_since = 0;
                 a->local_probe_failures = 0;
                 a->ipv6_direct_timeout = 0;
+                a->peer_lookup_state = 0;
+                a->peer_lookup_deadline = 0;
                 a->retry = now_m + app_absent_retry_delay(a->peer_absent_streak);
             } else if (!ok_relay) {
                 emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, "no relay node available");
@@ -23458,6 +23489,25 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
         }
     } else if (main == 7 && sub == 1) {
         const char *peer = op_string(j, "peerNode"), *lan = op_string(j, "lanIP");
+        uint64_t lookup_id = op_integer(j, "lookupId");
+        uint64_t received_at = mono();
+        if (lookup_id) {
+            /* Drop stale replies before applying aliases, protocol hints or
+             * SD-WAN state. PUSH_ONLINE also cancels the outstanding query. */
+            int pending = 0;
+            for (int i = 0; i < NA; ++i) {
+                const app *a = &c->apps[i];
+                if (a->used && a->peer_lookup_state == 1 && a->peer_lookup_id == lookup_id &&
+                    received_at < a->peer_lookup_deadline && !strcmp(a->peer, peer)) {
+                    pending = 1;
+                    break;
+                }
+            }
+            if (!pending) {
+                json_object_put(j);
+                return;
+            }
+        }
         const char *canonical = op_string(j, "canonicalNode");
         if (valid_node(canonical)) {
             rename_peer(c, peer, canonical);
@@ -23522,9 +23572,32 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
             uint64_t lumstep = lkb_ok ? op_integer(j, "udpModStep") : 0ull;
             uint64_t lumrem = lkb_ok ? op_integer(j, "udpModRem") : 0ull;
             uint64_t lkbflags = lkb_ok ? op_integer(j, "kbFlags") : 0ull;
+            json_object *online = op_get(j, "online");
             const app *warmed_app = NULL;
             for (int i = 0; i < NA; ++i)
                 if (c->apps[i].used && !strcmp(c->apps[i].peer, peer)) {
+                    app *a = &c->apps[i];
+                    /* Only defer rules that joined this query. */
+                    if (lookup_id && (a->peer_lookup_state != 1 || a->peer_lookup_id != lookup_id ||
+                                      received_at >= a->peer_lookup_deadline))
+                        continue;
+                    if (lookup_id && a->peer_absent_streak && a->local && !a->synced &&
+                        a->tunnel_index < 0 && !a->relay_requested && !a->relay_node[0] &&
+                        !(a->sdwan && a->sdwan_tcp_fallback) &&
+                        json_object_is_type(online, json_type_int)) {
+                        if (json_object_get_int64(online) == 0) {
+                            a->peer_lookup_state = 0;
+                            a->peer_lookup_deadline = 0;
+                            if (a->peer_absent_streak < 16u)
+                                ++a->peer_absent_streak;
+                            a->retry = received_at + app_absent_retry_delay(a->peer_absent_streak);
+                            continue;
+                        }
+                        if (json_object_get_int64(online) == 1) {
+                            a->peer_absent_streak = 0;
+                            a->fail_rounds = 0;
+                        }
+                    }
                     c->apps[i].peer_observed_ipv4 = has_pub_v4 ? observed_ipv4(&pub_v4_ip)
                                                     : has_gateway_ipv4 ? observed_ipv4(&gateway_ip)
                                                                        : 0;
@@ -32267,11 +32340,16 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                     }
                 }
                 if (!in_progress) {
+                    int check_absent = a->peer_absent_streak && !a->relay_node[0];
+                    /* A scheduled SD-WAN TCP fallback continues an existing
+                     * punch round, even if an earlier round found no peer. */
+                    int tcp_fallback = check_absent && a->sdwan && a->sdwan_tcp_fallback;
+                    int need_hints = !a->udp_reverse6_retry && !a->lan_tried &&
+                                     !a->peer_observed_ipv4 && !a->peer_lan[0] && !a->peer_lan6[0];
                     if (c->ws && c->ws_connected && !c->force_relay && !a->attempts &&
-                        !a->udp_reverse6_retry && !a->lan_tried &&
-                        !a->peer_observed_ipv4 && !a->peer_lan[0] && !a->peer_lan6[0]) {
+                        !tcp_fallback && (check_absent || need_hints)) {
                         if (!a->peer_lookup_state) {
-                            if (sdwan_peer_lookup_busy(c, a->peer, now)) {
+                            if (peer_lookup_pending(c, a->peer, now, &a->peer_lookup_id)) {
                                 a->peer_lookup_state = 1;
                                 a->peer_lookup_deadline = now + 200 * MS;
                                 next_retry = now + 20 * MS;
@@ -32284,6 +32362,12 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                             }
                             json_object *ask = json_object_new_object();
                             op_js(ask, "peerNode", a->peer);
+                            /* A legacy gateway without a correlated reply still
+                             * falls through to the normal punch after 200 ms. */
+                            a->peer_lookup_id = check_absent ? random_id() : 0;
+                            if (check_absent) {
+                                op_ju(ask, "lookupId", a->peer_lookup_id);
+                            }
                             ws_json(c, 7, 0, ask);
                             json_object_put(ask);
                             ++lookup_burst;
@@ -33455,6 +33539,8 @@ static void close_gateway(fastp2p_client *c) {
         c->resolve = NULL;
     }
     c->path_recheck_at = 0;
+    if (c->android_client)
+        c->path_source_check_at = 0;
     c->ws_connected = 0;
     c->ws_connected_at = 0;
     c->ws_dial_at = 0;
@@ -36864,6 +36950,15 @@ static void probe_stale_source_tunnels(fastp2p_client *c, uint64_t now, int v4_c
     }
 }
 
+static uint64_t path_source_interval(const fastp2p_client *c) {
+    /* The Android default-network callback wakes the poll and requests
+     * an immediate scan. Keep a slower safety scan only on a stable path. */
+    if (c->android_client && c->ws_connected && c->login_ok && c->report_ok &&
+        c->nat_settled && !c->restart_remeasure && !c->path_source_changed &&
+        !c->path_families_changed && !c->ws_probe_deadline && !punch_in_flight(c))
+        return ANDROID_STABLE_SOURCE_CHECK;
+    return NAT_PATH_SOURCE_CHECK;
+}
 static void watch_network_path(fastp2p_client *c, uint64_t now) {
     int ext_net_change =
         atomic_exchange_explicit(&c->path_change_pending, 0, memory_order_acq_rel);
@@ -36936,7 +37031,7 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
                     gateway_arm_liveness_probe(c, now, 3 * NS);
             }
         }
-        c->path_source_check_at = now + NAT_PATH_SOURCE_CHECK;
+        c->path_source_check_at = now + (first_check ? NAT_PATH_SOURCE_CHECK : path_source_interval(c));
         if (c->nat_settled && !c->ws) {
             int gained = wanted & ~previous_wanted;
             int addr_recovered = (v4_ip_changed || v6_ip_changed) &&
@@ -37125,6 +37220,9 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
         return FASTP2P_EINVAL;
     }
     c->port = cfg->gateway_port ? cfg->gateway_port : 27183;
+#ifdef __ANDROID__
+    c->android_client = 1;
+#endif
     atomic_init(&c->path_change_pending, 0);
     c->public_port = c->requested_public_port = cfg->public_port;
     c->token = cfg->token;
@@ -39558,7 +39656,7 @@ static void tick_sdwan(fastp2p_client *c) {
         c->sdwan_more = 1;
 }
 
-int fastp2p_client_start(fastp2p_client *c) {
+static int client_start_impl(fastp2p_client *c, int dns_error) {
     if (!c || c->in_callback || c->running || c->multi)
         return FASTP2P_ESTATE;
     c->stopping = 0;
@@ -39589,7 +39687,7 @@ int fastp2p_client_start(fastp2p_client *c) {
     }
     if (!found) {
         emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, "gateway DNS resolution failed");
-        return FASTP2P_EIO;
+        return dns_error;
     }
     c->gateway_families = found;
     refresh_families(c);
@@ -39715,6 +39813,29 @@ int fastp2p_client_start(fastp2p_client *c) {
         connect_gateway(c);
     return FASTP2P_OK;
 }
+int fastp2p_client_start(fastp2p_client *c) {
+    return client_start_impl(c, FASTP2P_EIO);
+}
+#ifdef __ANDROID__
+int fp_android_start(fastp2p_client *c) {
+    /* A failed initial resolution precedes all socket initialization. */
+    return client_start_impl(c, FP_ANDROID_WAIT_NETWORK);
+}
+int fp_android_connecting(const fastp2p_client *c) {
+    if (!c || !c->running)
+        return 0;
+    if (!c->nat_settled || atomic_load_explicit(&c->path_change_pending, memory_order_acquire) ||
+        (c->ws && (!c->ws_connected || !c->login_ok || !c->report_ok || c->ws_probe_deadline)))
+        return 1;
+    for (int i = 0; i < NT; ++i) {
+        const tunnel *t = &c->tunnels[i];
+        if (t->state && (t->state != T_ACTIVE || t->liveness_deadline ||
+                         (t->relay_link < 0 && !tunnel_ready(t))))
+            return 1;
+    }
+    return 0;
+}
+#endif
 static void clamp_poll_timer_ms(unsigned *cap, uint64_t now, uint64_t target_ns) {
     if (!target_ns || !*cap)
         return;
@@ -39765,7 +39886,12 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
     if (!c || !max_wait_ms)
         return 0u;
     unsigned cap = max_wait_ms > 500u ? 500u : max_wait_ms;
-    int fast_poll = !low_lat || !c->ws || !c->ws_connected || !c->login_ok || !c->report_ok ||
+    /* A scheduled retry has no socket to drive. Keep the short poll while
+     * dialing, probing or serving surviving tunnels, even during backoff. */
+    int backoff = c->android_client && !c->ws && c->state == FASTP2P_RECONNECTING &&
+                  c->reconnect_at > now && !c->tcp_level_resolving && !c->stun.scanning;
+    int fast_poll = !low_lat ||
+                    (!backoff && (!c->ws || !c->ws_connected || !c->login_ok || !c->report_ok)) ||
                     !c->nat_settled || c->restart_remeasure ||
                     atomic_load_explicit(&c->path_change_pending, memory_order_acquire) != 0 ||
                     c->stun.phase || c->tcp_level.phase || c->tcp_relisten ||
@@ -39791,7 +39917,7 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
         const tunnel *t = &c->tunnels[i];
         if (!t->state)
             continue;
-        if (t->state != T_ACTIVE || t->cgn_sidecar_state || t->cgn_udp_sidecar_fd >= 0 ||
+        if (backoff || t->state != T_ACTIVE || t->cgn_sidecar_state || t->cgn_udp_sidecar_fd >= 0 ||
             t->cgn_quic)
             fast_poll = 1;
     }
@@ -39799,7 +39925,7 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
         const overlay *o = &c->overlays[i];
         if (!o->used)
             continue;
-        if (!o->connected ||
+        if (backoff || !o->connected ||
             (o->socks_state && o->socks_state != S_STREAM &&
              o->socks_state != S_UDP && o->socks_state != S_FLOW)) {
             fast_poll = 1;
@@ -39821,7 +39947,9 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
     if (fast_poll)
         return cap > 10u ? 10u : cap;
 
-    if (c->heartbeat_at)
+    /* Offline heartbeats, path remeasurement and rule retries cannot run
+     * until the next connection. Expired timers would cause a 1 ms spin. */
+    if (!backoff && c->heartbeat_at)
         clamp_poll_timer_ms(&cap, now, c->heartbeat_at + 15 * NS);
     if (c->ws && !c->ws_connected && c->ws_dial_at)
         clamp_poll_timer_ms(&cap, now, c->ws_dial_at + 15 * NS);
@@ -39829,13 +39957,13 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
         clamp_poll_timer_ms(&cap, now, c->ws_probe_deadline);
     if (!c->ws && c->nat_settled)
         clamp_poll_timer_ms(&cap, now, c->reconnect_at);
-    if (c->path_recheck_at) {
+    if (!backoff && c->path_recheck_at) {
         uint64_t due_at = c->path_recheck_at;
         if (!c->restart_remeasure && c->path_remeasure_at > due_at)
             due_at = c->path_remeasure_at;
         clamp_poll_timer_ms(&cap, now, due_at);
     }
-    if (c->path_source_changed && !c->restart_remeasure) {
+    if (!backoff && c->path_source_changed && !c->restart_remeasure) {
         if (c->path_remeasure_at > now)
             clamp_poll_timer_ms(&cap, now, c->path_remeasure_at);
         else if (cap > 1u)
@@ -39867,14 +39995,14 @@ static unsigned client_idle_poll_ms(const fastp2p_client *c, uint64_t now, int l
         else if (!c->udp_resolver)
             clamp_poll_timer_ms(&cap, now, c->stun.scan_at);
     }
-    if (c->tcp_nat_reprepare)
+    if (!backoff && c->tcp_nat_reprepare)
         clamp_poll_timer_ms(&cap, now, c->tcp_nat_reprepare_at);
     clamp_poll_timer_ms(&cap, now, c->upgrade_stop_at);
     for (int i = 0; i < NA && cap > 1u; ++i) {
         const app *a = &c->apps[i];
         if (!a->used || !a->local)
             continue;
-        if (!a->synced && a->tunnel_index < 0)
+        if (!backoff && !a->synced && a->tunnel_index < 0)
             clamp_poll_timer_ms(&cap, now, a->retry);
         if (a->ready_at > now)
             clamp_poll_timer_ms(&cap, now, a->ready_at);

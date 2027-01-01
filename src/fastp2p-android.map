@@ -5,5 +5,7 @@ FASTP2P_1 {
             fp_client_rules_abort;
             fp_client_notify_network_change;
             fp_client_update_live_sdwan;
+            fp_android_start;
+            fp_android_connecting;
     local: *;
 };
